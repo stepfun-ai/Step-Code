@@ -2,8 +2,9 @@ import type { AgentMessage, AgentTool } from "@step-harness/agent-core";
 import { type Context, fauxAssistantMessage, fauxToolCall } from "@step-harness/providers";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { SummaryFailure } from "../../src/core/compaction/summary-diagnostics.ts";
 import { SUMMARIZATION_SYSTEM_PROMPT } from "../../src/core/compaction/utils.ts";
-import { createHarness, type Harness } from "./harness.ts";
+import { createHarness, type Harness, type HarnessOptions } from "./harness.ts";
 
 const SUMMARY = "## Goal\nTask in progress. Preserve the bulk evidence result.";
 
@@ -20,10 +21,13 @@ async function setup(
 		contextWindow?: number;
 		keepRecentTokens?: number;
 		contextProjection?: "off" | "clm-v1";
+		models?: HarnessOptions["models"];
 	} = {},
 ): Promise<Harness> {
 	const h = await createHarness({
-		models: [{ id: "trigger-model", contextWindow: options.contextWindow ?? 16_000, maxTokens: 2_048 }],
+		models: options.models ?? [
+			{ id: "trigger-model", contextWindow: options.contextWindow ?? 16_000, maxTokens: 2_048 },
+		],
 		settings: {
 			compaction: {
 				contextProjection: options.contextProjection ?? "off",
@@ -36,6 +40,16 @@ async function setup(
 	});
 	harnesses.push(h);
 	return h;
+}
+
+function thresholdFailureCount(h: Harness, modelId?: string): number {
+	const session = h.session as unknown as {
+		_thresholdCompactionFailures: Map<string, number>;
+		_thresholdCompactionFingerprint: (model: NonNullable<typeof h.session.model>) => string;
+	};
+	const model = modelId ? h.getModel(modelId) : h.session.model;
+	if (!model) return 0;
+	return session._thresholdCompactionFailures.get(session._thresholdCompactionFingerprint(model)) ?? 0;
 }
 
 function seed(h: Harness, text: string): void {
@@ -125,6 +139,245 @@ describe("compaction trigger policy v2", () => {
 		expect(ends.map((event) => event.errorMessage?.includes("paused"))).toEqual([false, false, true]);
 	});
 
+	it("keeps counting failures when the user switches away and back to the same model", async () => {
+		const h = await setup({
+			models: [
+				{ id: "trigger-model", contextWindow: 16_000, maxTokens: 2_048 },
+				{ id: "other-model", contextWindow: 16_000, maxTokens: 2_048 },
+			],
+		});
+		seed(h, "prior observation ".repeat(3_300));
+		const internals = h.session as unknown as { _runDefaultCompaction: () => Promise<never> };
+		const failing = vi
+			.spyOn(internals, "_runDefaultCompaction")
+			.mockRejectedValue(new Error("summary model unavailable"));
+
+		h.setResponses([fauxAssistantMessage("answer 0")]);
+		await h.session.prompt("prompt 0");
+		expect(thresholdFailureCount(h)).toBe(1);
+
+		// Switching models used to clear the count, so the breaker never tripped.
+		await h.session.setModel(h.getModel("other-model")!);
+		await h.session.setModel(h.getModel("trigger-model")!);
+
+		h.setResponses([fauxAssistantMessage("answer 1")]);
+		await h.session.prompt("prompt 1");
+		expect(thresholdFailureCount(h)).toBe(2);
+
+		h.setResponses([fauxAssistantMessage("answer 2")]);
+		await h.session.prompt("prompt 2");
+		expect(thresholdFailureCount(h)).toBe(3);
+		expect(failing).toHaveBeenCalledTimes(3);
+		expect(h.eventsOfType("compaction_end").at(-1)?.errorMessage).toContain("paused");
+	});
+
+	it("pauses immediately when the truncation ladder is exhausted", async () => {
+		const h = await setup();
+		seed(h, "prior observation ".repeat(3_300));
+		const truncated = new SummaryFailure("Summarization failed: generation hit the token cap", {
+			provider: "faux",
+			model: "trigger-model",
+			api: "faux",
+			contextWindow: 16_000,
+			modelMaxTokens: 2_048,
+			inputTokensEstimated: 100,
+			reasoning: "off",
+			attempts: 3,
+			durationMs: 1,
+			stopReason: "length",
+			degradations: ["thinking-off", "tight-target"],
+		});
+		const internals = h.session as unknown as { _runDefaultCompaction: () => Promise<never> };
+		const failing = vi.spyOn(internals, "_runDefaultCompaction").mockRejectedValue(truncated);
+
+		h.setResponses([fauxAssistantMessage("answer 0")]);
+		await h.session.prompt("prompt 0");
+
+		// A summary that survives the whole ladder fails deterministically: retrying the
+		// identical request costs another full round trip, so the first failure pauses.
+		expect(failing).toHaveBeenCalledTimes(1);
+		// Saturated at the limit (AUTO_COMPACTION_FAILURE_LIMIT), not counted one by one.
+		expect(thresholdFailureCount(h)).toBe(3);
+		expect(h.eventsOfType("compaction_end").at(-1)?.errorMessage).toContain("paused");
+
+		h.setResponses([fauxAssistantMessage("answer 1")]);
+		await h.session.prompt("prompt 1");
+		expect(failing).toHaveBeenCalledTimes(1);
+	});
+
+	it("gives a different summarizer a fresh failure count", async () => {
+		const h = await setup({
+			models: [
+				{ id: "trigger-model", contextWindow: 16_000, maxTokens: 2_048 },
+				{ id: "bigger-model", contextWindow: 16_000, maxTokens: 4_096 },
+			],
+		});
+		seed(h, "prior observation ".repeat(3_300));
+		const internals = h.session as unknown as { _runDefaultCompaction: () => Promise<never> };
+		vi.spyOn(internals, "_runDefaultCompaction").mockRejectedValue(new Error("summary model unavailable"));
+
+		h.setResponses([fauxAssistantMessage("answer 0")]);
+		await h.session.prompt("prompt 0");
+		h.setResponses([fauxAssistantMessage("answer 1")]);
+		await h.session.prompt("prompt 1");
+		expect(thresholdFailureCount(h)).toBe(2);
+
+		// A different output cap is a different attempt: the pause does not follow it,
+		// and its own failures start from zero while the original model keeps its count.
+		await h.session.setModel(h.getModel("bigger-model")!);
+		expect(thresholdFailureCount(h, "trigger-model")).toBe(2);
+		expect(thresholdFailureCount(h, "bigger-model")).toBe(0);
+		expect((h.session as unknown as { _thresholdCompactionPaused: () => boolean })._thresholdCompactionPaused()).toBe(
+			false,
+		);
+
+		h.setResponses([fauxAssistantMessage("answer 2")]);
+		await h.session.prompt("prompt 2");
+		expect(thresholdFailureCount(h, "bigger-model")).toBe(1);
+		expect(thresholdFailureCount(h, "trigger-model")).toBe(2);
+		expect(h.eventsOfType("compaction_end").at(-1)?.errorMessage).not.toContain("paused");
+	});
+
+	it("preserves model A's pause even after model B fails on its own", async () => {
+		const h = await setup({
+			models: [
+				{ id: "model-a", contextWindow: 16_000, maxTokens: 2_048 },
+				{ id: "model-b", contextWindow: 16_000, maxTokens: 4_096 },
+			],
+		});
+		seed(h, "prior observation ".repeat(3_300));
+		const truncated = new SummaryFailure("Summarization failed: generation hit the token cap", {
+			provider: "faux",
+			model: "model-a",
+			api: "faux",
+			contextWindow: 16_000,
+			modelMaxTokens: 2_048,
+			inputTokensEstimated: 100,
+			reasoning: "off",
+			attempts: 2,
+			durationMs: 1,
+			stopReason: "length",
+			degradations: ["tight-target"],
+		});
+		const internals = h.session as unknown as {
+			_runDefaultCompaction: () => Promise<never>;
+			_thresholdCompactionPaused: () => boolean;
+		};
+		const failing = vi.spyOn(internals, "_runDefaultCompaction");
+
+		// Model A hits deterministic truncation -> paused immediately.
+		failing.mockRejectedValueOnce(truncated);
+		h.setResponses([fauxAssistantMessage("answer a0")]);
+		await h.session.prompt("prompt a0");
+		expect(internals._thresholdCompactionPaused()).toBe(true);
+		expect(thresholdFailureCount(h, "model-a")).toBe(3);
+
+		// Switch to model B: not paused; one transient failure increments B without overwriting A.
+		await h.session.setModel(h.getModel("model-b")!);
+		expect(internals._thresholdCompactionPaused()).toBe(false);
+		failing.mockRejectedValueOnce(new Error("model B transient failure"));
+		h.setResponses([fauxAssistantMessage("answer b0")]);
+		await h.session.prompt("prompt b0");
+		expect(thresholdFailureCount(h, "model-b")).toBe(1);
+		expect(thresholdFailureCount(h, "model-a")).toBe(3);
+		expect(internals._thresholdCompactionPaused()).toBe(false);
+
+		// Switch back to model A: still paused (not attempted again).
+		await h.session.setModel(h.getModel("model-a")!);
+		expect(internals._thresholdCompactionPaused()).toBe(true);
+		h.setResponses([fauxAssistantMessage("answer a1")]);
+		await h.session.prompt("prompt a1");
+		expect(failing).toHaveBeenCalledTimes(2);
+	});
+
+	it("attributes a failure to the model active when compaction started, even if switched mid-flight", async () => {
+		const h = await setup({
+			models: [
+				{ id: "model-a", contextWindow: 16_000, maxTokens: 2_048 },
+				{ id: "model-b", contextWindow: 16_000, maxTokens: 4_096 },
+			],
+		});
+		seed(h, "prior observation ".repeat(3_300));
+		const truncated = new SummaryFailure("Summarization failed: generation hit the token cap", {
+			provider: "faux",
+			model: "model-a",
+			api: "faux",
+			contextWindow: 16_000,
+			modelMaxTokens: 2_048,
+			inputTokensEstimated: 100,
+			reasoning: "off",
+			attempts: 2,
+			durationMs: 1,
+			stopReason: "length",
+			degradations: ["tight-target"],
+		});
+		const internals = h.session as unknown as {
+			_runDefaultCompaction: () => Promise<never>;
+			_thresholdCompactionPaused: () => boolean;
+		};
+		let countsBeforeModelBAttempt: { modelA: number; modelB: number; pausedOnB: boolean } | undefined;
+		const spy = vi
+			.spyOn(internals, "_runDefaultCompaction")
+			.mockImplementationOnce(async () => {
+				// Simulate the user switching to model B while model A's compaction is in flight.
+				await h.session.setModel(h.getModel("model-b")!);
+				throw truncated;
+			})
+			.mockImplementationOnce(async () => {
+				// Because the failure was attributed to model A (not B), model B is unpaused and gets its own attempt.
+				countsBeforeModelBAttempt = {
+					modelA: thresholdFailureCount(h, "model-a"),
+					modelB: thresholdFailureCount(h, "model-b"),
+					pausedOnB: internals._thresholdCompactionPaused(),
+				};
+				throw new Error("model B transient failure");
+			});
+
+		h.setResponses([fauxAssistantMessage("answer while switched")]);
+		await h.session.prompt("trigger compaction then switch");
+
+		expect(spy).toHaveBeenCalledTimes(2);
+		// Failure from the in-flight compaction was attributed to model A, leaving model B at 0 and unpaused.
+		expect(countsBeforeModelBAttempt).toEqual({ modelA: 3, modelB: 0, pausedOnB: false });
+		// After model B's own single transient failure, model A remains paused and model B is at 1 (unpaused).
+		expect(thresholdFailureCount(h, "model-a")).toBe(3);
+		expect(thresholdFailureCount(h, "model-b")).toBe(1);
+		expect(h.session.model?.id).toBe("model-b");
+		expect(internals._thresholdCompactionPaused()).toBe(false);
+
+		// Persisted failure diagnostics attribute the first attempt to model A's fingerprint.
+		const failureEntries = h.sessionManager
+			.getEntries()
+			.filter((entry) => entry.type === "custom" && entry.customType === "step-compaction-failure");
+		expect(failureEntries[0]).toMatchObject({
+			data: {
+				fingerprint: expect.stringContaining("faux/model-a|maxTokens=2048|window=16000|"),
+			},
+		});
+
+		// Switching back to model A shows model A is still paused.
+		await h.session.setModel(h.getModel("model-a")!);
+		expect(internals._thresholdCompactionPaused()).toBe(true);
+	});
+
+	it("bounds the number of tracked failure fingerprints", async () => {
+		const h = await setup();
+		const internals = h.session as unknown as {
+			_thresholdCompactionFailures: Map<string, number>;
+			_recordThresholdCompactionFailure: (fingerprint: string, deterministic?: boolean) => void;
+		};
+		for (let i = 0; i < 25; i++) {
+			internals._recordThresholdCompactionFailure(`provider/model-${i}|maxTokens=2048|window=16000|thinking=low`);
+		}
+		expect(internals._thresholdCompactionFailures.size).toBe(16);
+		expect(
+			internals._thresholdCompactionFailures.has("provider/model-0|maxTokens=2048|window=16000|thinking=low"),
+		).toBe(false);
+		expect(
+			internals._thresholdCompactionFailures.has("provider/model-24|maxTokens=2048|window=16000|thinking=low"),
+		).toBe(true);
+	});
+
 	it("resumes automatic compaction after a successful manual compaction", async () => {
 		const h = await setup();
 		seed(h, "prior observation ".repeat(3_300));
@@ -189,7 +442,7 @@ describe("compaction trigger policy v2", () => {
 		expect(ends.map((event) => event.errorMessage === undefined)).toEqual([false, false, false, false]);
 		expect(ends.some((event) => event.errorMessage?.includes("paused"))).toBe(false);
 		// Each attempt persisted a compaction, so none of them may count as a failure.
-		expect((h.session as unknown as { _thresholdCompactionFailures: number })._thresholdCompactionFailures).toBe(0);
+		expect(thresholdFailureCount(h)).toBe(0);
 	});
 
 	it("keeps the compacted context when a chained request hook returns only a thinking update", async () => {

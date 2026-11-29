@@ -43,6 +43,19 @@ Non-cancelled failures append a versioned `step-compaction-failure` custom entry
 
 A `length` response remains an incomplete summary and is never saved as a successful checkpoint. Check model output limits and input headroom rather than assuming increasing `reserveTokens` increases the output cap. Transient transport failures use the existing bounded retry policy; deterministic malformed responses and cancellations do not become network retries.
 
+A `length` response is not immediately fatal: reasoning shares the model's output cap with the summary body, so a request that thinks too much can truncate a summary that would otherwise fit. Applicable recovery steps run in order and are recorded in `degradations` (alongside per-attempt telemetry in `attemptDetails`):
+
+1. `thinking-off` — when reasoning was enabled on the request, resend the unchanged input with reasoning removed.
+2. `tight-target` — resend with a tightened prompt length target appended to the prompt (preserved across any subsequent input-overflow reductions).
+
+When reasoning was already off, `thinking-off` is skipped so every retry changes either request options or the prompt. When all applicable steps are spent, the truncated response is reported as a failure with the steps already applied. This is a deterministic failure: an identical request, model and cap cannot succeed on retry, so automatic threshold compaction pauses that attempt fingerprint on the first occurrence instead of after the transient-failure limit.
+
+### Summarization Request Policy
+
+Reasoning and the summary body share one output cap. The session's thinking level is therefore only a ceiling: `compaction.thinkingLevel` (default `low`) caps it, `"inherit"` restores the old behavior of passing the session level through, and the resolved level never climbs above that ceiling (picking the highest supported level at or below the ceiling, or falling back to `"off"` when none is supported).
+
+`compaction.summaryTargetTokens` (default 16000) sets a prompt-level length target (capped at half the model's output limit) and a prompt ceiling guideline (`min(2 * target, floor(0.75 * model.maxTokens))`). These numbers guide the prompt rather than setting an HTTP `max_tokens` cap: the provider still sizes HTTP output from the model's output limit, and a complete summary exceeding the prompt ceiling is still accepted and recorded in `CompactionDetails` (`summaryTokens`, `previousSummaryTokens`, `summaryOverBudget`, and per-stage `stageUsage`). The update prompt consolidates rather than copies the previous summary forward, so the summary converges instead of growing monotonically across compactions.
+
 ## Compaction
 
 ### When It Triggers
@@ -62,7 +75,7 @@ Step checks the threshold once immediately before every model request: before th
 
 Token counts use the last valid assistant usage plus estimates of messages added after it, priced at four UTF-8 bytes per token (English prose and code sit near that ratio; CJK text is counted at its real cost instead of a quarter of it). Usage reported before the latest compaction is ignored, because it measured the previous, larger context; without trustworthy usage, the estimate also includes the system prompt and tool schemas.
 
-If automatic threshold compaction fails three times in a row, it pauses for the session and the third failure's message says so; while paused, Step does not measure or attempt automatic compaction. An unexpected error while measuring or preparing maintenance also counts, is recorded as a `step-compaction-failure` entry, and the request is sent unchanged. Cancelled compactions, extension cancellations, and errors raised after a compaction was saved do not count. A successful compaction (including `/compact`), an accepted CLM edit, a model switch, or a registry update that changes the model's context window resumes it. Overflow recovery is unaffected.
+If automatic threshold compaction fails three times in a row for the same attempt fingerprint (`provider/model | maxTokens | window | summary thinking level`) — or once when truncation recovery is exhausted — automatic compaction pauses for that fingerprint and the failure message says so; while paused, Step does not measure or attempt automatic compaction for that fingerprint. Switching to a different model, output cap, context window, or compaction thinking level produces a different fingerprint with its own failure budget, while switching back keeps the paused fingerprint paused until a compaction or CLM edit succeeds (bounded across distinct fingerprints, and failures are attributed to the fingerprint captured before the attempt started). An unexpected error while measuring or preparing maintenance also counts, is recorded as a `step-compaction-failure` entry, and the request is sent unchanged. Cancelled compactions, extension cancellations, and errors raised after a compaction was saved do not count. A successful compaction (including `/compact`) or an accepted CLM edit clears recorded failure counts and resumes automatic compaction. Overflow recovery is unaffected.
 
 Set `triggerPolicy = "legacy"` to restore the previous `contextWindow - reserveTokens` threshold, checkpoints (including compaction right after a final answer), and token measurement.
 
@@ -440,6 +453,8 @@ Configure compaction in `~/.stepcode/config.toml` or trusted `<project-dir>/.ste
 enabled = true
 triggerRatio = 0.9
 keepRecentTokens = 20000
+thinkingLevel = "low"
+summaryTargetTokens = 16000
 
 [compaction.modelTriggerRatios]
 "my-provider/small-window-model" = 0.8
@@ -454,6 +469,8 @@ keepRecentTokens = 20000
 | `triggerPolicy` | `"v2"` | `"legacy"` restores the previous threshold and checkpoints |
 | `reserveTokens` | `16384` | Legacy trigger headroom; when set explicitly, also caps the v2 trigger at `contextWindow - reserveTokens` |
 | `keepRecentTokens` | `20000` | Recent tokens to keep (not summarized) |
+| `thinkingLevel` | `"low"` | Thinking-level ceiling for summarization requests (never climbs above the ceiling); `"inherit"` keeps the session level |
+| `summaryTargetTokens` | `16000` | Prompt-level token target for the summary (capped at half the model's output limit; not an HTTP `max_tokens` cap) |
 
 Invalid trigger values fall back to their defaults and are reported as settings warnings at startup.
 

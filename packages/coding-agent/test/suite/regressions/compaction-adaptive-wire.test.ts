@@ -12,9 +12,9 @@ import { createHarness, getMessageText, type Harness } from "../harness.ts";
 
 const SYSTEM_SHA256 = "7f4677db342c3991df3ed0ba729c514db1772ef7af4c39155d2a0d87d08b12bb";
 const TEMPLATE_SHA256 = {
-	history: "4379f7f63f9fbd36f3f273e94b9566d78967e2e938e4b483957bf67266490572",
-	prefix: "0a355395dcd867cb08c3be3229d31475b3a468c51021489fcca4fab6c967cdb6",
-	update: "90546e9b55c76b8ac2570b98b0d2849cb3808f102097f52f643b00253edbb333",
+	history: "0d206de35a65d1c77d9f225856230c206a8fe10e956ef6d399e5aecc15b2681f",
+	prefix: "d8efe4ffef9a80e693fe4ec6b33ceea07e1bca1ad265068269d4e861178671b2",
+	update: "58659402da8ac7ff37378038df3c3d75f708b1314babf418cae5977d185654a4",
 };
 const GOAL = "SYNTHETIC_GOAL: preserve the parser API and finish the existing plan.";
 const ZERO_USAGE = {

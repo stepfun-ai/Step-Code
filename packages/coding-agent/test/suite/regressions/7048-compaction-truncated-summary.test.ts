@@ -40,7 +40,11 @@ describe("#7048 truncated compaction summaries", () => {
 	it("does not persist a length-limited summary", async () => {
 		harness = await createHarness();
 		seedCompactableSession(harness);
-		harness.setResponses([fauxAssistantMessage("partial summar", { stopReason: "length" })]);
+		// Every attempt is truncated: the recovery ladder (drop reasoning, tighten the
+		// target) is spent and the partial text still must not become a checkpoint.
+		harness.setResponses(
+			Array.from({ length: 4 }, () => fauxAssistantMessage("partial summar", { stopReason: "length" })),
+		);
 
 		await expect(harness.session.compact()).rejects.toThrow("generation hit the token cap");
 		expect(harness.sessionManager.getEntries().filter((entry) => entry.type === "compaction")).toHaveLength(0);

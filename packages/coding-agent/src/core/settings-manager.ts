@@ -11,6 +11,12 @@ import { normalizePath, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
 import { type AutoClmSettings, resolveAutoClmSettings } from "./compaction/live-context/auto-options.ts";
 import type { ContextProjectionMode } from "./compaction/projection.ts";
+import {
+	type CompactionThinkingLevelSetting,
+	DEFAULT_COMPACTION_SUMMARY_TARGET_TOKENS,
+	DEFAULT_COMPACTION_THINKING_LEVEL,
+	isCompactionThinkingLevelSetting,
+} from "./compaction/summary-policy.ts";
 import { type CompactionTriggerSettings, resolveCompactionTriggerSettings } from "./compaction/trigger-policy.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dispatcher.ts";
 import type {
@@ -25,6 +31,7 @@ import type {
 	WarningSettings,
 } from "./settings-schema.ts";
 
+export type { CompactionThinkingLevelSetting } from "./compaction/summary-policy.ts";
 export type {
 	BranchSummarySettings,
 	CompactionSettings,
@@ -830,17 +837,43 @@ export class SettingsManager {
 		return resolveAutoClmSettings(this.settings.compaction?.autoClm);
 	}
 
+	/**
+	 * Thinking level ceiling for summarization requests. `inherit` keeps the
+	 * session level, which is the pre-P0-1 behavior. Reasoning shares the model's
+	 * output cap with the summary body, so an uncapped level truncates the
+	 * summary on adaptive-thinking models; the default is `low`. Invalid values
+	 * were reported when settings loaded and fall back to the default.
+	 */
+	getCompactionThinkingLevel(): CompactionThinkingLevelSetting {
+		const setting = this.settings.compaction?.thinkingLevel;
+		// Fail closed on anything the schema would have rejected, so a value that
+		// bypassed load-time validation cannot reach the request as-is.
+		return isCompactionThinkingLevelSetting(setting) ? setting : DEFAULT_COMPACTION_THINKING_LEVEL;
+	}
+
+	/** Token target for the generated summary; the provider still caps it. */
+	getCompactionSummaryTargetTokens(): number {
+		const setting = this.settings.compaction?.summaryTargetTokens;
+		return typeof setting === "number" && Number.isInteger(setting) && setting > 0
+			? setting
+			: DEFAULT_COMPACTION_SUMMARY_TARGET_TOKENS;
+	}
+
 	getCompactionSettings(): {
 		enabled: boolean;
 		reserveTokens: number;
 		keepRecentTokens: number;
 		contextProjection: ContextProjectionMode;
+		thinkingLevel: CompactionThinkingLevelSetting;
+		summaryTargetTokens: number;
 	} {
 		return {
 			enabled: this.getCompactionEnabled(),
 			reserveTokens: this.getCompactionReserveTokens(),
 			keepRecentTokens: this.getCompactionKeepRecentTokens(),
 			contextProjection: this.getContextProjectionMode(),
+			thinkingLevel: this.getCompactionThinkingLevel(),
+			summaryTargetTokens: this.getCompactionSummaryTargetTokens(),
 		};
 	}
 

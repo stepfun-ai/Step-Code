@@ -91,6 +91,7 @@ import {
 	type ProjectionByRuleStats,
 	prepareCompaction,
 	projectContextForRequest,
+	resolveCompactionThinkingLevel,
 	resolveCompactionThreshold,
 	shouldCompact,
 } from "./compaction/index.ts";
@@ -102,7 +103,12 @@ import {
 	type LiveContextStatus,
 } from "./compaction/live-context/manager.ts";
 import { StableContextNotices } from "./compaction/live-context/stable-notices.ts";
-import { formatRetryPolicy, formatSummaryDiagnostics, SummaryFailure } from "./compaction/summary-diagnostics.ts";
+import {
+	formatRetryPolicy,
+	formatSummaryDiagnostics,
+	isTruncatedSummaryFailure,
+	SummaryFailure,
+} from "./compaction/summary-diagnostics.ts";
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "./defaults.ts";
 import { SessionExecutionTrace } from "./execution-trace.ts";
 import { exportSessionToHtml, type ToolHtmlRenderer } from "./export-html/index.ts";
@@ -454,6 +460,23 @@ function estimateRequestOverheadTokens(context: AgentContext): number {
 /** Consecutive automatic threshold-compaction failures after which v2 pauses automatic compaction. */
 const AUTO_COMPACTION_FAILURE_LIMIT = 3;
 
+/** Maximum distinct attempt fingerprints retained in the threshold-compaction breaker. */
+const MAX_THRESHOLD_COMPACTION_FAILURE_FINGERPRINTS = 16;
+
+function formatDeterministicCompactionPauseMessage(degradations?: string[]): string {
+	const droppedReasoning = degradations?.includes("thinking-off") ?? false;
+	const tightenedTarget = degradations?.includes("tight-target") ?? false;
+	const qualifier =
+		droppedReasoning && tightenedTarget
+			? "even after dropping reasoning and tightening the target"
+			: tightenedTarget
+				? "even after tightening the target"
+				: droppedReasoning
+					? "even after dropping reasoning"
+					: "even after truncation recovery";
+	return `\nAutomatic compaction is paused: the summary hit the output limit ${qualifier}. Run /compact to retry; a successful compaction resumes it.`;
+}
+
 /**
  * Commands `_handleLiveContextCommand` answers itself, before any registered
  * extension command. They are dispatched by `prompt()` like any other command,
@@ -529,8 +552,14 @@ export class AgentSession {
 	private _autoClmAbortController?: AbortController;
 	private _manualClm = false;
 	private _nativeThresholdBoundary?: string;
-	/** Consecutive failed automatic threshold compactions; v2 pauses automatic compaction at the limit. */
-	private _thresholdCompactionFailures = 0;
+	/**
+	 * Consecutive failed automatic threshold compactions, keyed by the identity of each
+	 * attempt that failed (bounded to {@link MAX_THRESHOLD_COMPACTION_FAILURE_FINGERPRINTS}).
+	 * A different summarizer, output cap, context window or thinking level is a genuinely
+	 * new attempt whose failures start from zero without overwriting earlier fingerprints;
+	 * switching back to a previously failed key resumes its count until a compaction succeeds.
+	 */
+	private readonly _thresholdCompactionFailures = new Map<string, number>();
 	/**
 	 * What `_runAgentPrompt` measured for the prompt's first request. The before-request hook skips its
 	 * check only when the outgoing request still matches, so input added afterwards is measured again.
@@ -868,10 +897,12 @@ export class AgentSession {
 		// While paused, skip measurement too: a persistent estimator fault must stop being retried.
 		if (this._thresholdCompactionPaused()) return context;
 		const previousCompaction = getLatestCompactionEntry(this.sessionManager.getBranch())?.id;
+		// The model and attempt identity the request will use; a maintenance fault is counted against it.
+		const model = this.model;
+		const attemptFingerprint = model ? this._thresholdCompactionFingerprint(model) : undefined;
 		try {
 			const automatic = await this._runAutomaticClm(context, signal);
 			if (!automatic?.attempted) {
-				const model = this.model;
 				if (
 					model &&
 					model.contextWindow > 0 &&
@@ -888,7 +919,7 @@ export class AgentSession {
 		} catch (error) {
 			// Maintenance is optional for this request: send it as-is, and let overflow recovery cover a
 			// request that does not fit. _runAutoCompaction reports its own failures.
-			if (!signal?.aborted) this._recordMaintenanceFault(error);
+			if (!signal?.aborted) this._recordMaintenanceFault(error, model, attemptFingerprint);
 		}
 		// Only native compaction rebuilds canonical state. Otherwise keep the loop context
 		// while CLM overlays its existing prefix.
@@ -939,18 +970,67 @@ export class AgentSession {
 	}
 
 	/** Automatic threshold maintenance pauses after repeated failures until a compaction succeeds. */
-	private _thresholdCompactionPaused(): boolean {
-		return this._usesTriggerPolicyV2() && this._thresholdCompactionFailures >= AUTO_COMPACTION_FAILURE_LIMIT;
+	private _thresholdCompactionPaused(fingerprint?: string): boolean {
+		if (!this._usesTriggerPolicyV2()) return false;
+		const key = fingerprint ?? (this.model ? this._thresholdCompactionFingerprint(this.model) : undefined);
+		if (!key) return false;
+		// Only the attempt that failed is paused. A different summarizer, output cap,
+		// window or thinking level gets its own chance, so the pause must not follow it.
+		return (this._thresholdCompactionFailures.get(key) ?? 0) >= AUTO_COMPACTION_FAILURE_LIMIT;
+	}
+
+	/**
+	 * Identity of an automatic threshold compaction attempt. Everything that decides
+	 * whether the same request can succeed again is part of it: the summarizer, its
+	 * output cap, the context window that sets the trigger, and the thinking level the
+	 * summary request will use. Switching models to another key gets its own count;
+	 * switching back resumes the original key's count.
+	 */
+	private _thresholdCompactionFingerprint(model: Model<any>, thinkingLevel?: ThinkingLevel): string {
+		const effectiveThinking =
+			thinkingLevel ??
+			resolveCompactionThinkingLevel(model, this.thinkingLevel, this.settingsManager.getCompactionThinkingLevel());
+		return [
+			`${model.provider}/${model.id}`,
+			`maxTokens=${model.maxTokens}`,
+			`window=${model.contextWindow}`,
+			`thinking=${effectiveThinking}`,
+		].join("|");
+	}
+
+	/** Record a threshold-compaction failure against the snapshotted attempt fingerprint. */
+	private _recordThresholdCompactionFailure(fingerprint: string, deterministic = false): void {
+		const previous = this._thresholdCompactionFailures.get(fingerprint) ?? 0;
+		// Refresh insertion order so recently active keys are kept over older ones.
+		this._thresholdCompactionFailures.delete(fingerprint);
+		// A deterministic failure (the recovery ladder is spent) cannot succeed on an
+		// identical retry, so it saturates the budget instead of spending it one by one.
+		this._thresholdCompactionFailures.set(fingerprint, deterministic ? AUTO_COMPACTION_FAILURE_LIMIT : previous + 1);
+		while (this._thresholdCompactionFailures.size > MAX_THRESHOLD_COMPACTION_FAILURE_FINGERPRINTS) {
+			const oldest = this._thresholdCompactionFailures.keys().next().value;
+			if (oldest === undefined) break;
+			this._thresholdCompactionFailures.delete(oldest);
+		}
+	}
+
+	/** Clear recorded failure counts after a compaction or CLM edit succeeded. */
+	private _clearThresholdCompactionFailures(): void {
+		this._thresholdCompactionFailures.clear();
 	}
 
 	/**
 	 * Record an unexpected throw while measuring or preparing automatic maintenance. It is persisted as a
 	 * compaction failure diagnostic and counts toward the pause, so a persistent fault stops being retried.
 	 */
-	private _recordMaintenanceFault(error: unknown): void {
-		this._thresholdCompactionFailures++;
+	private _recordMaintenanceFault(
+		error: unknown,
+		model: Model<any> | undefined = this.model,
+		fingerprint?: string,
+	): void {
+		const key = fingerprint ?? (model ? this._thresholdCompactionFingerprint(model) : undefined);
+		if (key) this._recordThresholdCompactionFailure(key);
 		try {
-			this._recordCompactionFailure(error, "threshold");
+			this._recordCompactionFailure(error, "threshold", { model, fingerprint: key });
 		} catch {
 			// Callers must not throw; the counted failure above still bounds retries.
 		}
@@ -1187,7 +1267,7 @@ export class AgentSession {
 		}
 		if (!result.attempted) return result;
 		// An accepted CLM edit is a successful automatic maintenance; it ends a failure streak.
-		if (result.accepted) this._thresholdCompactionFailures = 0;
+		if (result.accepted) this._clearThresholdCompactionFailures();
 		if (result.outcome) this._emit({ type: "live_context", outcome: result.outcome });
 		this._emit({ type: "auto_clm_end", result });
 		if (result.fallback && !signal?.aborted && !interrupted()) {
@@ -1430,16 +1510,24 @@ export class AgentSession {
 		});
 	}
 
-	private _recordCompactionFailure(error: unknown, reason: "manual" | "threshold" | "overflow"): string {
+	private _recordCompactionFailure(
+		error: unknown,
+		reason: "manual" | "threshold" | "overflow",
+		context?: { model?: Model<any>; fingerprint?: string },
+	): string {
 		const settings = this.settingsManager.getCompactionSettings();
 		const retry = this.settingsManager.getRetrySettings();
 		const message = redactSecretString(error instanceof Error ? error.message : String(error));
-		const diagnostics = error instanceof SummaryFailure ? error.diagnostics : undefined;
-		const model = this.model;
-		const configuration = `Compaction settings: reserveTokens=${settings.reserveTokens}, keepRecentTokens=${settings.keepRecentTokens}; ${formatRetryPolicy(retry)}; configurationSource=unknown.`;
+		const rawDiagnostics = error instanceof SummaryFailure ? error.diagnostics : undefined;
+		const diagnostics =
+			rawDiagnostics && context?.fingerprint && !rawDiagnostics.fingerprint
+				? { ...rawDiagnostics, fingerprint: context.fingerprint }
+				: rawDiagnostics;
+		const model = context?.model ?? this.model;
+		const configuration = `Compaction settings: reserveTokens=${settings.reserveTokens}, keepRecentTokens=${settings.keepRecentTokens}, thinkingLevel=${settings.thinkingLevel}, summaryTargetTokens=${settings.summaryTargetTokens}; ${formatRetryPolicy(retry)}; configurationSource=unknown.`;
 		const request = diagnostics
 			? formatSummaryDiagnostics(diagnostics)
-			: `Selected model (request not observed): provider=${model?.provider ?? "unknown"}, model=${model?.id ?? "unknown"}, contextWindow=${model?.contextWindow ?? "unknown"}, model.maxTokens=${model?.maxTokens ?? "unknown"}.`;
+			: `Selected model (request not observed): provider=${model?.provider ?? "unknown"}, model=${model?.id ?? "unknown"}, contextWindow=${model?.contextWindow ?? "unknown"}, model.maxTokens=${model?.maxTokens ?? "unknown"}${context?.fingerprint ? `, fingerprint=${context.fingerprint}` : ""}.`;
 		let result = redactSecretString(`${message}\n${request}\n${configuration}`);
 		try {
 			this.sessionManager.appendCustomEntry("step-compaction-failure", {
@@ -1447,7 +1535,13 @@ export class AgentSession {
 				reason,
 				errorMessage: message,
 				diagnostics,
-				settings: { reserveTokens: settings.reserveTokens, keepRecentTokens: settings.keepRecentTokens },
+				...(context?.fingerprint ? { fingerprint: context.fingerprint } : {}),
+				settings: {
+					reserveTokens: settings.reserveTokens,
+					keepRecentTokens: settings.keepRecentTokens,
+					thinkingLevel: settings.thinkingLevel,
+					summaryTargetTokens: settings.summaryTargetTokens,
+				},
 				retry: { enabled: retry.enabled, maxRetries: retry.maxRetries, baseDelayMs: retry.baseDelayMs },
 				configurationSource: "unknown",
 			});
@@ -1634,7 +1728,7 @@ export class AgentSession {
 				this.agent.state.messages,
 				signal ?? this._agentRunAbortController?.signal,
 			);
-			if (outcome?.accepted) this._thresholdCompactionFailures = 0;
+			if (outcome?.accepted) this._clearThresholdCompactionFailures();
 			if (outcome) this._emit({ type: "live_context", outcome });
 		}
 	};
@@ -3216,8 +3310,6 @@ export class AgentSession {
 		source: "set" | "cycle" | "restore",
 	): Promise<void> {
 		if (modelsAreEqual(previousModel, nextModel)) return;
-		// A different model has its own window and summarizer behavior; give automatic compaction a fresh start.
-		this._thresholdCompactionFailures = 0;
 		await this._extensionRunner.emit({
 			type: "model_select",
 			model: nextModel,
@@ -3483,7 +3575,17 @@ export class AgentSession {
 		signal: AbortSignal,
 		env: Record<string, string> | undefined,
 		reason: "manual" | "threshold" | "overflow",
+		thinkingLevelOverride?: ThinkingLevel,
 	): Promise<CompactionResult> {
+		// Reasoning shares the output cap with the summary body, so the session level
+		// is capped by `compaction.thinkingLevel` instead of being inherited as-is.
+		const thinkingLevel =
+			thinkingLevelOverride ??
+			resolveCompactionThinkingLevel(
+				requestModel,
+				this.thinkingLevel,
+				this.settingsManager.getCompactionThinkingLevel(),
+			);
 		return this._trace.withSummaryPurpose("compaction", () =>
 			compact(
 				preparation,
@@ -3492,7 +3594,7 @@ export class AgentSession {
 				headers,
 				customInstructions,
 				signal,
-				this.thinkingLevel,
+				thinkingLevel,
 				this.agent.streamFunction,
 				env,
 				this.settingsManager.getRetrySettings(),
@@ -3522,13 +3624,16 @@ export class AgentSession {
 		this._compactionAbortController = new AbortController();
 		this._emit({ type: "compaction_start", reason: "manual" });
 		let fromExtension = false;
+		let attemptModel: Model<any> | undefined;
 
 		try {
 			if (!this.model) {
 				throw new Error(formatNoModelSelectedMessage());
 			}
+			attemptModel = this.model;
 
 			const { model: requestModel, apiKey, headers, env } = await this._getSummarizationRequestAuth(this.model);
+			attemptModel = requestModel;
 
 			const pathEntries = this.sessionManager.getBranch();
 			const settings = this.settingsManager.getCompactionSettings();
@@ -3621,7 +3726,7 @@ export class AgentSession {
 				usage,
 			);
 			this._trace.recordSummary("compaction", compactionEntryId);
-			this._thresholdCompactionFailures = 0;
+			this._clearThresholdCompactionFailures();
 			const newEntries = this.sessionManager.getEntries();
 			const sessionContext = this.sessionManager.buildSessionContext();
 			this.agent.state.messages = sessionContext.messages;
@@ -3665,7 +3770,7 @@ export class AgentSession {
 			const aborted = message === "Compaction cancelled" || (error instanceof Error && error.name === "AbortError");
 			const errorMessage = aborted
 				? undefined
-				: `Compaction failed: ${this._recordCompactionFailure(error, "manual")}`;
+				: `Compaction failed: ${this._recordCompactionFailure(error, "manual", { model: attemptModel })}`;
 			this._compactionAbortController = undefined;
 			this._emit({
 				type: "compaction_end",
@@ -3921,6 +4026,8 @@ export class AgentSession {
 		let started = false;
 		let committed = false;
 		let fromExtension = false;
+		let attemptModel: Model<any> | undefined;
+		let attemptFingerprint: string | undefined;
 
 		try {
 			if (!this.model) {
@@ -3928,7 +4035,27 @@ export class AgentSession {
 				return false;
 			}
 
-			const { model: requestModel, apiKey, headers, env } = await this._getSummarizationRequestAuth(this.model);
+			// Snapshot the model and thinking settings before awaiting auth or streaming so
+			// switching models/levels mid-compaction still attributes any failure to this attempt.
+			const selectedModel = this.model;
+			const attemptSessionThinkingLevel = this.thinkingLevel;
+			const compactionThinkingSetting = this.settingsManager.getCompactionThinkingLevel();
+			attemptModel = selectedModel;
+			const selectedThinking = resolveCompactionThinkingLevel(
+				selectedModel,
+				attemptSessionThinkingLevel,
+				compactionThinkingSetting,
+			);
+			attemptFingerprint = this._thresholdCompactionFingerprint(selectedModel, selectedThinking);
+
+			const { model: requestModel, apiKey, headers, env } = await this._getSummarizationRequestAuth(selectedModel);
+			attemptModel = requestModel;
+			const requestThinking = resolveCompactionThinkingLevel(
+				requestModel,
+				attemptSessionThinkingLevel,
+				compactionThinkingSetting,
+			);
+			attemptFingerprint = this._thresholdCompactionFingerprint(requestModel, requestThinking);
 
 			if (runSignal?.aborted) return false;
 
@@ -4017,6 +4144,7 @@ export class AgentSession {
 					this._autoCompactionAbortController.signal,
 					env,
 					reason,
+					requestThinking,
 				);
 				summary = compactResult.summary;
 				firstKeptEntryId = compactResult.firstKeptEntryId;
@@ -4056,7 +4184,7 @@ export class AgentSession {
 			);
 			this._trace.recordSummary("compaction", compactionEntryId);
 			committed = true;
-			this._thresholdCompactionFailures = 0;
+			this._clearThresholdCompactionFailures();
 			const newEntries = this.sessionManager.getEntries();
 			const sessionContext = this.sessionManager.buildSessionContext();
 			this.agent.state.messages = sessionContext.messages;
@@ -4107,7 +4235,12 @@ export class AgentSession {
 		} catch (error) {
 			if (started) {
 				const aborted = this._autoCompactionAbortController?.signal.aborted ?? false;
-				const failureDetails = aborted ? undefined : this._recordCompactionFailure(error, reason);
+				const failureDetails = aborted
+					? undefined
+					: this._recordCompactionFailure(error, reason, {
+							model: attemptModel,
+							fingerprint: attemptFingerprint,
+						});
 				if (aborted) this._lastAutoCompactionFailure = "Automatic compaction was cancelled.";
 				let formattedErrorMessage = aborted
 					? undefined
@@ -4117,10 +4250,17 @@ export class AgentSession {
 				if (formattedErrorMessage) this._lastAutoCompactionFailure = formattedErrorMessage;
 				// A throw after the compaction was persisted (for example from a session_compact
 				// handler) is not a failed compaction, so it does not count toward the pause.
-				if (!aborted && !committed && reason === "threshold") {
-					this._thresholdCompactionFailures++;
-					if (this._thresholdCompactionPaused()) {
-						formattedErrorMessage += `\nAutomatic compaction is paused for this session after ${AUTO_COMPACTION_FAILURE_LIMIT} consecutive failures. Run /compact to retry; a successful compaction resumes it.`;
+				if (!aborted && !committed && reason === "threshold" && attemptFingerprint) {
+					// A summary the degradation ladder could not rescue is deterministic: the
+					// same request, model and cap fail again, so pause immediately instead of
+					// repeating it for the remaining transient-failure budget.
+					const deterministic = error instanceof SummaryFailure && isTruncatedSummaryFailure(error);
+					this._recordThresholdCompactionFailure(attemptFingerprint, deterministic);
+					if (this._thresholdCompactionPaused(attemptFingerprint)) {
+						const degradations = error instanceof SummaryFailure ? error.diagnostics.degradations : undefined;
+						formattedErrorMessage += deterministic
+							? formatDeterministicCompactionPauseMessage(degradations)
+							: `\nAutomatic compaction is paused for this session after ${AUTO_COMPACTION_FAILURE_LIMIT} consecutive failures. Run /compact to retry; a successful compaction resumes it.`;
 					}
 				}
 				this._emit({
@@ -4262,8 +4402,7 @@ export class AgentSession {
 		}
 
 		this.agent.state.model = refreshedModel;
-		// A changed window moves the trigger, like a model switch; give automatic compaction a fresh start.
-		if (refreshedModel.contextWindow !== currentModel.contextWindow) this._thresholdCompactionFailures = 0;
+		// A changed window moves the trigger; the failure fingerprint already covers it.
 	}
 
 	private _bindExtensionCore(runner: ExtensionRunner): void {
