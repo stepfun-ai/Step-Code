@@ -256,6 +256,8 @@ async function executeFallback(
 	return { questions, answers, cancelled: false };
 }
 
+const CLARIFY_DIALOG_OPTIONS = { waitingForApproval: true } as const;
+
 async function executeNativeDialog(
 	questions: NormalizedQuestion[],
 	ctx: ExtensionContext,
@@ -516,7 +518,7 @@ async function executeNativeDialog(
 				cachedLines = undefined;
 			},
 		};
-	});
+	}, CLARIFY_DIALOG_OPTIONS);
 }
 
 async function executeQuestionnaire(
