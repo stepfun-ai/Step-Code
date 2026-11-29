@@ -534,6 +534,104 @@ describe("TUI resize handling", () => {
 	});
 });
 
+describe("TUI shrink after interaction", () => {
+	// A transcript taller than the screen with a tall selector below it, then the
+	// selector closes. Mirrors `/model` followed by Esc in the regular renderer.
+	const transcript = Array.from({ length: 14 }, (_, index) => `history ${index}`);
+	const selector = Array.from({ length: 6 }, (_, index) => `selector ${index}`);
+	const lastNonBlankRow = (viewport: string[]): number =>
+		viewport.reduce((last, line, row) => (line.trim() ? row : last), -1);
+
+	/** Typing replaces only the prompt row, like an editor below a transcript. */
+	class PromptComponent extends TestComponent {
+		handleInput(data: string): void {
+			this.lines = [...this.lines.slice(0, -1), data];
+		}
+	}
+
+	async function openAndClose(close: (tui: TuiMainScreen, input: PromptComponent) => void) {
+		const terminal = new VirtualTerminal(40, 10);
+		const tui = new TuiMainScreen(terminal);
+		const input = new PromptComponent();
+		input.lines = [...transcript, ...selector, "> prompt"];
+		tui.addChild(input);
+		tui.setFocus(input);
+		tui.start();
+		await terminal.waitForRender();
+		const redrawsBefore = tui.fullRedraws;
+		input.lines = [...transcript, "> prompt"];
+		close(tui, input);
+		await terminal.waitForRender();
+		return { terminal, tui, input, redrawsBefore };
+	}
+
+	it("reanchors the input on the next keystroke after a background shrink", async () => {
+		// The shrink itself arrives as a background update (no interaction).
+		const { terminal, tui, redrawsBefore } = await openAndClose((ui) => ui.requestRender());
+		try {
+			// Background shrink alone leaves the gap (no wipe while the user may read scrollback).
+			let viewport = terminal.getViewport();
+			assert.strictEqual(tui.fullRedraws, redrawsBefore);
+			assert.ok(lastNonBlankRow(viewport) < 9, `expected a gap, got ${JSON.stringify(viewport)}`);
+
+			// The next keystroke heals it.
+			terminal.sendInput("> typed");
+			await terminal.waitForRender();
+			viewport = terminal.getViewport();
+			assert.ok(tui.fullRedraws > redrawsBefore);
+			assert.strictEqual(lastNonBlankRow(viewport), 9);
+			assert.strictEqual(viewport[9]?.trim(), "> typed");
+			assert.ok(viewport[8]?.includes("history 13"));
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("pins the input to the bottom when focus moves with the shrink", async () => {
+		const { terminal, tui, input, redrawsBefore } = await openAndClose((ui, component) => {
+			ui.setFocus(null);
+			ui.setFocus(component);
+			ui.requestRender();
+		});
+		try {
+			const viewport = terminal.getViewport();
+			assert.ok(tui.fullRedraws > redrawsBefore);
+			assert.strictEqual(lastNonBlankRow(viewport), 9);
+			assert.strictEqual(viewport[9]?.trim(), "> prompt");
+			assert.deepStrictEqual(input.lines.at(-1), "> prompt");
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("pins the input to the bottom for a requested interaction frame", async () => {
+		const { terminal, tui, redrawsBefore } = await openAndClose((ui) =>
+			ui.requestRender(false, { interaction: true }),
+		);
+		try {
+			assert.ok(tui.fullRedraws > redrawsBefore);
+			assert.strictEqual(lastNonBlankRow(terminal.getViewport()), 9);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("does not redraw again once the document fills the screen", async () => {
+		const { terminal, tui } = await openAndClose((ui) => ui.requestRender(false, { interaction: true }));
+		try {
+			const redraws = tui.fullRedraws;
+			terminal.sendInput("> a");
+			await terminal.waitForRender();
+			terminal.sendInput("> ab");
+			await terminal.waitForRender();
+			assert.strictEqual(tui.fullRedraws, redraws);
+			assert.strictEqual(terminal.getViewport()[9]?.trim(), "> ab");
+		} finally {
+			tui.stop();
+		}
+	});
+});
+
 describe("TUI content shrinkage", () => {
 	it("clears empty rows when content shrinks significantly", async () => {
 		const terminal = new VirtualTerminal(40, 10);

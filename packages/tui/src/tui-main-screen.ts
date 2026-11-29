@@ -322,6 +322,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 
 	protected doRender(): void {
 		if (this.stopped) return;
+		const followsInteraction = this.consumeInteractionRender();
 		const width = this.terminal.columns;
 		const height = this.terminal.rows;
 		const widthChanged = this.previousWidth !== 0 && this.previousWidth !== width;
@@ -437,6 +438,19 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		// but Termux changes height when the software keyboard shows or hides.
 		// In that environment, a full redraw causes the entire history to replay on every toggle.
 		if (heightChanged && !isTermuxSession()) {
+			fullRender(true);
+			return;
+		}
+
+		// If a transient UI shrank after scrolling the terminal, erasing its rows cannot
+		// bring back lines already in scrollback. Replay the document to restore the bottom
+		// on interaction; this recovery does not run on ordinary background frames.
+		if (
+			followsInteraction &&
+			!this.hasOverlayEntries &&
+			prevViewportTop > 0 &&
+			newLines.length < prevViewportTop + height
+		) {
 			fullRender(true);
 			return;
 		}

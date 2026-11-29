@@ -415,7 +415,8 @@ export interface TUI extends Component {
 	start(): void;
 	stop(options?: TuiStopOptions): void;
 	renderNow(force?: boolean): void;
-	requestRender(force?: boolean): void;
+	/** Mark asynchronous updates that complete a user's input as part of the interaction. */
+	requestRender(force?: boolean, options?: { interaction?: boolean }): void;
 	addInputListener(listener: TuiInputListener): () => void;
 	removeInputListener(listener: TuiInputListener): void;
 	onTerminalColorSchemeChange(listener: (scheme: TerminalColorScheme) => void): () => void;
@@ -450,6 +451,8 @@ export abstract class TuiBase extends Container implements TUI {
 	private static readonly MIN_RENDER_INTERVAL_MS = 16;
 	private showHardwareCursor = false;
 	private clearOnShrink = false;
+	// Keyboard input, focus changes, and their async continuations can re-anchor a frame.
+	private interactionRenderPending = false;
 	protected fullRedrawCount = 0;
 	protected stopped = false;
 	private pendingOsc11BackgroundReplies = 0;
@@ -484,6 +487,18 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	protected abstract doRender(): void;
+
+	/**
+	 * Whether this frame follows keyboard input handled by the focused component, a
+	 * focus move, or work completing such input. The flag is consumed, so each event
+	 * marks at most one frame: the user is at the input surface then, unlike during
+	 * background updates.
+	 */
+	protected consumeInteractionRender(): boolean {
+		const pending = this.interactionRenderPending;
+		this.interactionRenderPending = false;
+		return pending;
+	}
 
 	protected resetRenderState(): void {}
 
@@ -585,6 +600,9 @@ export abstract class TuiBase extends Container implements TUI {
 		}
 
 		this.focusedComponent = nextFocus;
+		// Moving focus swaps the input surface (a dialog opened or closed), whether the
+		// swap follows a keystroke directly or an asynchronous decision.
+		if (nextFocus !== previousFocus) this.interactionRenderPending = true;
 
 		if (isFocusable(nextFocus)) {
 			nextFocus.focused = true;
@@ -883,7 +901,8 @@ export abstract class TuiBase extends Container implements TUI {
 		this.doRender();
 	}
 
-	requestRender(force = false): void {
+	requestRender(force = false, options?: { interaction?: boolean }): void {
+		if (options?.interaction) this.interactionRenderPending = true;
 		if (force) {
 			this.resetRenderState();
 			this.requestImmediateRender();
@@ -1009,6 +1028,7 @@ export abstract class TuiBase extends Container implements TUI {
 				return;
 			}
 			this.focusedComponent.handleInput(data);
+			this.interactionRenderPending = true;
 			// Keyboard input is latency-sensitive. Avoid the throttled timer path,
 			// where even setTimeout(0) can take a full 16 ms tick on Windows.
 			this.requestImmediateRender();
