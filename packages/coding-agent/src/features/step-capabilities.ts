@@ -1,10 +1,14 @@
-/** Step's built-in clarification, plan, task-tracking, and delegated-agent extensions. */
+/** Step's built-in clarification, plan, task-tracking, runtime-context, model-catalog, and delegated-agent extensions. */
 
 import type { ExtensionAPI, ExtensionFactory, InlineExtension } from "../core/extensions/types.ts";
 import type { StepTelemetryReporter } from "../step/telemetry.ts";
+import { createStepModelsExtension } from "./step-models.ts";
 import { createStepPlanExtension } from "./step-plan.ts";
+import { createStepPsExtension } from "./step-ps.ts";
 import { registerStepClarifyUserExtension } from "./step-questionnaire.ts";
+import { createStepRuntimeContextExtension } from "./step-runtime-context.ts";
 import { createStepSubagentExtension, type StepSubagentExtensionOptions } from "./step-subagent.ts";
+import { createStepSubagentsCommandExtension } from "./step-subagents-command.ts";
 import { createStepTasksExtension } from "./step-tasks.ts";
 import { registerWorkflowChildAcl } from "./workflow/acl-extension.ts";
 import { createStepWorkflowExtension, type StepWorkflowExtensionOptions } from "./workflow/step-workflow.ts";
@@ -21,7 +25,11 @@ export interface StepCapabilitiesExtensionOptions {
 /** Compose Pi's native UI examples behind one Step-owned inline extension. */
 export function createStepCapabilitiesExtension(options: StepCapabilitiesExtensionOptions = {}): ExtensionFactory {
 	const plan = createStepPlanExtension({ telemetry: options.telemetry });
+	const ps = createStepPsExtension();
+	const subagentsCommand = createStepSubagentsCommandExtension();
 	const tasks = createStepTasksExtension();
+	const runtimeContext = createStepRuntimeContextExtension();
+	const models = createStepModelsExtension();
 	const subagent = createStepSubagentExtension({
 		...options.subagent,
 		telemetry: options.telemetry,
@@ -41,7 +49,11 @@ export function createStepCapabilitiesExtension(options: StepCapabilitiesExtensi
 		registerWorkflowChildAcl(pi, options.telemetry);
 		registerStepClarifyUserExtension(pi, options.telemetry);
 		plan(pi);
+		ps(pi);
+		subagentsCommand(pi);
 		tasks(pi);
+		runtimeContext(pi);
+		models(pi);
 		subagent(pi);
 		workflow(pi);
 		ultraloopOptIn(pi);

@@ -29,7 +29,7 @@ function git(cwd: string, ...args: string[]): string {
 	});
 }
 
-async function setup(external: boolean, approvePlan: boolean) {
+async function setup(external: boolean, approvePlan: boolean, mode: "json" | "text" = "json") {
 	const storage = mkdtempSync(join(tmpdir(), "step-plan-storage-"));
 	roots.push(storage);
 	const harness = await createHarness({
@@ -79,7 +79,6 @@ async function setup(external: boolean, approvePlan: boolean) {
 	vi.stubEnv("STEP_CODING_AGENT_PLAN_DIR", planDir);
 	const planPath = join(planDir, `session-${harness.session.sessionId}.md`);
 	harness.setResponses([
-		fauxAssistantMessage([fauxToolCall("enter_plan_mode", {})]),
 		fauxAssistantMessage([
 			fauxToolCall("write_file", { path: planPath, content: "# Proposal\nCheck the parser.\n" }),
 		]),
@@ -107,13 +106,16 @@ async function setup(external: boolean, approvePlan: boolean) {
 			harness.session.dispose();
 		},
 	};
-	const run = () =>
-		runPrintMode(host as unknown as AgentSessionRuntimeHost, {
-			mode: "json",
+	// Only the user enters plan mode; /plan runs as a command and starts no turn.
+	const run = async () => {
+		await harness.session.prompt("/plan");
+		return runPrintMode(host as unknown as AgentSessionRuntimeHost, {
+			mode,
 			initialMessage: "Plan the change, implement it, and finish with committed work.",
 			completionCheck: "git-committed",
 			completionCheckAttempts: 1,
 		});
+	};
 	return { harness, cwd, planPath, run };
 }
 
@@ -141,15 +143,18 @@ test.each([false, true])(
 		expect(await run()).toBe(0);
 		const tools = harness.eventsOfType("tool_execution_end");
 		expect(tools.map((event) => [event.toolName, event.isError])).toEqual([
-			["enter_plan_mode", false],
 			["write_file", false],
 			["edit_file", false],
 			["exit_plan_mode", false],
 		]);
-		expect(getMessageText(tools[0].result)).toContain(planPath);
-		expect(getMessageText(tools[3].result)).toContain("caller must gate approval externally");
-		expect(getMessageText(tools[3].result)).toContain("Check the parser and tests.");
-		expect(tools[3].result.details).toMatchObject({ outcome: "approved", approvalSource: "external" });
+		// The plan file reaches the model through the plan-mode announcement.
+		const announcement = harness.session.messages.find(
+			(message) => message.role === "custom" && message.customType === "step-plan-mode",
+		);
+		expect(JSON.stringify(announcement)).toContain(planPath);
+		expect(getMessageText(tools[2].result)).toContain("caller must gate approval externally");
+		expect(getMessageText(tools[2].result)).toContain("Check the parser and tests.");
+		expect(tools[2].result.details).toMatchObject({ outcome: "approved", approvalSource: "external" });
 		expect(readFileSync(planPath, "utf8")).toBe("# Proposal\nCheck the parser and tests.\n");
 		expect(existsSync(join(cwd, ".gitignore"))).toBe(false);
 		// Physical absence catches accidental project writes even if Git ignores them.
@@ -166,7 +171,7 @@ test.each([false, true])(
 			hasCommittedChanges: false,
 			trackedDirty: false,
 			untrackedFiles: !external,
-			hasFinalText: true,
+			hasFinalText: false,
 			status: "follow_up",
 			willFollowUp: true,
 		});
@@ -226,7 +231,7 @@ test.each([false, true])(
 		const { harness, planPath, run } = await setup(external, false);
 		expect(await run()).toBe(0);
 		expect(getUserTexts(harness)).toHaveLength(1);
-		expect(harness.getPendingResponseCount()).toBe(1);
+		expect(harness.getPendingResponseCount()).toBe(2);
 		expect(readFileSync(planPath, "utf8")).toBe("# Proposal\nCheck the parser and tests.\n");
 		const exit = harness.eventsOfType("tool_execution_end").find((event) => event.toolName === "exit_plan_mode");
 		expect(exit?.result.details).toMatchObject({
@@ -242,3 +247,14 @@ test.each([false, true])(
 		expect(completionEvents).toEqual([]);
 	},
 );
+
+test("a headless text run hands off the proposal on stdout", async () => {
+	// The handoff ends the turn on the tool result, so there is no assistant
+	// message left to print. A text caller cannot read the json event stream, and
+	// an empty stdout at exit 0 would hide the proposal it has to approve.
+	const { run } = await setup(true, false, "text");
+	expect(await run()).toBe(0);
+	expect(stdout).toContain("caller must gate approval externally");
+	expect(stdout).toContain("Plan contents:");
+	expect(stdout).toContain("Check the parser and tests.");
+});

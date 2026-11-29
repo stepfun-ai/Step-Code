@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { AgentContext, AgentMessage, StreamFn, ThinkingLevel } from "@step-harness/agent-core";
-import type { Context, Model, SimpleStreamOptions, Usage } from "@step-harness/providers";
+import {
+	type Context,
+	isIncompleteAssistantTurn,
+	type Model,
+	type SimpleStreamOptions,
+	type Usage,
+} from "@step-harness/providers";
 import { raceWithAbortSignal } from "../../../utils/abort.ts";
 import { convertToLlm } from "../../messages.ts";
 import type { SessionManager } from "../../session-manager.ts";
@@ -91,10 +97,10 @@ export class AutoClmController {
 			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
 			const message = entry.message;
 			if (message.stopReason !== "stop" && message.stopReason !== "toolUse") continue;
+			if (isIncompleteAssistantTurn(message)) continue;
 			const calls = message.content.filter((part) => part.type === "toolCall");
 			if (calls.length === 0) {
-				if (!message.content.some((part) => part.type === "text" && /<tool_call>|<function=/u.test(part.text)))
-					turns++;
+				turns++;
 			} else {
 				const completed = new Set<string>();
 				for (let next = index + 1; next < branch.length; next++) {
@@ -163,6 +169,10 @@ export class AutoClmController {
 			cachedJson = false;
 			request = makeRequest(false);
 		}
+		// Without a reusable prefix the provider recomputes the whole request before the task can
+		// start. Past this size native compaction is cheaper and leaves a much smaller context.
+		const coldLimit = input.settings.coldMaxPrefillTokens;
+		if (!cachedJson && coldLimit > 0 && this.live.estimate(request) > coldLimit) return skipped("cold-prefill");
 		const result: AutoClmResult = {
 			attempted: true,
 			accepted: false,

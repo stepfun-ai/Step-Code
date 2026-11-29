@@ -134,6 +134,7 @@ export function liveRecord(record: StepSubagentResultRecord): StepSubagentResult
 		...(record.lastEvent === undefined ? {} : { lastEvent: clipMiddle(record.lastEvent, LIVE_IDENTIFIER_CHARS) }),
 		...(record.startedAt === undefined ? {} : { startedAt: record.startedAt }),
 		...(record.updatedAt === undefined ? {} : { updatedAt: record.updatedAt }),
+		...(record.endedAt === undefined ? {} : { endedAt: record.endedAt }),
 		...(record.step === undefined ? {} : { step: record.step }),
 		...(record.worktreePath === undefined ? {} : { worktreePath: clipMiddle(record.worktreePath, LIVE_PATH_CHARS) }),
 		...(record.worktreeBranch === undefined
@@ -142,6 +143,15 @@ export function liveRecord(record: StepSubagentResultRecord): StepSubagentResult
 		...(record.sessionId === undefined ? {} : { sessionId: clipMiddle(record.sessionId, LIVE_IDENTIFIER_CHARS) }),
 		...(record.sessionFile === undefined ? {} : { sessionFile: clipMiddle(record.sessionFile, LIVE_PATH_CHARS) }),
 		...(record.pendingReply === undefined ? {} : { pendingReply: record.pendingReply }),
+		// Only the known fields cross: the queue is a live frame, copied field by field like the rest.
+		...(record.queue === undefined
+			? {}
+			: {
+					queue: {
+						state: record.queue.state,
+						...(record.queue.position === undefined ? {} : { position: record.queue.position }),
+					},
+				}),
 		...(prompts === undefined ? {} : { cancelledPrompts: prompts }),
 	};
 }
@@ -227,6 +237,7 @@ export function finalRecord(record: StepSubagentResultRecord, budget: Budget): S
 		...(record.lastEvent === undefined ? {} : { lastEvent: clipMiddle(record.lastEvent, FINAL_IDENTIFIER_CHARS) }),
 		...(record.startedAt === undefined ? {} : { startedAt: record.startedAt }),
 		...(record.updatedAt === undefined ? {} : { updatedAt: record.updatedAt }),
+		...(record.endedAt === undefined ? {} : { endedAt: record.endedAt }),
 		...(record.step === undefined ? {} : { step: record.step }),
 		...(record.worktreePath === undefined ? {} : { worktreePath: clipMiddle(record.worktreePath, LIVE_PATH_CHARS) }),
 		...(record.worktreeBranch === undefined

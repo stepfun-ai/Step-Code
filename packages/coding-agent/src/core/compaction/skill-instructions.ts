@@ -1,7 +1,7 @@
 import { dirname } from "node:path";
 import { contentText, type Message, type ToolResultMessage } from "@step-harness/providers";
 import { resolvePath } from "../../utils/paths.ts";
-import { parseSkillBlock } from "../../utils/skill-block.ts";
+import { type ParsedSkillBlock, parseSkillBlock } from "../../utils/skill-block.ts";
 
 /** Instructions actually loaded in a conversation, including partial reads. */
 export interface SkillInstruction {
@@ -100,8 +100,27 @@ export function collectSkillInstructions(
 
 	for (const message of messages) {
 		if (message.role === "user") {
-			const block = parseSkillBlock(contentText(message.content, ""));
-			if (block) remember({ location: resolvePath(block.location, context.cwd), content: block.content });
+			const text = contentText(message.content, "");
+			// A message that recorded its skill spans names exactly what it loaded,
+			// including several skills in one turn. Slicing the recorded text keeps
+			// the instructions byte-identical without reading any file again.
+			if (message.skills?.length) {
+				for (const skill of message.skills) {
+					const content = text.slice(skill.start, skill.end);
+					if (content) remember({ location: resolvePath(skill.location, context.cwd), content });
+				}
+				continue;
+			}
+			// Only encoded blocks chain: a host writes each selected skill as its own
+			// leading block. Text after an unmarked block is the user's own, even when it
+			// looks like another skill.
+			let block = parseSkillBlock(text);
+			while (block) {
+				remember({ location: resolvePath(block.location, context.cwd), content: block.content });
+				const next: ParsedSkillBlock | null =
+					block.encoded && block.userMessage ? parseSkillBlock(block.userMessage) : null;
+				block = next?.encoded ? next : null;
+			}
 		} else if (message.role === "toolResult" && !message.isError) {
 			const call = reads.get(message);
 			if (!call || call.toolName !== message.toolName) continue;

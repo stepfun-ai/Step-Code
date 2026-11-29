@@ -112,6 +112,8 @@ const STEP_MODEL_DEFAULTS = {
 interface StepModelMeta {
 	/** `max_input_tokens` -> context window. */
 	contextWindow?: number;
+	/** `max_output_tokens` -> output limit (only models configured with one report it). */
+	maxTokens?: number;
 	/** `enable_reason` -> extended-thinking support. */
 	reasoning?: boolean;
 	/** `enable_vision_input` -> image input support. */
@@ -135,8 +137,9 @@ function stepModelConfig(id: string, name: string, baseUrl?: string, meta?: Step
 		input: meta?.vision ? ["text", "image"] : ["text"],
 		cost: { ...STEP_MODEL_DEFAULTS.cost },
 		contextWindow,
-		// The endpoint reports no max-output; default it to the input window.
-		maxTokens: contextWindow,
+		// Models without a configured output limit omit `max_output_tokens`;
+		// the input window is then the only known bound.
+		maxTokens: meta?.maxTokens ?? contextWindow,
 		// When the list endpoint reports supported efforts (e.g. step_plan), carry
 		// them so `/effort` is correct without a per-model lookup.
 		...(hasEfforts ? { thinkingLevelMap: stepThinkingLevelMap(meta!.efforts!) } : {}),
@@ -445,9 +448,10 @@ export function stepModelsDetailBaseUrl(baseUrl: string): string {
  * Discover the chat-capable models the current credential can use from
  * `{base}/v1/models`, filtered by the endpoint's `model_type` (see
  * {@link STEP_USABLE_MODEL_TYPES}). Per-model capabilities are taken from the
- * response where present: `max_input_tokens` -> context window, `enable_reason`
- * -> thinking support, `enable_vision_input` -> image input; missing fields use
- * the metadata defaults.
+ * response where present: `max_input_tokens` -> context window,
+ * `max_output_tokens` -> output limit, `enable_reason` -> thinking support,
+ * `enable_vision_input` -> image input; missing fields use the metadata
+ * defaults.
  *
  * When discovery is unavailable — offline, unauthenticated, on any
  * transport/parse failure, or when the endpoint returns no usable models — it
@@ -488,6 +492,7 @@ export async function fetchStepModels(
 			modelType: readString(record, "model_type"),
 			meta: {
 				contextWindow: readPositiveNumber(record, "max_input_tokens"),
+				maxTokens: readPositiveNumber(record, "max_output_tokens"),
 				reasoning: readBoolean(record, "enable_reason"),
 				vision: readBoolean(record, "enable_vision_input"),
 				efforts: readStringArray(record, "reasoning_effort_support_list"),
@@ -601,4 +606,54 @@ function readStringArray(value: Record<string, unknown>, key: string): string[] 
 	if (!Array.isArray(result)) return undefined;
 	const items = result.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
 	return items.length > 0 ? items : undefined;
+}
+
+/**
+ * Whether a model (or provider id) belongs to the Step provider: the one rule
+ * every "is this Step's own provider?" question uses. A custom provider pointed
+ * at a Step endpoint is not the Step provider; its id, not its URL, decides.
+ * Questions about a request's destination use {@link isStepPlatformUrl}.
+ */
+export function isStepProvider(model: { readonly provider: string } | string | undefined): boolean {
+	const provider = typeof model === "string" ? model : model?.provider;
+	return provider === STEP_PROVIDER_ID;
+}
+
+/**
+ * Variables that declare a Step platform endpoint without being one the provider
+ * sends model requests to: the models proxy a host routes Step requests through.
+ */
+const PLATFORM_DECLARATION_ENV_NAMES = ["STEP_MODELS_PROXY_BASE_URL"] as const;
+
+/**
+ * Host names of the Step platform API this process is configured for: the
+ * provider default, every API base URL override the Step provider reads, and a
+ * declared models proxy. A variable may list several URLs, comma-separated. For
+ * callers that only have a URL (telemetry endpoint classes); provider questions
+ * use {@link isStepProvider}.
+ */
+export function stepPlatformHosts(env: Record<string, string | undefined> = process.env): ReadonlySet<string> {
+	const hosts = new Set<string>();
+	const declared = [...API_BASE_URL_ENV_NAMES, ...PLATFORM_DECLARATION_ENV_NAMES].map((name) => env[name]);
+	for (const value of [STEP_PROVIDER_DEFAULTS.apiBaseUrl, ...declared]) {
+		for (const candidate of (value ?? "").split(",")) {
+			const url = candidate.trim();
+			if (!url) continue;
+			try {
+				hosts.add(new URL(url).hostname.toLowerCase());
+			} catch {
+				// A malformed override names no host; the provider reports it on use.
+			}
+		}
+	}
+	return hosts;
+}
+
+/** Whether a URL addresses the Step platform API (exact host match, see {@link stepPlatformHosts}). */
+export function isStepPlatformUrl(url: string, env: Record<string, string | undefined> = process.env): boolean {
+	try {
+		return stepPlatformHosts(env).has(new URL(url).hostname.toLowerCase());
+	} catch {
+		return false;
+	}
 }

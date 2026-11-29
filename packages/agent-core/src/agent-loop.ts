@@ -7,22 +7,26 @@ import {
 	type AssistantMessage,
 	type AssistantMessageEvent,
 	type Context,
+	classifyIncompleteAssistantTurn,
 	classifyProviderError,
 	EventStream,
 	type ToolResultMessage,
 	validateToolArguments,
 } from "@step-harness/providers";
 import { getDefaultStreamFn } from "./stream-fn.ts";
+import { ToolExecutionError } from "./tool-error.ts";
 import type {
 	AgentContext,
 	AgentEvent,
 	AgentLoopConfig,
+	AgentLoopTurnUpdate,
 	AgentMessage,
 	AgentTool,
 	AgentToolCall,
 	AgentToolResult,
 	PrepareNextTurnContext,
 	StreamFn,
+	ToolNotExecuted,
 } from "./types.ts";
 
 export type AgentEventSink = (event: AgentEvent) => Promise<void> | void;
@@ -173,6 +177,20 @@ function createAgentStream(): AgentLoopStream {
 	);
 }
 
+/** Apply a model/thinking replacement returned by a turn or request preparation hook. */
+function applyTurnUpdate(config: AgentLoopConfig, update: AgentLoopTurnUpdate): AgentLoopConfig {
+	return {
+		...config,
+		model: update.model ?? config.model,
+		reasoning:
+			update.thinkingLevel === undefined
+				? config.reasoning
+				: update.thinkingLevel === "off"
+					? undefined
+					: update.thinkingLevel,
+	};
+}
+
 /**
  * Main loop logic shared by agentLoop and agentLoopContinue.
  */
@@ -200,16 +218,7 @@ async function runLoop(
 				const nextTurnSnapshot = await config.prepareNextTurn?.(lastCompletedTurn);
 				if (nextTurnSnapshot) {
 					currentContext = nextTurnSnapshot.context ?? currentContext;
-					config = {
-						...config,
-						model: nextTurnSnapshot.model ?? config.model,
-						reasoning:
-							nextTurnSnapshot.thinkingLevel === undefined
-								? config.reasoning
-								: nextTurnSnapshot.thinkingLevel === "off"
-									? undefined
-									: nextTurnSnapshot.thinkingLevel,
-					};
+					config = applyTurnUpdate(config, nextTurnSnapshot);
 				}
 				// Preparation can be long-running (for example, compaction). Pick up steering
 				// queued while it ran. Only poll again if the earlier poll returned nothing;
@@ -221,31 +230,40 @@ async function runLoop(
 			}
 
 			// Process pending messages (inject before next assistant response)
-			if (pendingMessages.length > 0) {
-				for (const message of pendingMessages) {
+			const injectPending = async (messages: AgentMessage[]) => {
+				for (const message of messages) {
 					await emit({ type: "message_start", message });
 					await emit({ type: "message_end", message });
 					currentContext.messages.push(message);
 					newMessages.push(message);
 				}
+			};
+			const injectedSteering = pendingMessages.length > 0;
+			if (injectedSteering) {
+				await injectPending(pendingMessages);
 				pendingMessages = [];
 			}
 
-			// Stream assistant response
-			let message = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction);
-
-			// Serving-side tool parsers can fail and leak the model's tool-call
-			// markup into plain text: the turn then carries no executable call
-			// and the loop would end even though the model meant to act.
-			// Resample the identical context a bounded number of times; the
-			// leaked attempt is dropped from the request context while its
-			// message events above remain for observability.
-			const leakRetryLimit = config.toolCallLeakRetries ?? DEFAULT_TOOL_CALL_LEAK_RETRIES;
-			for (let attempt = 0; attempt < leakRetryLimit && isToolCallMarkupLeak(message); attempt++) {
-				if (currentContext.messages[currentContext.messages.length - 1] !== message) break;
-				currentContext.messages.pop();
-				message = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction);
+			if (config.beforeModelRequest) {
+				const requestSnapshot = await config.beforeModelRequest({
+					phase: lastCompletedTurn ? "follow-up" : "initial",
+					context: currentContext,
+					newMessages,
+				});
+				if (requestSnapshot) {
+					currentContext = requestSnapshot.context ?? currentContext;
+					config = applyTurnUpdate(config, requestSnapshot);
+				}
+				// The request hook can be long-running (for example, compaction). As after
+				// prepareNextTurn, pick up steering queued while it ran, but only when this
+				// turn has not delivered any yet so one-at-a-time mode stays one per turn.
+				if (lastCompletedTurn && !injectedSteering && !signal?.aborted) {
+					await injectPending((await config.getSteeringMessages?.()) || []);
+				}
 			}
+
+			// Stream assistant response
+			const message = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction);
 			newMessages.push(message);
 
 			if (message.stopReason === "error" || message.stopReason === "aborted") {
@@ -258,6 +276,7 @@ async function runLoop(
 			const toolCalls = message.content.filter((c) => c.type === "toolCall");
 
 			const toolResults: ToolResultMessage[] = [];
+			let stopTurn = false;
 			hasMoreToolCalls = false;
 			if (toolCalls.length > 0) {
 				// A "length" stop means the output was cut off by the token limit, so
@@ -269,6 +288,7 @@ async function runLoop(
 						: await executeToolCalls(currentContext, message, config, signal, emit);
 				toolResults.push(...executedToolBatch.messages);
 				hasMoreToolCalls = !executedToolBatch.terminate;
+				stopTurn = executedToolBatch.stopTurn === true;
 
 				for (const result of toolResults) {
 					currentContext.messages.push(result);
@@ -285,7 +305,12 @@ async function runLoop(
 				newMessages,
 			};
 
-			if (await config.shouldStopAfterTurn?.(lastCompletedTurn)) {
+			// `shouldStopAfterTurn` still runs when the batch requested a barrier: it
+			// is the product's hook, and skipping it on exactly the control turns a
+			// product cares about would be a silent trap. A cancelled run behaves as
+			// it always has: the hook still runs, and `stopTurn` still ends the turn.
+			const stopAfterTurn = await config.shouldStopAfterTurn?.(lastCompletedTurn);
+			if (stopTurn || stopAfterTurn) {
 				await emit({ type: "agent_end", messages: newMessages });
 				return;
 			}
@@ -312,32 +337,6 @@ async function runLoop(
  * Stream an assistant response from the LLM.
  * This is where AgentMessage[] gets transformed to Message[] for the LLM.
  */
-/** Bounded default for resampling turns whose tool call leaked into text. */
-const DEFAULT_TOOL_CALL_LEAK_RETRIES = 2;
-
-const TOOL_CALL_MARKUP_RE = /<tool_call>|<function=/u;
-
-/**
- * True when an assistant turn carries no executable tool call but its text
- * contains raw tool-call markup — the signature of a serving-side tool-parser
- * failure. Error and aborted turns keep their own retry/exit semantics.
- */
-function isToolCallMarkupLeak(message: AssistantMessage): boolean {
-	if (message.stopReason === "error" || message.stopReason === "aborted") {
-		return false;
-	}
-	let sawMarkup = false;
-	for (const block of message.content) {
-		if (block.type === "toolCall") {
-			return false;
-		}
-		if (block.type === "text" && TOOL_CALL_MARKUP_RE.test(block.text)) {
-			sawMarkup = true;
-		}
-	}
-	return sawMarkup;
-}
-
 async function streamAssistantResponse(
 	context: AgentContext,
 	config: AgentLoopConfig,
@@ -411,6 +410,12 @@ async function streamAssistantResponse(
 				// result() here: a provider that closes or rejects immediately after
 				// emitting the terminal event may leave that promise unresolved.
 				const finalMessage = event.type === "done" ? event.message : event.error;
+				// Publish the structural fact on the message every consumer already
+				// reads, instead of letting each host re-derive it or, worse, letting a
+				// host rewrite the provider's stop reason to signal it. The loop itself
+				// ignores the field: an incomplete turn still ends normally here, and a
+				// product session decides whether to recover it.
+				finalMessage.incomplete = classifyIncompleteAssistantTurn(finalMessage);
 				if (addedPartial) {
 					context.messages[context.messages.length - 1] = finalMessage;
 				} else {
@@ -503,6 +508,7 @@ async function failToolCallsFromTruncatedMessage(
 			toolCallId: toolCall.id,
 			toolName: toolCall.name,
 			args: toolCall.arguments,
+			at: Date.now(),
 		});
 		const finalized: FinalizedToolCallOutcome = {
 			toolCall,
@@ -510,6 +516,7 @@ async function failToolCallsFromTruncatedMessage(
 				`Tool call "${toolCall.name}" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.`,
 			),
 			isError: true,
+			notExecuted: { kind: "not_run", reason: "output_truncated" },
 		};
 		await emitToolExecutionEnd(finalized, config, signal, emit);
 		const toolResultMessage = createToolResultMessage(finalized);
@@ -542,6 +549,7 @@ async function executeToolCalls(
 type ExecutedToolCallBatch = {
 	messages: ToolResultMessage[];
 	terminate: boolean;
+	stopTurn?: boolean;
 };
 
 async function executeToolCallsSequential(
@@ -554,6 +562,7 @@ async function executeToolCallsSequential(
 ): Promise<ExecutedToolCallBatch> {
 	const finalizedCalls: FinalizedToolCallOutcome[] = [];
 	const messages: ToolResultMessage[] = [];
+	let stopTurn = false;
 
 	for (const toolCall of toolCalls) {
 		await emit({
@@ -561,18 +570,32 @@ async function executeToolCallsSequential(
 			toolCallId: toolCall.id,
 			toolName: toolCall.name,
 			args: toolCall.arguments,
+			at: Date.now(),
 		});
 
-		const preparation = await prepareToolCall(currentContext, assistantMessage, toolCall, config, signal);
+		const preparation: PreparedToolCall | ImmediateToolCallOutcome = stopTurn
+			? {
+					kind: "immediate",
+					// The call never ran, so it is reported as an error, but not as a
+					// policy denial: no `terminate`, so callers that map terminating
+					// blocks to exit codes do not count the barrier as a failure.
+					result: createErrorToolResult(
+						"This tool call was skipped because an earlier control tool ended the turn.",
+					),
+					isError: true,
+					notExecuted: { kind: "not_run", reason: "skipped_after_stop" },
+				}
+			: await prepareToolCall(currentContext, assistantMessage, toolCall, config, signal);
 		let finalized: FinalizedToolCallOutcome;
 		if (preparation.kind === "immediate") {
 			finalized = {
 				toolCall,
 				result: preparation.result,
 				isError: preparation.isError,
+				notExecuted: preparation.notExecuted,
 			};
 		} else {
-			const executed = await executePreparedToolCall(preparation, signal, emit);
+			const executed = await executePreparedToolCall(preparation, assistantMessage, config, signal, emit);
 			finalized = await finalizeExecutedToolCall(
 				currentContext,
 				assistantMessage,
@@ -588,6 +611,7 @@ async function executeToolCallsSequential(
 		await emitToolResultMessage(toolResultMessage, emit);
 		finalizedCalls.push(finalized);
 		messages.push(toolResultMessage);
+		stopTurn ||= finalized.result.stopTurn === true;
 
 		if (signal?.aborted) {
 			break;
@@ -597,6 +621,7 @@ async function executeToolCallsSequential(
 	return {
 		messages,
 		terminate: shouldTerminateToolBatch(finalizedCalls),
+		stopTurn,
 	};
 }
 
@@ -616,6 +641,7 @@ async function executeToolCallsParallel(
 			toolCallId: toolCall.id,
 			toolName: toolCall.name,
 			args: toolCall.arguments,
+			at: Date.now(),
 		});
 
 		const preparation = await prepareToolCall(currentContext, assistantMessage, toolCall, config, signal);
@@ -624,6 +650,7 @@ async function executeToolCallsParallel(
 				toolCall,
 				result: preparation.result,
 				isError: preparation.isError,
+				notExecuted: preparation.notExecuted,
 			} satisfies FinalizedToolCallOutcome;
 			await emitToolExecutionEnd(finalized, config, signal, emit);
 			finalizedCalls.push(finalized);
@@ -634,7 +661,7 @@ async function executeToolCallsParallel(
 		}
 
 		finalizedCalls.push(async () => {
-			const executed = await executePreparedToolCall(preparation, signal, emit);
+			const executed = await executePreparedToolCall(preparation, assistantMessage, config, signal, emit);
 			const finalized = await finalizeExecutedToolCall(
 				currentContext,
 				assistantMessage,
@@ -664,6 +691,7 @@ async function executeToolCallsParallel(
 	return {
 		messages,
 		terminate: shouldTerminateToolBatch(orderedFinalizedCalls),
+		stopTurn: orderedFinalizedCalls.some((call) => call.result.stopTurn === true),
 	};
 }
 
@@ -678,6 +706,7 @@ type ImmediateToolCallOutcome = {
 	kind: "immediate";
 	result: AgentToolResult<any>;
 	isError: boolean;
+	notExecuted: ToolNotExecuted;
 };
 
 type ExecutedToolCallOutcome = {
@@ -689,12 +718,17 @@ type FinalizedToolCallOutcome = {
 	toolCall: AgentToolCall;
 	result: AgentToolResult<any>;
 	isError: boolean;
+	/** Set when the call never executed. */
+	notExecuted?: ToolNotExecuted;
 };
 
 type FinalizedToolCallEntry = FinalizedToolCallOutcome | (() => Promise<FinalizedToolCallOutcome>);
 
 function shouldTerminateToolBatch(finalizedCalls: FinalizedToolCallOutcome[]): boolean {
-	return finalizedCalls.length > 0 && finalizedCalls.every((finalized) => finalized.result.terminate === true);
+	return (
+		finalizedCalls.some((finalized) => finalized.result.stopTurn === true) ||
+		(finalizedCalls.length > 0 && finalizedCalls.every((finalized) => finalized.result.terminate === true))
+	);
 }
 
 function prepareToolCallArguments(tool: AgentTool<any>, toolCall: AgentToolCall): AgentToolCall {
@@ -720,18 +754,21 @@ async function prepareToolCall(
 ): Promise<PreparedToolCall | ImmediateToolCallOutcome> {
 	const tool = currentContext.tools?.find((t) => t.name === toolCall.name);
 	if (!tool) {
-		return {
-			kind: "immediate",
-			result: createErrorToolResult(`Tool ${toolCall.name} not found`),
-			isError: true,
-		};
+		return notExecutedOutcome(`Tool ${toolCall.name} not found`, { kind: "not_run", reason: "tool_not_found" });
 	}
 
+	let validatedArgs: unknown;
 	try {
 		const preparedToolCall = prepareToolCallArguments(tool, toolCall);
-		const validatedArgs = validateToolArguments(tool, preparedToolCall);
-		if (config.beforeToolCall) {
-			const beforeResult = await config.beforeToolCall(
+		validatedArgs = validateToolArguments(tool, preparedToolCall);
+	} catch (error) {
+		return notExecutedOutcome(errorText(error), { kind: "not_run", reason: "invalid_arguments" });
+	}
+
+	if (config.beforeToolCall) {
+		let beforeResult: Awaited<ReturnType<NonNullable<AgentLoopConfig["beforeToolCall"]>>>;
+		try {
+			beforeResult = await config.beforeToolCall(
 				{
 					assistantMessage,
 					toolCall,
@@ -740,44 +777,54 @@ async function prepareToolCall(
 				},
 				signal,
 			);
-			if (signal?.aborted) {
-				return {
-					kind: "immediate",
-					result: createErrorToolResult("Operation aborted"),
-					isError: true,
-				};
-			}
-			if (beforeResult?.block) {
-				const result = createErrorToolResult(beforeResult.reason || "Tool execution was blocked");
-				if (beforeResult.terminate === true) {
-					result.terminate = true;
-				}
-				return {
-					kind: "immediate",
-					result,
-					isError: true,
-				};
-			}
+		} catch (error) {
+			// A hook that fails cannot vouch for the call, so the call is blocked.
+			return notExecutedOutcome(errorText(error), { kind: "blocked", by: "hook_error" });
 		}
 		if (signal?.aborted) {
-			return {
-				kind: "immediate",
-				result: createErrorToolResult("Operation aborted"),
-				isError: true,
-			};
+			return notExecutedOutcome("Operation aborted", { kind: "not_run", reason: "aborted_before_start" });
 		}
-		return {
-			kind: "prepared",
-			toolCall,
-			tool,
-			args: validatedArgs,
-		};
-	} catch (error) {
-		return {
-			kind: "immediate",
-			result: createErrorToolResult(error instanceof Error ? error.message : String(error)),
-			isError: true,
-		};
+		if (beforeResult?.block) {
+			const outcome = notExecutedOutcome(beforeResult.reason || "Tool execution was blocked", {
+				kind: "blocked",
+				...(beforeResult.blockedBy ? { by: beforeResult.blockedBy } : {}),
+			});
+			if (beforeResult.terminate === true) {
+				outcome.result.terminate = true;
+			}
+			return outcome;
+		}
+	}
+	if (signal?.aborted) {
+		return notExecutedOutcome("Operation aborted", { kind: "not_run", reason: "aborted_before_start" });
+	}
+	return {
+		kind: "prepared",
+		toolCall,
+		tool,
+		args: validatedArgs,
+	};
+}
+
+function notExecutedOutcome(message: string, notExecuted: ToolNotExecuted): ImmediateToolCallOutcome {
+	return { kind: "immediate", result: createErrorToolResult(message), isError: true, notExecuted };
+}
+
+function errorText(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+/** Tell the host a tool is starting. Observability only: a failing callback must not stop the tool. */
+function notifyToolExecutionStarted(
+	config: AgentLoopConfig,
+	assistantMessage: AssistantMessage,
+	toolCall: AgentToolCall,
+): void {
+	if (!config.onToolExecutionStarted) return;
+	try {
+		config.onToolExecutionStarted({ assistantMessage, toolCall, at: Date.now() });
+	} catch {
+		// The callback records timing; ignoring its failure leaves execution unchanged.
 	}
 }
 
@@ -797,6 +844,8 @@ async function prepareToolCall(
  */
 async function executePreparedToolCall(
 	prepared: PreparedToolCall,
+	assistantMessage: AssistantMessage,
+	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
 	emit: AgentEventSink,
 ): Promise<ExecutedToolCallOutcome> {
@@ -807,6 +856,7 @@ async function executePreparedToolCall(
 	let idle: Promise<void> | undefined;
 	// Wrapped so a listener that throws `undefined` is still recorded as a failure.
 	let deliveryFailure: { error: unknown } | undefined;
+	let completedResult: AgentToolResult<any> | undefined;
 
 	const deliver = async (): Promise<void> => {
 		delivering = true;
@@ -849,7 +899,9 @@ async function executePreparedToolCall(
 	};
 
 	try {
+		notifyToolExecutionStarted(config, assistantMessage, prepared.toolCall);
 		const result = await prepared.tool.execute(prepared.toolCall.id, prepared.args as never, signal, forward);
+		completedResult = result;
 		// Stop accepting frames, then let the last one land before returning the
 		// result, so a consumer sees progress and then completion, not the reverse.
 		acceptingUpdates = false;
@@ -859,12 +911,26 @@ async function executePreparedToolCall(
 	} catch (error) {
 		acceptingUpdates = false;
 		await idle;
+		// A typed execution failure already carries its own diagnostic as
+		// `result.content[0]`, so only a second cause (event delivery) may be
+		// prepended; repeating the tool's message would duplicate the output.
+		if (error instanceof ToolExecutionError) {
+			const deliveryCause = deliveryFailure && deliveryFailure.error !== error ? deliveryFailure.error : undefined;
+			const result = deliveryCause
+				? createErrorToolResult(
+						deliveryCause instanceof Error ? deliveryCause.message : String(deliveryCause),
+						error.result,
+					)
+				: error.result;
+			return { result, isError: true };
+		}
 		// The tool's own failure is what stopped the call; a listener failure is a
 		// second cause and must not be hidden by it (or repeat it).
 		const causes = deliveryFailure && deliveryFailure.error !== error ? [error, deliveryFailure.error] : [error];
 		return {
 			result: createErrorToolResult(
 				causes.map((cause) => (cause instanceof Error ? cause.message : String(cause))).join("\n"),
+				completedResult,
 			),
 			isError: true,
 		};
@@ -902,11 +968,14 @@ async function finalizeExecutedToolCall(
 					details: afterResult.details ?? result.details,
 					usage: afterResult.usage ?? result.usage,
 					terminate: afterResult.terminate ?? result.terminate,
+					stopTurn: afterResult.stopTurn ?? result.stopTurn,
 				};
 				isError = afterResult.isError ?? isError;
 			}
 		} catch (error) {
-			result = createErrorToolResult(error instanceof Error ? error.message : String(error));
+			// `observed` carries the tool's own result, so a `stopTurn` the tool
+			// already requested survives the hook failure.
+			result = createErrorToolResult(error instanceof Error ? error.message : String(error), result);
 			isError = true;
 		}
 	}
@@ -918,10 +987,20 @@ async function finalizeExecutedToolCall(
 	};
 }
 
-function createErrorToolResult(message: string): AgentToolResult<any> {
+function createErrorToolResult(message: string, observed?: AgentToolResult<any>): AgentToolResult<any> {
 	return {
-		content: [{ type: "text", text: message }],
-		details: {},
+		...observed,
+		isError: true,
+		content: [
+			{
+				type: "text",
+				text: observed
+					? `${message}\nThe tool may already have run; check its effects before repeating a state-changing call.`
+					: message,
+			},
+			...(observed?.content ?? []),
+		],
+		details: observed?.details ?? {},
 	};
 }
 
@@ -952,12 +1031,16 @@ async function emitToolExecutionEnd(
 			finalized.isError = true;
 		}
 	}
+	finalized.result = { ...finalized.result, isError: finalized.isError };
 	await emit({
 		type: "tool_execution_end",
 		toolCallId: finalized.toolCall.id,
 		toolName: finalized.toolCall.name,
 		result: finalized.result,
 		isError: finalized.isError,
+		at: Date.now(),
+		executed: finalized.notExecuted === undefined,
+		...(finalized.notExecuted ? { notExecuted: finalized.notExecuted } : {}),
 	});
 }
 

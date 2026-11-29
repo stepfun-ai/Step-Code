@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { Agent, type AgentMessage, setDefaultStreamFn, type ThinkingLevel } from "@step-harness/agent-core";
 import type { AssistantMessageEventStream, ModelsSimpleStreamOptions } from "@step-harness/providers";
+import { StreamIdleHold, withStreamIdleWatchdog } from "@step-harness/providers";
 import { type Api, clampThinkingLevel, type Message, type Model, streamSimple } from "@step-harness/providers/compat";
 import { getAgentDir } from "../config.ts";
 import { resolvePath } from "../utils/paths.ts";
@@ -10,6 +11,7 @@ import { formatNoModelsAvailableMessage } from "./auth-guidance.ts";
 import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
 import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefinition } from "./extensions/index.ts";
 import { convertToLlm } from "./messages.ts";
+import { type ModelFetchFactory, ModelQueueChannel } from "./model-fetch.ts";
 import {
 	type ModelRequestObserver,
 	observeModelRequestFailure,
@@ -18,7 +20,8 @@ import {
 import { findInitialModel } from "./model-resolver.ts";
 import { ModelRuntime } from "./model-runtime.ts";
 import { mergeProviderAttributionHeaders } from "./provider-attribution.ts";
-import { rememberRequestUsage } from "./request-provenance.ts";
+import { RequestLedger, type RequestUsageProvenance, rememberRequestUsage } from "./request-provenance.ts";
+import { RequestTeardowns } from "./request-teardowns.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import { DefaultResourceLoader } from "./resource-loader.ts";
 import { getDefaultSessionDir, SessionManager } from "./session-manager.ts";
@@ -112,6 +115,8 @@ export interface CreateAgentSessionOptions {
 	sessionStartEvent?: SessionStartEvent;
 	/** Optional best-effort observer for provider request lifecycle metrics. */
 	modelRequestObserver?: ModelRequestObserver;
+	/** Optional host wrapper around each model request's HTTP fetch. */
+	modelFetch?: ModelFetchFactory;
 	/** Optional product identity used by the default system prompt. */
 	systemPromptProduct?: SystemPromptProduct;
 }
@@ -337,6 +342,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 	const extensionRunnerRef: { current?: ExtensionRunner } = {};
 	const modelRequestObserver = options.modelRequestObserver;
+	const modelFetch = options.modelFetch;
+	const modelQueue = new ModelQueueChannel();
+	const requestTeardowns = new RequestTeardowns();
+	const requestLedger = new RequestLedger();
 
 	agent = new Agent({
 		initialState: {
@@ -362,6 +371,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			};
 			const startedAt = Date.now();
 			let statusCode = 0;
+			// Summary requests are tagged by the session while it summarizes; read at
+			// dispatch, since the session may clear it before this request settles.
+			const purpose = requestLedger.purpose;
+			// Responses the provider received, its own retries included.
+			let responses = 0;
 			// ModelRuntime can replace the model's base URL after resolving auth
 			// (for example an OAuth provider or a configured proxy). Keep the value
 			// returned by the provider callback so telemetry classifies the endpoint
@@ -376,8 +390,26 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const websocketConnectTimeoutMs =
 				options?.websocketConnectTimeoutMs ?? settingsManager.getWebSocketConnectTimeoutMs();
 			const headerRunner = extensionRunnerRef.current;
+			// The stream watchdog cancels a stalled request through this controller; a caller
+			// abort still wins and reaches the provider unchanged.
+			const watchdogAbort = new AbortController();
+			const requestSignal = options?.signal
+				? AbortSignal.any([options.signal, watchdogAbort.signal])
+				: watchdogAbort.signal;
+			const idleHold = new StreamIdleHold();
+			const baseFetch = options?.fetch ?? ((input, init) => globalThis.fetch(input, init));
+			const fetch = modelFetch?.({
+				model,
+				signal: requestSignal,
+				fetch: baseFetch,
+				holdIdleWatchdog: () => idleHold.acquire(),
+				reportQueue: (queueId, state, exit) => modelQueue.report(queueId, state, exit),
+				registerTeardown: (task) => requestTeardowns.register(task),
+			});
 			const requestOptions: ModelsSimpleStreamOptions = {
 				...options,
+				signal: requestSignal,
+				...(fetch ? { fetch } : {}),
 				timeoutMs,
 				websocketConnectTimeoutMs,
 				maxRetries: options?.maxRetries ?? providerRetrySettings.maxRetries,
@@ -387,6 +419,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// observer is mounted (public builds mount none).
 				onResponse: async (response, resolvedModel: Model<Api>) => {
 					statusCode = response.status;
+					responses++;
 					responseModel = resolvedModel;
 					await options?.onResponse?.(response, resolvedModel);
 				},
@@ -399,20 +432,54 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			};
 			let stream: AssistantMessageEventStream;
 			try {
-				stream = modelRuntime.streamSimple(model, context, requestOptions);
+				stream = withStreamIdleWatchdog(modelRuntime.streamSimple(model, context, requestOptions), {
+					idleTimeoutMs: providerRetrySettings.streamIdleTimeoutMs,
+					hold: idleHold,
+					onTimeout: () => watchdogAbort.abort(new Error("Provider stream idle timeout")),
+					fallback: () => ({
+						role: "assistant",
+						content: [],
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						usage: {
+							input: 0,
+							output: 0,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 0,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "error",
+						timestamp: Date.now(),
+					}),
+				});
 			} catch (error) {
 				observeModelRequestFailure(model, modelRequestObserver, error, {
 					startedAt,
 					sessionId: options?.sessionId,
 					getStatusCode: () => statusCode,
 				});
+				// The loop turns this throw into its own error message, which carries no
+				// provenance; the ledger keeps the request on record for the session.
+				requestLedger.record(
+					{
+						...usageProvenance,
+						durationMs: Math.max(0, Date.now() - startedAt),
+						ttftMs: null,
+						outcome: "transport_error",
+						...(statusCode > 0 ? { statusCode } : {}),
+						...(responses > 0 ? { transportAttempts: responses } : {}),
+					},
+					purpose,
+				);
 				throw error;
 			}
 			return observeModelRequestStream(model, stream, modelRequestObserver, {
 				// A user stop during a slow or stuck request is a report of its own:
 				// the timings say whether a token ever arrived.
-				onCompleted: (message, completion) =>
-					rememberRequestUsage(message, {
+				onCompleted: (message, completion) => {
+					const settled: RequestUsageProvenance = {
 						...usageProvenance,
 						durationMs: completion.durationMs,
 						ttftMs: completion.ttftMs,
@@ -422,7 +489,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						// Auth or a proxy can redirect the request; record who answered.
 						...(completion.provider !== model.provider ? { responseProvider: completion.provider } : {}),
 						...(completion.model !== model.id ? { responseModel: completion.model } : {}),
-					}),
+						...(responses > 0 ? { transportAttempts: responses } : {}),
+					};
+					rememberRequestUsage(message, settled);
+					requestLedger.record(settled, purpose);
+				},
 				startedAt,
 				sessionId: options?.sessionId,
 				getStatusCode: () => statusCode,
@@ -490,6 +561,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		extensionRunnerRef,
 		sessionStartEvent: options.sessionStartEvent,
 		systemPromptProduct: options.systemPromptProduct,
+		requestLedger,
+		modelQueue,
+		requestTeardowns,
 	});
 	const extensionsResult = resourceLoader.getExtensions();
 

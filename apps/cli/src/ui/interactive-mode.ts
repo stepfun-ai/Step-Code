@@ -78,6 +78,8 @@ import {
 	listStepSessions,
 	loadAllHighlightLanguages,
 	MissingSessionCwdError,
+	type ModelQueueState,
+	messageSkillInvocations,
 	normalizeChangelogLinks,
 	onThemeChange,
 	openBrowser,
@@ -85,9 +87,9 @@ import {
 	ProjectTrustStore,
 	parseChangelog,
 	parseGitUrl,
-	parseSkillBlock,
 	type ReadonlyFooterDataProvider,
 	rawKeyHint,
+	readCommandExecutionOutcome,
 	readStepLoginCredential,
 	readStepLoginProfile,
 	resolveModelScopeFromModels,
@@ -154,7 +156,6 @@ import { wireInteractiveRuntime, wireStartupInput } from "./runtime/index.ts";
 import {
 	clipboardPaste,
 	handleStartupSubmit,
-	isExtensionCommand,
 	rightClickPaste,
 	wireKeyHandlers,
 	wireSubmitHandler,
@@ -172,6 +173,7 @@ import { FooterComponent, formatTokens } from "./view/chrome/footer.ts";
 import {
 	BranchSummaryStatusIndicator,
 	IdleStatus,
+	ModelQueueStatusSlot,
 	STEP_WORKING_INDICATOR_INTERVAL_MS,
 	type StatusIndicator,
 	TurnDoneIndicator,
@@ -2240,6 +2242,9 @@ export class InteractiveMode {
 		await this.session.bindExtensions({
 			uiContext,
 			mode: "tui",
+			// The terminal answers a plan review inside the tool call, so it never
+			// leaves a proposal waiting for a decision in the session.
+			planReviewSurface: false,
 			abortHandler: () => {
 				this.restoreQueuedMessagesToEditor({ abort: true });
 			},
@@ -2460,6 +2465,9 @@ export class InteractiveMode {
 			ui: this.createExtensionUIContext(),
 			mode: "tui",
 			hasUI: true,
+			// Same host as `bindCurrentSessionExtensions`, stated again because this
+			// context is built by hand rather than by the runner.
+			planReviewSurface: false,
 			cwd: this.sessionManager.getCwd(),
 			sessionManager: this.sessionManager,
 			modelRegistry: extensionRunner.getModelRegistry(),
@@ -2473,6 +2481,8 @@ export class InteractiveMode {
 				this.restoreQueuedMessagesToEditor({ abort: true });
 			},
 			hasPendingMessages: () => this.session.pendingMessageCount > 0,
+			hasPendingUserDecision: () => this.session.hasPendingUserDecision,
+			registerAutomaticTurnGuard: (guard) => this.session.registerAutomaticTurnGuard(guard),
 			shutdown: () => {
 				this.shutdownRequested = true;
 			},
@@ -2522,7 +2532,31 @@ export class InteractiveMode {
 		this.statusContainer.addChild(indicator);
 	}
 
+	/** Created on the first queue report; until then nothing is covered. */
+	private modelQueueSlot: ModelQueueStatusSlot | undefined;
+
+	updateModelQueue(queueId: string, state: ModelQueueState | null): void {
+		this.modelQueueSlot ??= new ModelQueueStatusSlot({
+			ui: () => this.ui,
+			presentation: () => this.presentation,
+			active: () => this.activeStatusIndicator,
+			swap: (next) => {
+				const previous = this.activeStatusIndicator;
+				this.activeStatusIndicator = next;
+				this.statusContainer.clear();
+				if (next) this.statusContainer.addChild(next);
+				return previous;
+			},
+		});
+		this.modelQueueSlot.update(queueId, state);
+	}
+
+	clearModelQueue(): void {
+		this.modelQueueSlot?.leave();
+	}
+
 	clearStatusIndicator(kind?: StatusIndicator["kind"]): void {
+		this.modelQueueSlot?.forget(kind);
 		if (kind && this.activeStatusIndicator?.kind !== kind) {
 			return;
 		}
@@ -3556,6 +3590,7 @@ export class InteractiveMode {
 					message.cancelled,
 					message.truncated ? ({ truncated: true } as TruncationResult) : undefined,
 					message.fullOutputPath,
+					readCommandExecutionOutcome(message.execution),
 				);
 				this.chatContainer.addChild(component);
 				break;
@@ -3598,20 +3633,18 @@ export class InteractiveMode {
 					if (this.chatContainer.children.length > 0) {
 						this.chatContainer.addChild(new Spacer(1));
 					}
-					const skillBlock = parseSkillBlock(textContent);
-					if (skillBlock) {
-						// Render skill block (collapsible)
-						const component = new SkillInvocationMessageComponent(
-							skillBlock,
-							this.getMarkdownThemeWithSettings(),
-						);
-						component.setExpanded(this.toolOutputExpanded);
-						this.chatContainer.addChild(component);
-						// Render user message separately if present
-						if (skillBlock.userMessage) {
+					const invocations = messageSkillInvocations(textContent, message.skills);
+					if (invocations) {
+						// One collapsible row per skill the message loaded, then the request.
+						for (const skill of invocations.skills) {
+							const component = new SkillInvocationMessageComponent(skill, this.getMarkdownThemeWithSettings());
+							component.setExpanded(this.toolOutputExpanded);
+							this.chatContainer.addChild(component);
+						}
+						if (invocations.request) {
 							this.chatContainer.addChild(new Spacer(1));
 							const userComponent = this.createUserMessageComponent(
-								skillBlock.userMessage,
+								invocations.request,
 								this.getMarkdownThemeWithSettings(),
 								this.outputPad,
 								this.getMarkdownTransformers(),
@@ -4116,9 +4149,9 @@ export class InteractiveMode {
 		const text = (this.editor.getExpandedText?.() ?? this.editor.getText()).trim();
 		if (!text) return;
 
-		// Queue input during compaction (extension commands execute immediately)
+		// Queue input during compaction (commands execute immediately)
 		if (this.session.isCompacting) {
-			if (this.isExtensionCommand(text)) {
+			if (this.isCommandInput(text)) {
 				this.editor.addToHistory?.(text);
 				this.editor.setText("");
 				await this.session.prompt(text);
@@ -4132,15 +4165,15 @@ export class InteractiveMode {
 		}
 
 		// Alt+Enter queues a follow-up message (waits until agent finishes)
-		// This handles extension commands (execute immediately), prompt template expansion, and queueing
+		// This handles commands (execute immediately), prompt template expansion, and queueing
 		if (this.session.isStreaming) {
 			this.editor.addToHistory?.(text);
 			this.editor.setText("");
 			const { text: message, images } = await resolvePastedImages(this.pastedImages, text, {
 				autoResizeImages: this.settingsManager.getImageAutoResize(),
 			});
-			await this.session.prompt(message, {
-				streamingBehavior: "followUp",
+			await this.session.submit(message, {
+				duringRun: "followUp",
 				images: images.length ? images : undefined,
 			});
 			this.updatePendingMessagesDisplay();
@@ -4421,7 +4454,7 @@ export class InteractiveMode {
 		if (this.session.isAutoClmCompacting) {
 			this.editor.addToHistory?.(text);
 			this.editor.setText("");
-			void this.session.prompt(text, { streamingBehavior: mode, images }).catch((error) => {
+			void this.session.submit(text, { duringRun: mode, images }).catch((error) => {
 				this.editor.setText(text);
 				this.showError(error instanceof Error ? error.message : String(error));
 			});
@@ -4455,8 +4488,9 @@ export class InteractiveMode {
 		return name;
 	}
 
-	isExtensionCommand(text: string): boolean {
-		return isExtensionCommand(this.session.extensionRunner, text);
+	/** Would `text` run as a command now, rather than become a message or wait in a queue? */
+	isCommandInput(text: string): boolean {
+		return this.session.isCommandInput(text);
 	}
 
 	async flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void> {
@@ -4483,7 +4517,7 @@ export class InteractiveMode {
 			if (options?.willRetry) {
 				// When retry is pending, queue messages for the retry turn
 				for (const message of queuedMessages) {
-					if (this.isExtensionCommand(message.text)) {
+					if (this.isCommandInput(message.text)) {
 						await this.session.prompt(message.text);
 					} else if (message.mode === "followUp") {
 						await this.session.followUp(message.text, message.images);
@@ -4495,17 +4529,17 @@ export class InteractiveMode {
 				return;
 			}
 
-			// Find first non-extension-command message to use as prompt
-			const firstPromptIndex = queuedMessages.findIndex((message) => !this.isExtensionCommand(message.text));
+			// Find first non-command message to use as prompt
+			const firstPromptIndex = queuedMessages.findIndex((message) => !this.isCommandInput(message.text));
 			if (firstPromptIndex === -1) {
-				// All extension commands - execute them all
+				// All commands - execute them all
 				for (const message of queuedMessages) {
 					await this.session.prompt(message.text);
 				}
 				return;
 			}
 
-			// Execute any extension commands before the first prompt
+			// Execute any commands before the first prompt
 			const preCommands = queuedMessages.slice(0, firstPromptIndex);
 			const firstPrompt = queuedMessages[firstPromptIndex];
 			const rest = queuedMessages.slice(firstPromptIndex + 1);
@@ -4516,8 +4550,8 @@ export class InteractiveMode {
 
 			// Start a prompt when idle, or queue it into a run still finishing compaction.
 			const promptPromise = this.session
-				.prompt(firstPrompt.text, {
-					streamingBehavior: firstPrompt.mode,
+				.submit(firstPrompt.text, {
+					duringRun: firstPrompt.mode,
 					images: firstPrompt.images?.length ? firstPrompt.images : undefined,
 				})
 				.catch((error) => {
@@ -4526,7 +4560,7 @@ export class InteractiveMode {
 
 			// Queue remaining messages
 			for (const message of rest) {
-				if (this.isExtensionCommand(message.text)) {
+				if (this.isCommandInput(message.text)) {
 					await this.session.prompt(message.text);
 				} else if (message.mode === "followUp") {
 					await this.session.followUp(message.text, message.images);
@@ -6757,6 +6791,7 @@ ${followUpRow}| \`${dequeue}\` | Restore queued messages |
 				result.cancelled,
 				result.truncated ? ({ truncated: true, content: result.output } as TruncationResult) : undefined,
 				result.fullOutputPath,
+				result.execution,
 			);
 
 			// Record the result in session
@@ -6798,6 +6833,7 @@ ${followUpRow}| \`${dequeue}\` | Restore queued messages |
 					result.cancelled,
 					result.truncated ? ({ truncated: true, content: result.output } as TruncationResult) : undefined,
 					result.fullOutputPath,
+					result.execution,
 				);
 			}
 		} catch (error) {

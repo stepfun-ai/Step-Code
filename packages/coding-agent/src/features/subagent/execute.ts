@@ -9,23 +9,24 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { AgentToolResult, AgentToolUpdateCallback } from "@step-harness/agent-core";
-import type { Static } from "typebox";
+import { SUBAGENT_SESSION_ID_PREFIX } from "../../core/child-session.ts";
 import type { ExtensionContext } from "../../core/extensions/types.ts";
 import { type StepTelemetryReporter, trackStepTelemetry } from "../../step/telemetry.ts";
+import { availableModels } from "../step-models-catalog.ts";
 import {
 	cloneUsage,
 	emptyUsage,
 	finalOutput,
 	isFailed,
 	makeToolResult,
+	resolveSubagentConcurrency,
 	resultText,
-	type StepChainItem,
+	type StepDelegatedTaskItem,
 	type StepSubagentDetails,
 	type StepSubagentExtensionOptions,
 	type StepSubagentResultRecord,
 	type StepSubagentRunner,
 	type StepSubagentRunResult,
-	type StepTaskItem,
 	type StepWorktreeLease,
 	type StepWorktreeManager,
 	type SubagentParams,
@@ -40,13 +41,10 @@ import {
 	type StepAgentScope,
 } from "../step-subagent-agents.ts";
 import { acquireWorkflowAdmission } from "../workflow/admission.ts";
-import {
-	clampWorkflowConcurrency,
-	configuredWorkflowConcurrencyLimit,
-	type WorkflowSemaphore,
-} from "../workflow/budget.ts";
+import type { WorkflowSemaphore } from "../workflow/budget.ts";
 import { truncateText } from "./lane-events.ts";
 import type { StepSubagentLaneRuntime } from "./lane-lifecycle.ts";
+import { matchCatalogRoute, parseSubagentModelRoute, type SubagentModelRoute } from "./model-route.ts";
 import { finalRoster, liveRoster } from "./projection.ts";
 
 /**
@@ -63,7 +61,15 @@ export interface StepSubagentTaskInput {
 	agent: string;
 	task: string;
 	cwd?: string;
+	/** Canonical `provider/model` the child must run on, or undefined to inherit. */
 	model?: string;
+	/**
+	 * The route preflight resolved and authorized for this task, carried to the
+	 * runner so it can confirm the child's real route before sending a prompt.
+	 * Undefined when the task named no route, because pure inheritance is never
+	 * gated.
+	 */
+	authorizedRoute?: SubagentModelRoute;
 	contextMode?: "inherit" | "fresh";
 	isolateWorkspace?: boolean;
 	worktreeName?: string;
@@ -82,14 +88,16 @@ function resultRecord(
 	result: StepSubagentRunResult,
 	extra: Partial<Pick<StepSubagentResultRecord, "agentSource" | "step" | "worktreePath" | "worktreeBranch">> = {},
 ): StepSubagentResultRecord {
+	const status = statusForResult(result);
 	return {
 		agent,
 		agentSource: extra.agentSource ?? "unknown",
 		task,
-		status: statusForResult(result),
+		status,
 		...result,
 		...extra,
 		usage: cloneUsage(result.usage),
+		...(status === "running" ? {} : { endedAt: Date.now() }),
 	};
 }
 
@@ -108,7 +116,8 @@ function makeEmptyResult(agent: string, task: string): StepSubagentResultRecord 
 }
 
 function makeSkippedResult(record: StepSubagentResultRecord): StepSubagentResultRecord {
-	return { ...record, status: "skipped", updatedAt: Date.now() };
+	const now = Date.now();
+	return { ...record, status: "skipped", updatedAt: now, endedAt: now };
 }
 
 /**
@@ -214,25 +223,26 @@ function taskFromParams(params: SubagentParams): StepSubagentTaskInput | undefin
 		agent,
 		task,
 		cwd: params.cwd,
+		// A route named on the call rides with its task, so single and batch modes
+		// carry it the same way and one code path reads it back.
+		model: params.model,
 		isolateWorkspace: params.isolateWorkspace,
 		worktreeName: params.worktreeName,
 		retainWorktree: params.retainWorktree,
 	};
 }
 
-function normalizeTaskInput(task: Static<typeof StepTaskItem> | Static<typeof StepChainItem>): StepSubagentTaskInput {
-	const runtimeTask = task as Static<typeof StepTaskItem> & {
-		isolateWorkspace?: boolean;
-		worktreeName?: string;
-		retainWorktree?: boolean;
-	};
+function normalizeTaskInput(task: StepDelegatedTaskItem): StepSubagentTaskInput {
 	return {
 		agent: task.agent,
 		task: task.task,
 		cwd: task.cwd,
-		isolateWorkspace: runtimeTask.isolateWorkspace,
-		worktreeName: runtimeTask.worktreeName,
-		retainWorktree: runtimeTask.retainWorktree,
+		// Without this a route named inside `tasks`/`chain` never reaches the child,
+		// and the delegation silently falls back to the parent model.
+		model: task.model,
+		isolateWorkspace: task.isolateWorkspace,
+		worktreeName: task.worktreeName,
+		retainWorktree: task.retainWorktree,
 	};
 }
 
@@ -263,11 +273,12 @@ export type SubagentExecutionOptions = Required<
 		StepSubagentExtensionOptions,
 		"agentDir" | "configDirName" | "includeBuiltinAgents" | "maxParallelTasks" | "maxConcurrency"
 	>
-> & {
-	worktreeManager: StepWorktreeManager;
-	runner: StepSubagentRunner;
-	telemetry?: StepTelemetryReporter;
-};
+> &
+	Pick<StepSubagentExtensionOptions, "maxConcurrencySettings"> & {
+		worktreeManager: StepWorktreeManager;
+		runner: StepSubagentRunner;
+		telemetry?: StepTelemetryReporter;
+	};
 
 /** A validated, approved call: discovery ran, exactly one mode was selected, and project agents were confirmed. */
 export interface PreparedSubagentRun {
@@ -275,6 +286,8 @@ export interface PreparedSubagentRun {
 	scope: StepAgentScope;
 	discovery: StepAgentDiscoveryResult;
 	tasks: StepSubagentTaskInput[];
+	/** The parent's tool call that requested this run; stamped on every child session it starts. */
+	parentToolCallId?: string;
 }
 
 export type SubagentPreflight =
@@ -349,6 +362,66 @@ export async function prepareSubagentRun(
 			};
 		}
 	}
+	// Resolve the route each task will actually run on, before any child starts.
+	//
+	// An explicit `model` is new surface, so it is checked against this session's
+	// catalog and fails here rather than inside a spawned child: a typo in a model
+	// id otherwise costs a process, a failed request, and a confusing provider
+	// error. The check accepts whatever the session can run — there is no separate
+	// allowlist to configure — and a miss names the models that provider offers.
+	//
+	// An agent definition's own `model` is host configuration that already worked
+	// before this parameter existed, so it is never rejected: a value that resolves
+	// exactly to a catalog entry is forwarded canonically (and then verified after
+	// the child starts), and anything else is passed through to the CLI exactly as
+	// it was, fuzzy matching included.
+	const parentRoute: SubagentModelRoute | undefined =
+		ctx.model !== undefined ? { provider: ctx.model.provider, model: ctx.model.id } : undefined;
+	const catalog = availableModels(ctx);
+	for (const [index, task] of tasks.entries()) {
+		const declared = resolveStepAgent(discovery.agents, task.agent)?.model;
+		// An explicit call parameter wins over the definition's default, matching how
+		// the CLI's own `--model` behaves: the definition supplies a default, and a
+		// caller that names a route gets it.
+		const named = task.model ?? declared;
+		if (named === undefined) continue;
+		const label = tasks.length === 1 ? "subagent call" : `subagent task ${index + 1}`;
+		const explicit = task.model !== undefined;
+		const route = parseSubagentModelRoute(named, parentRoute);
+		if (route === undefined) {
+			if (!explicit) continue;
+			return {
+				ok: false,
+				result: makeToolResult(
+					buildDetails(mode, discovery, scope, []),
+					`${label}: invalid model "${named}"; use provider/modelId, or a bare model id with a parent provider. Run the models tool to see the exact ids.`,
+					true,
+				),
+			};
+		}
+		const match = matchCatalogRoute(route, catalog);
+		if (explicit) {
+			if (match !== undefined && !match.ok) {
+				return {
+					ok: false,
+					result: makeToolResult(
+						buildDetails(mode, discovery, scope, []),
+						`${label}: ${match.reason}. Run the models tool with provider "${route.provider}" to see the exact ids.`,
+						true,
+					),
+				};
+			}
+			// Canonical spelling from the catalog when we matched one; otherwise the
+			// parsed route, because this host has no catalog to consult.
+			const canonical = match?.ok === true ? match.route : route;
+			task.model = `${canonical.provider}/${canonical.model}`;
+			task.authorizedRoute = canonical;
+			continue;
+		}
+		// Definition-supplied: only pin the route when it resolves exactly.
+		if (match?.ok === true) task.authorizedRoute = match.route;
+	}
+
 	if (!(await confirmProjectAgents(ctx, params, discovery, tasks))) {
 		const details = buildDetails(mode, discovery, scope, []);
 		return { ok: false, result: makeToolResult(details, "Canceled: project-local agents not approved.", true) };
@@ -363,10 +436,18 @@ export async function executeSubagent(
 	ctx: ExtensionContext,
 	options: SubagentExecutionOptions,
 	laneRuntime?: StepSubagentLaneRuntime,
+	parentToolCallId?: string,
 ): Promise<AgentToolResult<StepSubagentDetails>> {
 	const preflight = await prepareSubagentRun(params, ctx, options);
 	if (!preflight.ok) return preflight.result;
-	return runPreparedSubagent(preflight.run, signal, onUpdate, ctx, options, laneRuntime);
+	return runPreparedSubagent(
+		parentToolCallId ? { ...preflight.run, parentToolCallId } : preflight.run,
+		signal,
+		onUpdate,
+		ctx,
+		options,
+		laneRuntime,
+	);
 }
 
 export async function runPreparedSubagent(
@@ -389,13 +470,14 @@ export async function runPreparedSubagent(
 	const execution = laneRuntime ? "background" : "blocking";
 	const createdAt = tasks.map(() => Date.now());
 	const createdTasks = new Set<number>();
-	const reportCreated = (agent: StepAgentConfig, index: number): void => {
+	const reportCreated = (agent: StepAgentConfig, index: number, selectedModel?: string): void => {
 		if (!options.telemetry) return;
 		createdTasks.add(index);
 		trackStepTelemetry(options.telemetry, "subagent_task_created", {
 			execution,
 			agent_type: agent.name,
-			model_profile: agent.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "inherited"),
+			model_profile:
+				selectedModel ?? agent.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "inherited"),
 		});
 		createdAt[index] = Date.now();
 	};
@@ -469,9 +551,16 @@ export async function runPreparedSubagent(
 			reportFinished(failed, index);
 			return failed;
 		}
-		reportCreated(agent, index);
-		// A parallel batch shares the process-wide window with workflow nodes, so the
-		// two together never exceed the host ceiling. The task stays queued until admitted.
+		reportCreated(agent, index, task.model);
+		// The route preflight authorized, if any, is the child's model. Setting it
+		// on the child's own definition makes an explicit call parameter outrank
+		// the definition's default, and keeps a canonical route from being
+		// re-resolved (or fuzzily matched) inside the CLI.
+		const childAgent = task.model === undefined ? agent : { ...agent, model: task.model };
+		// A parallel batch shares the process-wide window with workflow nodes. The
+		// window's capacity is the smallest ceiling among the runs attached, so a batch
+		// and a workflow running together are bound by the more conservative of the two.
+		// The task stays queued until admitted.
 		let releaseSlot: (() => void) | undefined;
 		if (admission) {
 			try {
@@ -497,11 +586,17 @@ export async function runPreparedSubagent(
 			}
 		}
 		let requestEpoch = admission?.epoch ?? 0;
+		const sessionId = laneRuntime?.sessionId
+			? index === 0
+				? laneRuntime.sessionId
+				: `${laneRuntime.sessionId}-${index}`
+			: `${SUBAGENT_SESSION_ID_PREFIX}${randomUUID()}`;
 		// Flip the queued placeholder before spawning, so the step reads as running
 		// (with a clock) from the moment it is dispatched, not from its first event.
 		records[index] = {
 			...records[index],
 			agentSource: agent.source,
+			sessionId,
 			status: "running",
 			startedAt: Date.now(),
 			updatedAt: Date.now(),
@@ -515,16 +610,37 @@ export async function runPreparedSubagent(
 				worktree = await options.worktreeManager.allocate(baseCwd, taskLabel(task, index));
 				childCwd = worktree.path;
 			}
-			const childSessionId = laneRuntime?.sessionId
-				? index === 0
-					? laneRuntime.sessionId
-					: `${laneRuntime.sessionId}-${index}`
-				: `subagent-${randomUUID()}`;
 			const withSession = (result: StepSubagentRunResult): StepSubagentRunResult => ({
 				...result,
-				sessionId: result.sessionId ?? childSessionId,
+				sessionId,
 			});
+			const seenResponses = new Set<string>();
+			const observedMessages = new WeakSet<StepSubagentRunResult["messages"][number]>();
+			const retainCompletedResponses = (result: StepSubagentRunResult): void => {
+				if (!laneRuntime?.onCompletedResponse) return;
+				for (const message of result.messages) {
+					if (message.role !== "assistant" || message.stopReason !== "stop" || observedMessages.has(message))
+						continue;
+					observedMessages.add(message);
+					const output = message.content
+						.filter((part) => part.type === "text")
+						.map((part) => part.text)
+						.join("\n");
+					const key = `${message.timestamp}:${output}`;
+					if (!output || seenResponses.has(key)) continue;
+					seenResponses.add(key);
+					laneRuntime.onCompletedResponse({
+						agent: agent.name,
+						task: task.task,
+						taskIndex: index,
+						sessionId,
+						timestamp: message.timestamp,
+						output,
+					});
+				}
+			};
 			const update = (partial: StepSubagentRunResult): void => {
+				retainCompletedResponses(partial);
 				records[index] = resultRecord(agent.name, task.task, withSession(partial), {
 					agentSource: agent.source,
 					worktreePath: worktree?.path,
@@ -535,16 +651,18 @@ export async function runPreparedSubagent(
 			const child = await options.runner({
 				parentCwd,
 				parentSessionId,
-				agent,
+				...(prepared.parentToolCallId ? { parentToolCallId: prepared.parentToolCallId } : {}),
+				agent: childAgent,
 				task: task.task,
 				cwd: childCwd,
 				model: task.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined),
+				expectedModelRoute: task.authorizedRoute,
 				thinkingLevel: ctx.thinkingLevel,
 				signal,
 				onUpdate: update,
 				onNeedsInput: laneRuntime?.onNeedsInput,
 				onChildRespawn: laneRuntime?.onChildRespawn,
-				sessionId: childSessionId,
+				sessionId,
 				keepAlive: laneRuntime?.keepAlive === true,
 				...(laneRuntime?.turnTimeoutMs ? { turnTimeoutMs: laneRuntime.turnTimeoutMs } : {}),
 				// An admitted child keeps its shared slot until its process has exited.
@@ -560,6 +678,7 @@ export async function runPreparedSubagent(
 						}
 					: {}),
 			});
+			retainCompletedResponses(child);
 			const completed = resultRecord(agent.name, task.task, withSession(child), {
 				agentSource: agent.source,
 				worktreePath: worktree?.path,
@@ -567,13 +686,18 @@ export async function runPreparedSubagent(
 			});
 			records[index] = completed;
 			emit(mode);
-			if (worktree && task.retainWorktree === false) await worktree.cleanup();
+			// Cleanup is best effort: a worktree that cannot be removed (Windows file locks)
+			// must not turn a completed child into a failed one.
+			if (worktree && task.retainWorktree === false) await worktree.cleanup().catch(() => undefined);
 			reportFinished(completed, index);
 			return completed;
 		} catch (error) {
 			if (worktree && task.retainWorktree === false) await worktree.cleanup().catch(() => undefined);
 			const message = error instanceof Error ? error.message : String(error);
-			const failed = makeFailureResult(agent.name, task.task, message, agent.source);
+			const failed = {
+				...makeFailureResult(agent.name, task.task, message, agent.source),
+				sessionId,
+			};
 			records[index] = failed;
 			emit(mode);
 			reportFinished(failed, index);
@@ -591,8 +715,14 @@ export async function runPreparedSubagent(
 	// at 0s, including ones still queued behind maxConcurrency.
 	emit(mode);
 	if (parallel) {
-		// The configured provider limit caps subagent batches the same way it caps workflows.
-		const ceiling = Math.min(options.maxConcurrency, clampWorkflowConcurrency(configuredWorkflowConcurrencyLimit()));
+		// Plain default plus an optional configured value; no CPU- or provider-derived
+		// ceiling. Both inputs are validated here so an invalid host option cannot reach
+		// the shared window as a non-positive capacity.
+		const configured = options.maxConcurrencySettings?.()?.maxConcurrency;
+		const ceiling = Math.min(
+			resolveSubagentConcurrency(configured, options.maxConcurrency),
+			options.maxParallelTasks,
+		);
 		const lease = acquireWorkflowAdmission(ceiling);
 		try {
 			await mapWithConcurrency(parallel, ceiling, (task, index) => runOne(task, index, lease.semaphore));

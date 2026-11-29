@@ -12,9 +12,7 @@ import {
 	findCutPoint,
 	getLastAssistantUsage,
 	getSummarizationFailure,
-	pickSummaryMaxTokens,
 	prepareCompaction,
-	SUMMARY_OUTPUT_TOKENS_CEILING,
 	shouldCompact,
 } from "../src/core/compaction/index.ts";
 import {
@@ -297,55 +295,9 @@ describe("shouldCompact", () => {
 	});
 });
 
-describe("summary output budget", () => {
-	it.each([
-		{ name: "default model budget", modelMax: 65536, reserve: 24576, history: 32000, prefix: 32000 },
-		{ name: "session default reserve", modelMax: 65536, reserve: 16384, history: 32000, prefix: 32000 },
-		{ name: "early trigger reserve", modelMax: 65536, reserve: 851968, history: 32000, prefix: 32000 },
-		{ name: "lower model cap", modelMax: 8192, reserve: 851968, history: 8192, prefix: 8192 },
-		{ name: "unknown zero budget", modelMax: 0, reserve: 851968, history: 32000, prefix: 32000 },
-		{ name: "unknown negative budget", modelMax: -1, reserve: 851968, history: 32000, prefix: 32000 },
-		{ name: "default unknown budget", modelMax: 0, reserve: 24576, history: 19660, prefix: 12288 },
-		{ name: "small unknown budget", modelMax: -1, reserve: 2000, history: 1600, prefix: 1000 },
-	])("bounds history and prefix output with $name", ({ modelMax, reserve, history, prefix }) => {
-		expect(pickSummaryMaxTokens({ maxTokens: modelMax }, reserve, 0.8)).toBe(history);
-		expect(pickSummaryMaxTokens({ maxTokens: modelMax }, reserve, 0.5)).toBe(prefix);
-	});
-
-	it("DEFAULT_COMPACTION_SETTINGS.reserveTokens is 24576 (bumped from 16384 for rich sessions)", () => {
+describe("default compaction settings", () => {
+	it("preserves the existing automatic trigger reserve", () => {
 		expect(DEFAULT_COMPACTION_SETTINGS.reserveTokens).toBe(24576);
-	});
-
-	it("SUMMARY_OUTPUT_TOKENS_CEILING is 32000 (safely under Anthropic per-response cap)", () => {
-		expect(SUMMARY_OUTPUT_TOKENS_CEILING).toBe(32000);
-	});
-
-	it("pickSummaryMaxTokens prefers the model output cap when it exceeds the reserve budget", () => {
-		// reserveBudget = floor(0.8 * 24576) = 19660; modelBudget = min(30000, 32000) = 30000
-		const model = { maxTokens: 30000 };
-		expect(pickSummaryMaxTokens(model, 24576, 0.8)).toBe(30000);
-	});
-
-	it("pickSummaryMaxTokens clamps the model output cap to SUMMARY_OUTPUT_TOKENS_CEILING", () => {
-		// modelBudget = min(64000, 32000) = 32000; reserveBudget = 19660
-		const model = { maxTokens: 64000 };
-		expect(pickSummaryMaxTokens(model, 24576, 0.8)).toBe(32000);
-	});
-
-	it("pickSummaryMaxTokens falls back to reserveBudget when model has no known cap", () => {
-		// modelBudget = 0 when model.maxTokens <= 0; reserveBudget = 19660
-		expect(pickSummaryMaxTokens({ maxTokens: 0 }, 24576, 0.8)).toBe(19660);
-		expect(pickSummaryMaxTokens({ maxTokens: -1 }, 24576, 0.8)).toBe(19660);
-	});
-
-	it("pickSummaryMaxTokens respects a small model cap below the reserve fraction", () => {
-		// The 12288-token reserve-derived budget must not exceed the model's 8000-token limit.
-		expect(pickSummaryMaxTokens({ maxTokens: 8000 }, 24576, 0.5)).toBe(8000);
-	});
-
-	it("pickSummaryMaxTokens uses the smaller 0.5 fraction for turn-prefix summaries", () => {
-		// Turn-prefix path: floor(0.5 * 24576) = 12288
-		expect(pickSummaryMaxTokens({ maxTokens: 0 }, 24576, 0.5)).toBe(12288);
 	});
 });
 
@@ -406,6 +358,70 @@ describe("findCutPoint", () => {
 		expect(entries[result.firstKeptEntryIndex].type).toBe("message");
 		const role = (entries[result.firstKeptEntryIndex] as SessionMessageEntry).message.role;
 		expect(role === "user" || role === "assistant").toBe(true);
+	});
+
+	it("summarizes older history when the newest tool result alone exceeds the budget", () => {
+		const call: AssistantMessage = {
+			...createAssistantMessage(""),
+			content: [{ type: "toolCall", id: "call-big", name: "read", arguments: { path: "说明.md" } }],
+			stopReason: "toolUse",
+		};
+		const entries: SessionEntry[] = [
+			createMessageEntry(createUserMessage("older request")),
+			createMessageEntry(createAssistantMessage("older answer ".repeat(200))),
+			createMessageEntry(createUserMessage("read the big file")),
+			createMessageEntry(call),
+			createMessageEntry({
+				role: "toolResult",
+				toolCallId: "call-big",
+				toolName: "read",
+				content: [{ type: "text", text: "构建失败".repeat(20_000) }],
+				isError: false,
+				timestamp: Date.now(),
+			}),
+			// Trailing metadata entries carry no context; they must not hide the cut point.
+			{
+				type: "custom",
+				customType: "step.activity",
+				data: {},
+				id: "meta-1",
+				parentId: lastId,
+				timestamp: new Date().toISOString(),
+			},
+		];
+
+		const result = findCutPoint(entries, 0, entries.length, 20_000);
+
+		// Keep the oversized tool batch from its call, and summarize everything older.
+		expect(result.firstKeptEntryIndex).toBe(3);
+		expect(result.isSplitTurn).toBe(true);
+		expect(result.turnStartIndex).toBe(2);
+	});
+
+	it("does not treat trace records before a user message as a split turn", () => {
+		const meta = (id: string, customType: string): SessionEntry => ({
+			type: "custom",
+			customType,
+			data: {},
+			id,
+			parentId: null,
+			timestamp: new Date().toISOString(),
+		});
+		const entries: SessionEntry[] = [
+			createMessageEntry(createUserMessage("older request")),
+			createMessageEntry(createAssistantMessage("older answer ".repeat(400))),
+			// Written after a reply; they carry no context.
+			meta("prov", "step.usage_provenance"),
+			meta("turn-end", "step.turn"),
+			createMessageEntry(createUserMessage("new request ".repeat(400))),
+		];
+
+		const result = findCutPoint(entries, 0, entries.length, 100);
+
+		// The kept range starts at the metadata, but the first message kept starts a turn.
+		expect(result.firstKeptEntryIndex).toBe(2);
+		expect(result.isSplitTurn).toBe(false);
+		expect(result.turnStartIndex).toBe(-1);
 	});
 
 	it("should return startIndex if no valid cut points in range", () => {

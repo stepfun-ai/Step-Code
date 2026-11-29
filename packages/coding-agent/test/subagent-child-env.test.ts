@@ -7,7 +7,12 @@ import type { ExtensionAPI, ToolDefinition } from "../src/core/extensions/types.
 import { SessionManager } from "../src/core/session-manager.ts";
 import { createStepCronExtension } from "../src/features/step-cron.ts";
 import { createStepGoalExtension } from "../src/features/step-schedule.ts";
-import { CHILD_MARKER, childSessionHeader, type StepSubagentRunInput } from "../src/features/step-subagent.ts";
+import {
+	CHILD_MARKER,
+	childSessionHeader,
+	PARENT_TOOL_CALL_ID_ENV,
+	type StepSubagentRunInput,
+} from "../src/features/step-subagent.ts";
 import type { StepAgentConfig } from "../src/features/step-subagent-agents.ts";
 import { liveSubagentSessions } from "../src/features/subagent/lane-lifecycle.ts";
 import {
@@ -88,14 +93,19 @@ test("every rpc child is stripped of scheduling authority", () => {
 	vi.stubEnv("STEP_DISABLE_CRON", "");
 	vi.stubEnv("STEP_DISABLE_GOAL", "");
 	vi.stubEnv("STEP_DISABLE_SCHEDULE", "");
-	expect(registeredTools(createStepCronExtension())).toEqual(["cron_create", "cron_delete", "cron_list"]);
+	expect(registeredTools(createStepCronExtension({ allowUpdate: true }))).toEqual([
+		"cron_create",
+		"cron_delete",
+		"cron_list",
+		"cron_update",
+	]);
 	expect(registeredTools(createStepGoalExtension()).length).toBeGreaterThan(0);
 
 	const childEnv = buildSubagentChildEnv(runInput());
 	vi.stubEnv("STEP_DISABLE_CRON", String(childEnv.STEP_DISABLE_CRON));
 	vi.stubEnv("STEP_DISABLE_GOAL", String(childEnv.STEP_DISABLE_GOAL));
 
-	expect(registeredTools(createStepCronExtension())).toEqual([]);
+	expect(registeredTools(createStepCronExtension({ allowUpdate: true }))).toEqual([]);
 	expect(registeredTools(createStepGoalExtension())).toEqual([]);
 });
 
@@ -113,6 +123,22 @@ test("a child stamps its session header from the child env; a user session stays
 	expect(user.getHeader()).not.toHaveProperty("origin");
 	expect(isChildAgentSession({ id: "user-id" })).toBe(false);
 	expect(isChildAgentSession({ id: "workflow-run-agent" })).toBe(true);
+});
+
+test("a child's session header names the parent tool call that spawned it", async () => {
+	const env = buildSubagentChildEnv(runInput({ parentSessionId: "parent-1", parentToolCallId: "toolu_spawn" }));
+	expect(env[PARENT_TOOL_CALL_ID_ENV]).toBe("toolu_spawn");
+	expect(childSessionHeader(env)).toEqual({
+		origin: "subagent",
+		parentSessionId: "parent-1",
+		parentToolCallId: "toolu_spawn",
+	});
+	const dir = await workspace();
+	const child = SessionManager.create(dir, dir, { id: "child-id", ...childSessionHeader(env) });
+	expect(child.getHeader()).toMatchObject({ parentSessionId: "parent-1", parentToolCallId: "toolu_spawn" });
+	// A stale value in the parent's own environment never leaks into an unrelated child.
+	vi.stubEnv(PARENT_TOOL_CALL_ID_ENV, "toolu_stale");
+	expect(buildSubagentChildEnv(runInput())[PARENT_TOOL_CALL_ID_ENV]).toBeUndefined();
 });
 
 test("a workflow ACL is forwarded, and a stale inherited one is cleared", () => {
@@ -177,7 +203,12 @@ test("a child that acks the prompt then goes silent settles instead of stranding
 		const result = await session.runTurn(runInput({ turnIdleTimeoutMs: 400 }));
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toMatch(/produced no output/);
-		session.stop();
+		// `stop` only asks the child to leave (it closes stdin). The fake child intentionally ignores
+		// that, so a test that must not leak a process has to terminate it, exactly as a real host
+		// does when a lane cannot settle on its own.
+		session.terminate();
+		await session.exited;
+		liveSubagentSessions.clear();
 	} finally {
 		process.argv[1] = originalArgv1;
 	}
@@ -203,7 +234,10 @@ test("streaming output keeps resetting the idle budget", async () => {
 		const result = await session.runTurn(runInput({ turnIdleTimeoutMs: 400 }));
 		expect(result.stopReason).toBeUndefined();
 		expect(result.exitCode).toBe(0);
-		session.stop();
+		// Same reason as the idle test: the fake child ignores stdin EOF, so terminate it explicitly.
+		session.terminate();
+		await session.exited;
+		liveSubagentSessions.clear();
 	} finally {
 		process.argv[1] = originalArgv1;
 	}

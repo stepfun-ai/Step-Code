@@ -11,21 +11,24 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { AgentToolResult, AgentToolUpdateCallback, ThinkingLevel } from "@step-harness/agent-core";
 import { Text } from "@step-harness/pi-tui";
-import { type Message, type ProviderErrorKind, StringEnum, type Usage } from "@step-harness/providers";
+import { contentBlocks, type Message, type ProviderErrorKind, StringEnum, type Usage } from "@step-harness/providers";
 import { type Static, Type } from "typebox";
 import { CONFIG_DIR_NAME } from "../config.ts";
 import { CHILD_SESSION_ORIGIN } from "../core/child-session.ts";
 import type { ExtensionAPI, ExtensionContext, ExtensionFactory, InlineExtension } from "../core/extensions/types.ts";
+import type { ModelQueueState } from "../core/model-fetch.ts";
 import type { NewSessionOptions } from "../core/session-manager.ts";
 import { resolveStepAgentDir, resolveStepConfigDir } from "../step/environment.ts";
 import {
 	isValidSubagentBackgroundTimeout,
+	isValidSubagentMaxConcurrency,
 	SUBAGENT_BACKGROUND_TIMEOUT_DEFAULT_SECONDS,
 	SUBAGENT_BACKGROUND_TIMEOUT_MAX_SECONDS,
 	SUBAGENT_BACKGROUND_TIMEOUT_MIN_SECONDS,
+	SUBAGENT_MAX_CONCURRENCY_DEFAULT,
 } from "../step/settings-manager.ts";
 import type { StepTelemetryReporter } from "../step/telemetry.ts";
-import { formatBuiltinAgentGuidance, type StepAgentConfig, type StepAgentScope } from "./step-subagent-agents.ts";
+import type { StepAgentConfig, StepAgentScope } from "./step-subagent-agents.ts";
 import { executeSubagent, prepareSubagentRun, runPreparedSubagent } from "./subagent/execute.ts";
 import {
 	allocateStepWorktree,
@@ -41,6 +44,7 @@ import {
 	getLiveSubagentSession,
 	MAX_RETAINED_FINISHED_LANES,
 } from "./subagent/lane-lifecycle.ts";
+import type { SubagentModelRoute } from "./subagent/model-route.ts";
 import {
 	renderAgentNotification,
 	renderSubagentResult,
@@ -48,7 +52,7 @@ import {
 	subagentListSignature,
 } from "./subagent/rendering.ts";
 import { createSubagentRpcSession } from "./subagent/rpc-adapter.ts";
-import { clampWorkflowConcurrency } from "./workflow/budget.ts";
+import { buildSubagentToolDescription } from "./subagent/tool-description.ts";
 
 // Lane-notification primitives moved to ./subagent/lane-events.ts; re-exported
 // here to keep this module's public surface stable.
@@ -88,6 +92,8 @@ const MAX_PARALLEL_TASKS = 1000;
 export const MAX_JSON_LINE_BYTES = 2 * 1024 * 1024;
 const MAX_MESSAGES = 256;
 export const CHILD_MARKER = "STEPCODE_SUBAGENT_CHILD";
+/** Carries the parent's spawning tool call id into a child process; see `childSessionHeader`. */
+export const PARENT_TOOL_CALL_ID_ENV = "STEPCODE_PARENT_TOOL_CALL_ID";
 
 /**
  * Header fields a child agent process stamps on the session it creates, so the
@@ -96,10 +102,15 @@ export const CHILD_MARKER = "STEPCODE_SUBAGENT_CHILD";
  */
 export function childSessionHeader(
 	env: NodeJS.ProcessEnv = process.env,
-): Pick<NewSessionOptions, "origin" | "parentSessionId"> {
+): Pick<NewSessionOptions, "origin" | "parentSessionId" | "parentToolCallId"> {
 	if (env[CHILD_MARKER] !== "1") return {};
 	const parentSessionId = env.STEPCODE_USAGE_PARENT_SESSION_ID?.trim();
-	return { origin: CHILD_SESSION_ORIGIN, ...(parentSessionId ? { parentSessionId } : {}) };
+	const parentToolCallId = env[PARENT_TOOL_CALL_ID_ENV]?.trim();
+	return {
+		origin: CHILD_SESSION_ORIGIN,
+		...(parentSessionId ? { parentSessionId } : {}),
+		...(parentToolCallId ? { parentToolCallId } : {}),
+	};
 }
 
 export interface StepSubagentUsage {
@@ -126,6 +137,11 @@ export interface StepSubagentRunResult {
 	activeToolArgs?: string;
 	activeToolOutput?: string;
 	lastEvent?: string;
+	/**
+	 * Where the child's model request stands in the server-side queue: the call updated last when the child
+	 * has several in flight, absent once none waits. Live only; never part of a final result.
+	 */
+	queue?: import("../core/model-fetch.ts").ModelQueueState;
 	startedAt?: number;
 	updatedAt?: number;
 	/** True when a keep-alive rpc child is still running and can accept replies. */
@@ -142,10 +158,14 @@ export interface StepSubagentRunInput {
 	onModelRequest?: (event: import("../core/rate-limit.ts").ModelRequestProgress) => void;
 	parentCwd?: string;
 	parentSessionId?: string;
+	/** The parent's tool call that spawned this child; stamped on the child's session header. */
+	parentToolCallId?: string;
 	agent: StepAgentConfig;
 	task: string;
 	cwd: string;
 	model?: string;
+	/** Exact authorized route; the RPC runner verifies it before sending a prompt. */
+	expectedModelRoute?: SubagentModelRoute;
 	thinkingLevel?: ThinkingLevel;
 	signal?: AbortSignal;
 	onUpdate?: (result: StepSubagentRunResult) => void;
@@ -212,6 +232,14 @@ export interface StepSubagentResultRecord extends StepSubagentRunResult {
 	step?: number;
 	worktreePath?: string;
 	worktreeBranch?: string;
+	/** Session id of the child process; its transcript is a read-only child session. */
+	sessionId?: string;
+	/**
+	 * When the record reached a final status (completed, failed, aborted, skipped).
+	 * Absent while queued or running; a background lane reports it in its
+	 * completion notice, since its tool result is written while still running.
+	 */
+	endedAt?: number;
 }
 
 export interface StepSubagentDetails {
@@ -242,7 +270,11 @@ export interface StepSubagentExtensionOptions {
 	includeBuiltinAgents?: boolean;
 	/** Maximum batch size accepted in one parallel call; excess tasks queue instead of running. */
 	maxParallelTasks?: number;
-	/** Number of child processes allowed to run at once; tasks beyond this stay queued. */
+	/**
+	 * Fallback number of child processes allowed to run at once, used only when
+	 * `[subagent] max_concurrency` is unset; a configured value overrides it.
+	 * Must be a positive integer.
+	 */
 	maxConcurrency?: number;
 	/** Optional isolated git worktree implementation. */
 	worktreeManager?: StepWorktreeManager;
@@ -255,6 +287,13 @@ export interface StepSubagentExtensionOptions {
 	 * `config.toml`), read on every call so a reload takes effect.
 	 */
 	backgroundSettings?: () => StepSubagentBackgroundSettings | undefined;
+	/**
+	 * Host-supplied `[subagent] max_concurrency` (config.toml), read on every
+	 * call so a reload takes effect. The settings boundary validates the value,
+	 * so it is trusted here and overrides both the `maxConcurrency` option and
+	 * the built-in default; it may exceed the default.
+	 */
+	maxConcurrencySettings?: () => StepSubagentConcurrencySettings | undefined;
 }
 
 export interface StepSubagentBackgroundSettings {
@@ -264,13 +303,68 @@ export interface StepSubagentBackgroundSettings {
 	timeoutSeconds?: number;
 }
 
-// Keep the model-facing contract identical to Pi's subagent example. Step
-// adapts discovery, process invocation, storage, telemetry, and theme only.
+export interface StepSubagentConcurrencySettings {
+	/** Default number of child processes a parallel batch runs at once. */
+	maxConcurrency?: number;
+}
+
+/**
+ * Resolve the parallel-batch ceiling: a validated configured value, then a
+ * validated host option, then the default. There is deliberately no CPU- or
+ * provider-derived ceiling — a child waits on a remote model, not on a local
+ * core — but an invalid value must never reach the shared admission window,
+ * where a non-positive or non-finite capacity wedges the process-wide pool
+ * instead of failing one batch.
+ */
+export function resolveSubagentConcurrency(configured?: number, option?: number): number {
+	if (isValidSubagentMaxConcurrency(configured)) return configured;
+	if (isValidSubagentMaxConcurrency(option)) return option;
+	return SUBAGENT_MAX_CONCURRENCY_DEFAULT;
+}
+
+/**
+ * The `model` parameter's description.
+ *
+ * Static by design. The catalog this points at is large and changes with
+ * credentials, so it lives behind the `models` tool and is read at call time; a
+ * pasted list would put the largest, most volatile text in the tool definition,
+ * which is the most expensive part of the cached prompt prefix to change.
+ *
+ * Kept to what a caller needs *before* choosing: the accepted forms, the
+ * instruction to read the catalog instead of guessing, and what omitting means.
+ * The consequences of naming a route the session cannot run are left out: that
+ * answer already arrives as a tool error when it matters, naming the provider's
+ * models, and a tool error is not part of the cached prefix. The provider hint
+ * is likewise left to the `models` tool's own parameter description, which is
+ * where a caller reads it.
+ *
+ * The instruction to look the id up rather than guess it is the load-bearing
+ * sentence: a guessed id either fails validation or, worse, resolves fuzzily to
+ * a different model than the caller meant.
+ */
+const SUBAGENT_MODEL_DESCRIPTION = [
+	"Model for this task's child, as `provider/modelId` or a bare id on this session's provider.",
+	"Do not guess the ID: look it up with the `models` tool.",
+	"Omit to inherit this session's model.",
+].join(" ");
+
+/** A `tasks`/`chain` entry. Same shape as before plus the route. */
+export interface StepDelegatedTaskItem {
+	agent: string;
+	task: string;
+	cwd?: string;
+	model?: string;
+	isolateWorkspace?: boolean;
+	worktreeName?: string;
+	retainWorktree?: boolean;
+}
+
 export const StepTaskItem = Type.Object(
 	{
 		agent: Type.String({ description: "Name of the agent to invoke" }),
 		task: Type.String({ description: "Task to delegate to the agent" }),
 		cwd: Type.Optional(Type.String({ description: "Working directory for the agent process" })),
+		model: Type.Optional(Type.String({ description: SUBAGENT_MODEL_DESCRIPTION })),
 	},
 	{ additionalProperties: false },
 );
@@ -280,6 +374,7 @@ export const StepChainItem = Type.Object(
 		agent: Type.String({ description: "Name of the agent to invoke" }),
 		task: Type.String({ description: "Task with optional {previous} placeholder for prior output" }),
 		cwd: Type.Optional(Type.String({ description: "Working directory for the agent process" })),
+		model: Type.Optional(Type.String({ description: SUBAGENT_MODEL_DESCRIPTION })),
 	},
 	{ additionalProperties: false },
 );
@@ -303,6 +398,7 @@ const StepSubagentParamsSchema = Type.Object(
 		chain: Type.Optional(
 			Type.Array(StepChainItem, { description: "Array of {agent, task} for sequential execution" }),
 		),
+		model: Type.Optional(Type.String({ description: SUBAGENT_MODEL_DESCRIPTION })),
 		agentScope: Type.Optional(StepAgentScopeSchema),
 		confirmProjectAgents: Type.Optional(
 			Type.Boolean({ description: "Prompt before running project-local agents. Default: true.", default: true }),
@@ -354,7 +450,11 @@ function isAssistantMessage(message: Message): message is Extract<Message, { rol
 
 function assistantText(message: Message): string {
 	if (!isAssistantMessage(message)) return "";
-	return message.content
+	// A child's message comes off a JSON pipe, so `content` can be a plain string.
+	// `isMessage` already accepts that shape; reading it must not throw.
+	const content = contentBlocks(message);
+	if (content.length === 0 && typeof message.content === "string") return message.content;
+	return content
 		.filter((part): part is { type: "text"; text: string } => part.type === "text")
 		.map((part) => part.text)
 		.join("\n");
@@ -404,6 +504,39 @@ export function isFailed(result: Pick<StepSubagentRunResult, "exitCode" | "stopR
 	return result.exitCode !== 0 || result.stopReason === "error" || result.stopReason === "aborted";
 }
 
+/**
+ * The terminal outcome a settled child leaves its lane with.
+ *
+ * A user cancellation is not a failure: it is the caller's own stop. A settled run
+ * that reported a failure is one, whatever its transcript says. Anything else is a
+ * success — a provider error already reaches the lane through the assistant
+ * message, so this only has to carry what the transcript cannot express.
+ */
+export function settledTurnOutcome(
+	failure: string | undefined,
+	aborted: boolean,
+): { exitCode: number; stopReason?: string; errorMessage?: string } {
+	if (aborted) return { exitCode: 0, stopReason: "aborted", errorMessage: "Subagent was aborted" };
+	if (failure) return { exitCode: 1, stopReason: "error", errorMessage: failure };
+	return { exitCode: 0 };
+}
+
+/**
+ * The run-level failure a settled child reported, if any.
+ *
+ * A settled run is not automatically a successful one: a terminal incomplete turn
+ * keeps the provider's stop reason on its assistant message, so the child reports
+ * the failure on `agent_settled` instead.
+ */
+export function readSettledFailure(event: Record<string, unknown>): string | undefined {
+	if (event.type !== "agent_settled") return undefined;
+	const failure = isRecordValue(event.failure) ? event.failure : undefined;
+	if (!failure) return undefined;
+	return typeof failure.message === "string" && failure.message
+		? failure.message
+		: "The agent run ended without a usable answer.";
+}
+
 export function resultText(result: StepSubagentRunResult): string {
 	if (isFailed(result)) return result.errorMessage || result.stderr || finalOutput(result.messages) || "(no output)";
 	return finalOutput(result.messages) || "(no output)";
@@ -412,6 +545,36 @@ export function resultText(result: StepSubagentRunResult): string {
 function appendMessage(messages: Message[], message: Message): void {
 	messages.push(message);
 	if (messages.length > MAX_MESSAGES) messages.splice(0, messages.length - MAX_MESSAGES);
+}
+
+/**
+ * A child may have several model calls in line at once (its own parallel tools, compaction beside a turn), each
+ * reported by queue id. They are folded here, off the result: a live frame is copied whole on every event, so the
+ * per-call map must not ride along. The result shows the call updated last, like the host does for its own session.
+ */
+const childQueueCalls = new WeakMap<StepSubagentRunResult, Map<string, ModelQueueState>>();
+
+function foldModelQueue(current: StepSubagentRunResult, event: Record<string, unknown>): void {
+	const queueId = typeof event.queueId === "string" ? event.queueId : "";
+	if (!queueId) return;
+	let calls = childQueueCalls.get(current);
+	if (!calls) {
+		calls = new Map();
+		childQueueCalls.set(current, calls);
+	}
+	// Re-inserted so the map's last entry is the call updated last.
+	calls.delete(queueId);
+	const queue = event.queue;
+	if (isRecordValue(queue) && (queue.state === "waiting" || queue.state === "ready")) {
+		const position = queue.position;
+		calls.set(queueId, {
+			state: queue.state,
+			...(typeof position === "number" && Number.isSafeInteger(position) && position >= 0 ? { position } : {}),
+		});
+	}
+	const newest = [...calls.values()].at(-1);
+	if (newest) current.queue = newest;
+	else delete current.queue;
 }
 
 export function parseJsonEvent(
@@ -435,7 +598,9 @@ export function parseJsonEvent(
 	// JSON mode emits deltas without the cumulative assistant snapshot. Keep a
 	// small live projection for the parent renderer while retaining final
 	// messages as the authoritative result.
-	if (type === "message_start") {
+	if (type === "model_queue") {
+		foldModelQueue(current, candidate);
+	} else if (type === "message_start") {
 		current.activeText = "";
 		current.activeTool = undefined;
 		current.activeToolArgs = undefined;
@@ -642,11 +807,13 @@ function prependNotice(
  * Show a live lane list under the editor for the duration of a blocking
  * subagent call.
  *
- * Background lanes already have their own `aboveEditor` widget; the blocking
- * path had none, so a parallel run's only surface was the transcript tool row,
- * which the generic collapsed shell truncates. One component instance is reused
- * across updates: `setExtensionWidget` disposes the component it replaces, so
- * the instance deliberately has no `dispose` and the factory returns it again.
+ * Only the blocking path draws this: it is the turn's own output, it ends with
+ * the turn, and there is nothing left to ask about afterwards. Background lanes
+ * are read through `/subagents` instead, so they add no surface while they run.
+ * A parallel run's only other surface is the transcript tool row, which the
+ * generic collapsed shell truncates. One component instance is reused across
+ * updates: `setExtensionWidget` disposes the component it replaces, so the
+ * instance deliberately has no `dispose` and the factory returns it again.
  */
 async function withSubagentListWidget(
 	toolCallId: string,
@@ -699,20 +866,25 @@ async function withSubagentListWidget(
 
 /** Construct the hidden inline extension used by the Step launcher. */
 export function createStepSubagentExtension(options: StepSubagentExtensionOptions = {}): ExtensionFactory {
+	// The configured setting is validated where it is read; a host option is a
+	// programming error, so reject it here while the caller can still see it.
+	if (options.maxConcurrency !== undefined && !isValidSubagentMaxConcurrency(options.maxConcurrency)) {
+		throw new Error(
+			`Invalid Step subagent maxConcurrency option: ${String(options.maxConcurrency)} (expected a positive integer)`,
+		);
+	}
 	const resolved = {
 		agentDir: path.resolve(options.agentDir ?? resolveStepAgentDir()),
 		configDirName: options.configDirName?.trim() || resolveStepConfigDir() || CONFIG_DIR_NAME,
 		includeBuiltinAgents: options.includeBuiltinAgents !== false,
 		maxParallelTasks: Math.max(1, Math.min(MAX_PARALLEL_TASKS, options.maxParallelTasks ?? MAX_PARALLEL_TASKS)),
-		maxConcurrency: Math.max(
-			1,
-			Math.min(clampWorkflowConcurrency(options.maxConcurrency), options.maxParallelTasks ?? MAX_PARALLEL_TASKS),
-		),
+		maxConcurrency: resolveSubagentConcurrency(undefined, options.maxConcurrency),
 		telemetry: options.telemetry,
 		worktreeManager: options.worktreeManager ?? {
 			allocate: allocateStepWorktree,
 		},
 		runner: options.runner ?? runStepSubagentProcess,
+		maxConcurrencySettings: options.maxConcurrencySettings,
 	};
 	return (pi: ExtensionAPI): void => {
 		// The child process inherits this marker. It still gets Step's provider and
@@ -720,91 +892,20 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
 		if (process.env[CHILD_MARKER] === "1") return;
 
 		const lanes = new Map<string, BackgroundAgentLane>();
-		// Every background lane shares one list widget, built the same way as the
-		// blocking call's list: a row per task with a fixed title and metrics. A
-		// widget per lane, republished on every streamed delta with the child's
-		// live text, reordered the lanes on each publish (the host re-inserts the
-		// key) and changed height as lines wrapped, so the block flickered.
+		// Background lanes are not drawn under the editor. A panel that sits above the editor for as
+		// long as a lane runs competes with the conversation, and its rows cannot show what a user
+		// actually wants next — which step each child is on. `/subagents` answers that on demand; the
+		// lane snapshots it reads are published by the lifecycle (`publishLaneSnapshot`), so nothing
+		// here needs to observe lanes for display.
 		//
-		// Lanes stay listed until the whole batch settles, so the header reads
-		// "2/4 complete" rather than shrinking as lanes finish; then it clears and
-		// the transcript's agent-notification entries take over.
-		//
-		// Elapsed is read from the clock at render time. A blocking call gets its
-		// redraws from the working indicator, but background lanes usually run
-		// while the parent sits idle, so a 1s tick keeps the column moving; the
-		// differential renderer only rewrites the cells that changed.
-		const lanesWidgetKey = "step-agent-lanes";
-		const shownLanes = new Set<string>();
-		let lanesWidget: SubagentListWidget | undefined;
-		let lanesPublished: string | undefined;
-		let lanesTicker: ReturnType<typeof setInterval> | undefined;
-		const stopLanesTicker = (): void => {
-			if (lanesTicker) clearInterval(lanesTicker);
-			lanesTicker = undefined;
+		// A blocking `subagent` call still renders its list inline: it is the turn's own output, it
+		// ends with the turn, and there is nothing to ask about afterwards.
+		const updateLaneWidget = (_lane: BackgroundAgentLane): void => {
+			// Retained as the lifecycle host hook: lane snapshots are published there, and a
+			// replacement host that wants a live view has somewhere to put it.
 		};
-		const updateLaneWidget = (lane: BackgroundAgentLane): void => {
-			if (!lane.ctx.hasUI) return;
-			shownLanes.add(lane.id);
-			// `lanes` iterates in creation order; `shownLanes` in first-update order,
-			// which depends on which child streams first and would shuffle the rows.
-			const batch = [...lanes.values()].filter((entry) => shownLanes.has(entry.id));
-			try {
-				if (batch.every((entry) => entry.status !== "running")) {
-					shownLanes.clear();
-					stopLanesTicker();
-					lanesWidget = undefined;
-					lanesPublished = undefined;
-					lane.ctx.ui.setWidget(lanesWidgetKey, undefined);
-					return;
-				}
-				// Each lane's frame is byte-bounded, so its omitted count must be
-				// summed too: otherwise a two-lane batch under-reports its total.
-				const omitted = batch.reduce((sum, entry) => sum + (entry.details.omittedResults ?? 0), 0);
-				const details: StepSubagentDetails = {
-					...lane.details,
-					mode: "parallel",
-					results: batch.flatMap((entry) => entry.details.results),
-					...(omitted > 0 ? { omittedResults: omitted } : {}),
-				};
-				lanesWidget?.setDetails(details);
-				const signature = subagentListSignature(details);
-				if (signature === lanesPublished) return;
-				lanesPublished = signature;
-				lane.ctx.ui.setWidget(
-					lanesWidgetKey,
-					(tui, theme) => {
-						lanesWidget ??= new SubagentListWidget(details, theme, "background agents");
-						if (!lanesTicker) {
-							lanesTicker = setInterval(() => tui.requestRender(), 1_000);
-							lanesTicker.unref?.();
-						}
-						return lanesWidget;
-					},
-					{ placement: "aboveEditor" },
-				);
-			} catch {
-				// A host may tear down its UI while a detached child is finishing.
-			}
-		};
-		let widgetCtx: ExtensionContext | undefined;
 		const clearLaneWidget = (): void => {
-			shownLanes.clear();
-			stopLanesTicker();
-			lanesWidget = undefined;
-			lanesPublished = undefined;
-			const ctx = widgetCtx;
-			widgetCtx = undefined;
-			if (!ctx?.hasUI) return;
-			try {
-				ctx.ui.setWidget(lanesWidgetKey, undefined);
-			} catch {
-				// The host may already have torn its UI down during shutdown.
-			}
-		};
-		const trackedUpdateLaneWidget = (lane: BackgroundAgentLane): void => {
-			if (lane.ctx.hasUI) widgetCtx = lane.ctx;
-			updateLaneWidget(lane);
+			// Nothing to clear: this host draws no lane surface.
 		};
 		const lifecycle = createLaneLifecycle({
 			pi,
@@ -813,7 +914,7 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
 			run: (prepared, signal, onUpdate, ctx, laneRuntime) =>
 				runPreparedSubagent(prepared, signal, onUpdate, ctx, resolved, laneRuntime),
 			outputDirectory: (ctx) => path.join(ctx.sessionManager?.getSessionDir?.() || resolved.agentDir, "tool-output"),
-			updateLaneWidget: trackedUpdateLaneWidget,
+			updateLaneWidget,
 			clearLaneWidget,
 		});
 
@@ -834,21 +935,16 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
 		pi.registerTool<typeof StepSubagentParamsSchema, StepSubagentDetails>({
 			name: "subagent",
 			label: "Subagent",
-			description: [
-				"Delegate tasks to specialized subagents with isolated context.",
-				"Modes: single (agent + task), parallel (tasks array), chain (sequential with {previous} placeholder).",
-				"By default the call blocks until the agents finish and returns their results.",
-				"With run_in_background:true it returns a lane_id at once and later sends one <agent-notification> when the lane ends; manage the lane with agent_send.",
-				formatBuiltinAgentGuidance(),
-				`Default agent scope is "user" (from ${path.join(resolved.agentDir, "agents")}).`,
-				`To enable project-local agents in ${resolved.configDirName}/agents, set agentScope: "both" (or "project").`,
-			].join(" "),
+			description: buildSubagentToolDescription({
+				userAgentsDir: path.join(resolved.agentDir, "agents"),
+				configDirName: resolved.configDirName,
+			}),
 			parameters: StepSubagentParamsSchema,
 			execute: async (toolCallId, params, signal, onUpdate, ctx) => {
 				const callParams = params as SubagentParams;
 				const foreground = (runParams: SubagentParams) =>
 					withSubagentListWidget(toolCallId, ctx, onUpdate, (update) =>
-						executeSubagent(runParams, signal, update, ctx, resolved),
+						executeSubagent(runParams, signal, update, ctx, resolved, undefined, toolCallId),
 					);
 				if (!callParams.run_in_background) return foreground(callParams);
 
@@ -864,7 +960,7 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
 				const lane = lifecycle.launchLane(
 					callParams,
 					ctx,
-					preflight.run,
+					{ ...preflight.run, parentToolCallId: toolCallId },
 					resolveBackgroundTimeoutMs(callParams.timeout_seconds, settings?.timeoutSeconds),
 				);
 				if (typeof lane === "string") {

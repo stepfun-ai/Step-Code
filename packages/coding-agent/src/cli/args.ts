@@ -60,6 +60,13 @@ export interface Args {
 	 * would keep every one of them.
 	 */
 	includeLiveEvents?: boolean;
+	/**
+	 * The rpc client draws plan proposals and collects the user's decision.
+	 *
+	 * Not implied by `--mode rpc`: a client with no review surface must keep the
+	 * handoff behavior, so this is stated, never guessed.
+	 */
+	planReviewSurface?: boolean;
 	export?: string;
 	noSkills?: boolean;
 	skills?: string[];
@@ -414,6 +421,8 @@ export function parseArgs(args: string[]): Args {
 			}
 		} else if (arg === "--include-live-events") {
 			result.includeLiveEvents = true;
+		} else if (arg === "--plan-review-surface") {
+			result.planReviewSurface = true;
 		} else if (arg === "--no-tools" || arg === "-nt") {
 			result.noTools = true;
 		} else if (arg === "--no-builtin-tools" || arg === "-nbt") {
@@ -644,6 +653,17 @@ ${chalk.bold("Ultracode (multi-agent workflows):")}
   One turn: "ultracode: <task>" (also "ultraloop: <task>").
   From the shell: ${APP_NAME} -p "ultracode: <task>"`
 		: "";
+	const stepConfigurationText = IS_STEP_ENTRYPOINT
+		? `
+
+${chalk.bold("Configuration:")}
+  ~/.stepcode/config.toml         Settings: models, compaction, permissions, search, MCP servers
+  ~/.stepcode/models.json         Custom providers and models
+  .stepcode/config.toml           Project overrides, loaded when the project is trusted
+  ${APP_NAME} config show         Print the stored config.toml, models.json, and paths
+  ${APP_NAME} config schema       Print the JSON Schema an editor completes against
+  ${APP_NAME} config check        Report keys and values this build would ignore`
+		: "";
 	const extensionFlagsText =
 		extensionFlags && extensionFlags.length > 0
 			? `\n${chalk.bold("Extension CLI Flags:")}\n${extensionFlags
@@ -666,9 +686,10 @@ ${chalk.bold("Commands:")}
   ${APP_NAME} update [source|self|${APP_NAME}]   Update ${APP_NAME}, extensions, or model catalogs
   ${APP_NAME} list                      List installed extensions from settings
   ${APP_NAME} config [-l]               Open TUI to enable/disable package resources (Tab switches scope)
+  ${APP_NAME} config <subcommand>       Same command; the subcommands are listed by \`config --help\`
   ${APP_NAME} auth <command>            Print credentials or check provider readiness
 ${stepAuthCommandsText}
-  ${APP_NAME} <command> --help          Show help for install/remove/uninstall/update/list/config/auth${stepUltracodeHelpText}
+  ${APP_NAME} <command> --help          Show help for install/remove/uninstall/update/list/config/auth${stepConfigurationText}${stepUltracodeHelpText}
 
 ${chalk.bold("Options:")}
   --provider <name>              Provider name (default: ${defaultProvider})
@@ -678,6 +699,7 @@ ${chalk.bold("Options:")}
   --append-system-prompt <text>  Append text or file contents to the system prompt (can be used multiple times)
   --mode <mode>                  Output mode: text (default), json, or rpc
   --include-live-events          Live consumers/debugging only; makes JSON/RPC logs much larger
+  --plan-review-surface          RPC client draws plan proposals and collects the decision
 ${stepPermissionOptionsText}
   --sdk-stdio                    Run the Step Agent SDK length-prefixed stdio host
   --print, -p                    Non-interactive mode: process prompt and exit
@@ -716,7 +738,7 @@ ${stepPermissionOptionsText}
   --export <file>                Export session file to HTML and exit
   --list-models [search]         List available models (with optional fuzzy search)
   --verbose                      Force verbose startup (overrides quietStartup setting)
-  --context-projection <mode>    Context projection: clm-v1 (default), lightweight-v1, or off
+  --context-projection <mode>    Context projection: off (default, native compaction), clm-v1, or lightweight-v1
   --tui-mode <mode>              TUI mode: regular (default) or fullscreen
   --approve, -a                  Trust project-local files for this run
   --no-approve, -na              Ignore project-local files for this run

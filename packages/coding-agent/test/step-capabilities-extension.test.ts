@@ -173,7 +173,7 @@ function createContext(cwd: string, model?: Model<string>): ExtensionContext {
 			getToolsExpanded: () => false,
 			setToolsExpanded: () => {},
 		},
-		sessionManager: { getEntries: () => [], getSessionId: () => "test-session" },
+		sessionManager: { getEntries: () => [], getBranch: () => [], getSessionId: () => "test-session" },
 		modelRegistry: {} as never,
 		scopedModels: [],
 	} as unknown as ExtensionContext;
@@ -214,15 +214,9 @@ test("Step capabilities register native plan, clarify_user, and subagent tools",
 	})(api);
 	expect([...tools.keys()]).toEqual(expect.arrayContaining(["subagent", "clarify_user"]));
 	expect([...tools.keys()]).toEqual(
-		expect.arrayContaining([
-			"enter_plan_mode",
-			"exit_plan_mode",
-			"task_create",
-			"task_update",
-			"task_get",
-			"task_list",
-		]),
+		expect.arrayContaining(["exit_plan_mode", "task_create", "task_update", "task_get", "task_list"]),
 	);
+	expect(tools.has("enter_plan_mode")).toBe(false);
 	expect(tools.has("askuser")).toBe(false);
 	expect(tools.has("questionnaire")).toBe(false);
 	expect([...commands.keys()]).toEqual(expect.arrayContaining(["plan", "todos"]));
@@ -450,6 +444,42 @@ test("parallel subagents inherit the current model and receive isolated worktree
 	expect(collapsed.render(100).join("\n")).toContain("worktree:");
 	const expanded = tool!.renderResult!(result, { expanded: true, isPartial: false }, theme, {} as never);
 	expect(expanded.render(100).join("\n")).toContain("Branch:");
+});
+
+// Regression: on Windows a locked worktree made `cleanup()` reject with EPERM, and the
+// success path awaited it bare, so a child that had finished was reported as failed.
+test("a worktree cleanup failure does not turn a completed subagent into a failed one", async () => {
+	const { api, tools } = createApi();
+	let cleanups = 0;
+	const extension = createStepSubagentExtension({
+		agentDir: "/tmp/step-agent-test",
+		includeBuiltinAgents: true,
+		worktreeManager: {
+			allocate: async (_cwd, label) => ({
+				path: `/tmp/worktree/${label}`,
+				branch: `step-agent/${label}`,
+				cleanup: async () => {
+					cleanups += 1;
+					throw Object.assign(new Error("EPERM: operation not permitted, rmdir"), { code: "EPERM" });
+				},
+			}),
+		},
+		runner: async () => textResult("review complete"),
+	});
+	extension(api);
+	const result = await tools
+		.get("subagent")!
+		.execute(
+			"call",
+			{ agent: "review", task: "review one", isolateWorkspace: true, retainWorktree: false },
+			undefined,
+			undefined,
+			createContext("/workspace"),
+		);
+	expect(cleanups).toBe(1);
+	const [record] = (result as AgentToolResult<{ results: StepSubagentRunResult[] }>).details.results;
+	expect(record?.exitCode).toBe(0);
+	expect(record?.errorMessage).toBeUndefined();
 });
 
 test("plan adapter uses Step tool names and leaves run_command unrestricted", async () => {

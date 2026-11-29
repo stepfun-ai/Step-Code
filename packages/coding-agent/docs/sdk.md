@@ -13,6 +13,35 @@ The SDK provides programmatic access to step's agent capabilities. Use it to emb
 
 See [examples/sdk/](../examples/sdk/) for working examples from minimal to full control.
 
+## Tool invocation errors and command results
+
+Command tools return exit codes, signals, and execution deadlines as execution
+results, independently from `isError`. Inspect `details.execution` as described
+in [the session format](session-format.md#command-tool-outcomes); do not parse
+status text or assume an error means that no effects occurred. Existing custom
+`BashOperations` returning only `{ exitCode }` remain supported. New adapters
+should return the optional `signal`, `timedOut`, `aborted`, and `timeoutSeconds`
+observations instead of throwing textual command-status markers. Existing
+adapters using those markers must migrate too: a thrown status string is treated
+as an executor fault, not parsed as an execution outcome.
+
+For an invocation failure with observations to retain, custom tools may throw
+`ToolExecutionError` from `@step-harness/agent-core` with an `AgentToolResult`.
+The agent loop keeps its content and details while marking the invocation as an
+error. This does not grant permission to retry or bypass cancellation.
+
+Wire surfaces and statistics that predate this distinction stay compatible: the
+framed stdio host reports a non-success command result as `is_error` on both its
+live event path and `session.messages`, so existing clients do not silently
+treat a failed command as success. Read `details.execution` when you need the
+precise outcome; treat `is_error` as the "was this a successful result"
+question.
+
+The `--mode rpc` and `--mode json` event streams publish the new semantics:
+`tool_execution_end.isError` is `false` for a command that returned a nonzero
+exit, deadline, or signal. Consumers of those streams must read
+`details.execution`; they do not get the compatibility projection.
+
 ## Quick Start
 
 ```typescript
@@ -72,7 +101,12 @@ interface AgentSession {
   // Send a prompt and wait for completion
   prompt(text: string, options?: PromptOptions): Promise<void>;
 
-  // Queue messages during streaming
+  // Submit what the user typed: commands run now, messages run or join the run
+  submit(text: string, options?: SubmitOptions): Promise<void>;
+  // Whether `text` is a command the kernel runs instead of sending to the model
+  isCommandInput(text: string): boolean;
+
+  // Queue messages during streaming (they refuse commands; prefer submit)
   steer(text: string): Promise<void>;
   followUp(text: string): Promise<void>;
 
@@ -82,6 +116,9 @@ interface AgentSession {
   // Session info
   sessionFile: string | undefined;
   sessionId: string;
+
+  // Suppress the generic incomplete-turn recovery when the host owns completion.
+  setIncompleteTurnRecoveryEnabled(enabled: boolean): void;
 
   // Model control
   setModel(model: Model): Promise<void>;
@@ -110,6 +147,20 @@ interface AgentSession {
   dispose(): void;
 }
 ```
+
+`setIncompleteTurnRecoveryEnabled()` defaults to `true`. Setting it to `false` suppresses the generic recovery and the run-level `failure` it would report; the `incomplete` classification is still recorded on every assistant message, so the host that owns completion decides the outcome itself. Print mode sets it to `false` when either completion feature (`--completion-check` or `--completion-review`) owns the bounded follow-up for missing output, so the two paths do not each make a model call. For the whole invocation, not just its end: a mid-run empty turn also waits for the checker. Reapply the setting after a runtime replaces the active session.
+
+A run that ends without a usable answer reports it on `agent_settled`, not by rewriting the assistant message:
+
+```typescript
+session.subscribe((event) => {
+  if (event.type !== "agent_settled") return;
+  // { kind: "incomplete_turn", reason: "no_visible_output", message: "…" }
+  if (event.failure) reportRunFailure(event.failure);
+});
+```
+
+Provider errors and cancellations are still visible on the assistant message's `stopReason`. For an incomplete turn the stop reason stays the provider's own value, so a host must not infer success from it: read `event.failure`, or `assistantTerminalFailure(message)` from `@step-harness/providers` for a message that has not settled yet.
 
 Session replacement APIs such as new-session, resume, fork, and import live on `AgentSessionRuntime`, not on `AgentSession`.
 
@@ -189,6 +240,11 @@ interface PromptOptions {
   source?: InputSource;
   preflightResult?: (success: boolean) => void;
 }
+
+// submit() takes the same options, minus the queueing choice it decides itself
+interface SubmitOptions extends Omit<PromptOptions, "streamingBehavior"> {
+  duringRun?: "steer" | "followUp";
+}
 ```
 
 `preflightResult` is called once per `prompt()` invocation:
@@ -223,6 +279,18 @@ await session.prompt("After you're done, also check X", { streamingBehavior: "fo
 - **`preflightResult(true)`**: Means the prompt was accepted, queued, or handled immediately.
 - **`preflightResult(false)`**: Means preflight rejected before acceptance.
 
+**Prefer `submit()` from a host.** It is `prompt()` with the queueing choice made from the state at the call, so a host never has to look at `isStreaming` first:
+
+```typescript
+// A command runs immediately; text runs as a turn or joins the running one.
+await session.submit(input, { duringRun: "steer" });   // default
+await session.submit(input, { duringRun: "followUp" });
+```
+
+The distinction that matters: a command is not a message. `prompt()` and `submit()` dispatch it before they look at the run, so it executes during streaming and during compaction. `steer()` and `followUp()` are for a host that has already decided a line is a message — they throw for commands, and a host that queues one itself sends the literal line to the model. `isCommandInput(text)` answers the same question without side effects, for a host that keeps its own editable queue and must not park a command there.
+
+One case stays with the host: compaction refuses new prompts outright, commands aside, so text submitted while the context is being compacted throws. A host that queues during compaction (both the CLI and the Web host do) keeps that queue and calls `submit()` when compaction ends.
+
 For explicit queueing during streaming:
 
 ```typescript
@@ -233,7 +301,7 @@ await session.steer("New instruction");
 await session.followUp("After you're done, also do this");
 ```
 
-Both `steer()` and `followUp()` expand file-based prompt templates but error on extension commands (extension commands cannot be queued).
+Both `steer()` and `followUp()` expand file-based prompt templates but refuse commands (registered extension commands and the session's own `/clm` family).
 
 ### Agent and AgentState
 
@@ -303,6 +371,11 @@ session.subscribe((event) => {
       break;
     case "agent_end":
       // Agent finished (event.messages contains new messages)
+      break;
+    case "agent_settled":
+      // Fully settled: no retry, compaction retry, or queued continuation left.
+      // `failure` is set when the run produced no usable answer.
+      if (event.failure) reportRunFailure(event.failure);
       break;
     
     // Turn lifecycle (one LLM response + tool calls)
@@ -455,7 +528,7 @@ Authentication resolution priority (handled by `ModelRuntime`):
 import { InMemoryCredentialStore } from "@step-harness/providers";
 import { createAgentSession, ModelRuntime } from "@step-harness/coding-agent";
 
-// Default: uses ~/.stepcode/agent/auth.json and ~/.stepcode/agent/models.json
+// Default: uses ~/.stepcode/auth.json and ~/.stepcode/models.json
 const modelRuntime = await ModelRuntime.create();
 
 // Provider-owned auth methods and current status
@@ -501,6 +574,61 @@ for (const [providerId, error] of result.errors) {
 A failed or timed-out network refresh does not undo a successful credential operation. `refresh()` starts a new provider generation, so it does not wait behind an older stalled refresh and stale generations cannot publish afterward.
 
 > See [examples/sdk/09-api-keys-and-oauth.ts](../examples/sdk/09-api-keys-and-oauth.ts)
+
+### Model Request Fetch
+
+`modelFetch` lets a host wrap the HTTP fetch of every model request the session
+sends. Nothing installs one by default. The factory runs once per model request
+and returns the fetch to use, or `undefined` to leave that request unchanged:
+
+```typescript
+import { createAgentSession, type ModelFetchFactory } from "@step-harness/coding-agent";
+
+const modelFetch: ModelFetchFactory = ({ model, signal, fetch, holdIdleWatchdog }) => async (input, init) => {
+  // Example: wait until the host lets this request go, without tripping the stream idle bound.
+  const release = holdIdleWatchdog();
+  try {
+    await waitForTurn(model, signal);
+  } finally {
+    release();
+  }
+  return fetch(input, init);
+};
+
+const { session } = await createAgentSession({ modelFetch });
+```
+
+- `fetch` is the fetch the request would use without the wrapper.
+- `signal` cancels the logical request: a user stop or the stream idle
+  watchdog. The provider SDK passes its own per-attempt signal on
+  `init.signal`, which also carries the SDK's request timeout and may already be
+  aborted after a long wait; a wrapper that holds a request listens to `signal`
+  while waiting.
+- `holdIdleWatchdog()` suspends the stream idle bound
+  (`retry.provider.streamIdleTimeoutMs`) until the returned function is called.
+  Release it before sending to the provider, so a request that then gets no
+  answer still ends as a stall. Releasing the last hold starts a full idle
+  window. The release function is idempotent.
+- `reportQueue(queueId, state, exit?)` tells the session that the request
+  waits in a server-side line (`state`, with its `position` while waiting, or
+  `state: "ready"` once the server admitted it and it is about to run) or left
+  it (`null`, with `exit.closedReason` when the server closed the place). The
+  session publishes each report as a `model_queue` event: a live frame the TUI
+  presents and `--mode json` / `--mode rpc` write with `--include-live-events`.
+- `registerTeardown(task)` registers work the request still owes after its
+  caller stopped waiting (for example releasing a server-side reservation).
+  Disposing the session (runtime dispose, session replacement) awaits the
+  registered work for at most 2s, so a host that exits right after dispose
+  still sends it; with nothing registered, dispose does not wait.
+- The wrapper sees only HTTP transports; WebSocket transports bypass it.
+  One-off calls made directly on `ModelRuntime` (outside the session's agent
+  loop) do not pass through it.
+
+`createAgentSessionServices({ modelFetch })` sets a default for every session
+created from those services; a session's own `modelFetch` replaces it.
+`createStepAgentSession()` and `createStepAgentSessionServices()` install the
+model request queue this way unless you pass your own `modelFetch`; see
+[Step integration](step-integration.md#model-request-queue).
 
 ### System Prompt
 

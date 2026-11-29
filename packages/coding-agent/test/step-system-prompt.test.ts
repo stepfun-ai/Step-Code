@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { buildStepSystemPromptAppendix, invalidateGitEnvironmentCache } from "../src/step/system-prompt.ts";
+import { buildStepSystemPromptAppendix } from "../src/step/system-prompt.ts";
 
 const hasGit = ((): boolean => {
 	try {
@@ -113,33 +113,39 @@ describe("Step system prompt appendix", () => {
 		expect(withoutBrowser).toContain("playwright plugin");
 	});
 
-	it("adds event-driven delegation guidance only when the subagent tool is active", () => {
+	it("leaves delegation method to the subagent tool and keeps only the authorization gate", () => {
 		const withSubagent = buildStepSystemPromptAppendix(["read_file", "subagent", "agent_send"]);
 
-		expect(withSubagent).toContain("# Delegation");
-		expect(withSubagent).toContain("<agent-notification>");
-		expect(withSubagent).toContain("agent_send");
-		expect(withSubagent).toContain('subscribe:"final"');
-		// The S3-deleted tools are never mentioned: lanes are event-driven and
-		// agent_send is the only lane verb.
-		expect(withSubagent).not.toContain("agent_wait");
-		expect(withSubagent).not.toContain("agent_list");
-		expect(withSubagent).not.toContain("agent_reply");
-		expect(withSubagent).not.toContain("agent_interrupt");
+		// Method and lane mechanics moved into the subagent tool description.
+		expect(withSubagent).not.toContain("# Delegation");
+		expect(withSubagent).not.toContain("<agent-notification>");
+		expect(withSubagent).toContain("# Coordination primitives");
+		expect(withSubagent).toContain("Every other primitive needs explicit authorization");
+		expect(withSubagent).toContain("subagent when the user, applicable AGENTS.md, or a skill asks");
+		// The old automatic escalation is gone everywhere in the prompt.
+		expect(withSubagent).not.toContain("long or exploratory task → subagent");
+		expect(withSubagent).not.toContain("Escalate only when");
+		expect(withSubagent).not.toContain("the parent context is precious");
 
 		const withoutSubagent = buildStepSystemPromptAppendix(["read_file"]);
 		expect(withoutSubagent).not.toContain("# Delegation");
 	});
 
-	it("adds the Planning section only when enter_plan_mode is active", () => {
-		const withPlan = buildStepSystemPromptAppendix(["read_file", "enter_plan_mode", "exit_plan_mode"]);
-		expect(withPlan).toContain("# Planning");
-		expect(withPlan).toContain("There is no entry gate");
-		expect(withPlan).toContain("exit_plan_mode");
-		expect(withPlan).toContain("Skip plan mode for trivial work");
+	it("never describes plan mode as something the model enters", () => {
+		const withPlan = buildStepSystemPromptAppendix(["read_file", "exit_plan_mode"]);
+		expect(withPlan).not.toContain("# Planning");
+		expect(withPlan).not.toContain("enter_plan_mode");
+		expect(withPlan).not.toContain("There is no entry gate");
+		expect(withPlan).toContain("# Plan mode");
+		expect(withPlan).toContain("only the user starts it, with /plan or --plan");
+		expect(withPlan).toContain("<collaboration_mode>");
 
 		const withoutPlan = buildStepSystemPromptAppendix(["read_file", "write_file"]);
-		expect(withoutPlan).not.toContain("# Planning");
+		expect(withoutPlan).not.toContain("# Plan mode");
+		expect(withoutPlan).not.toContain("<collaboration_mode>");
+		// The workflow step tracks progress; it no longer asks for a standing plan.
+		expect(withoutPlan).not.toContain("Plan when useful");
+		expect(withoutPlan).toContain("A todo list is not a plan proposal");
 	});
 
 	it("adds the Task tracking section and task tool rules only when task tools are active", () => {
@@ -158,22 +164,16 @@ describe("Step system prompt appendix", () => {
 
 	it("distinguishes a proposal from execution progress and refreshes tasks after resume", () => {
 		const prompt = buildStepSystemPromptAppendix([
-			"enter_plan_mode",
 			"exit_plan_mode",
 			"task_create",
 			"task_update",
 			"task_get",
 			"task_list",
 		]);
-		expect(prompt).toContain("A plan is a Markdown proposal explaining how and why");
 		expect(prompt).toContain("Tasks are todo items in the session execution checklist");
 		expect(prompt).toContain("not to execute, delegate, or schedule work");
-		expect(prompt).toContain("submit the written proposal for review, not to approve it yourself");
-		expect(prompt).toContain("staying, requesting refinements, or cancelling keeps it active");
-		expect(prompt).toContain("exits without interactive approval");
-		expect(prompt).toContain("not a shell sandbox");
+		expect(prompt).toContain("independent of plan mode");
 		expect(prompt).toContain("resuming work or after compaction");
-		expect(prompt).toContain("caller must gate approval externally");
 		expect(prompt).not.toContain("update_plan");
 		expect(prompt).not.toContain("TodoWrite");
 	});
@@ -228,6 +228,7 @@ describe("Step system prompt appendix", () => {
 		expect(withCron).toContain("cron_create");
 		expect(withCron).toContain("workflow");
 		expect(withCron).toContain("Do not stack primitives to look busy");
+		expect(withCron).toContain("Each primitive's own tool description or section explains how to use it");
 
 		const withWorkflow = buildStepSystemPromptAppendix(["read_file", "workflow"]);
 		expect(withWorkflow).toContain("# Coordination primitives");
@@ -244,6 +245,7 @@ describe("Step system prompt appendix", () => {
 		const prompt = buildStepSystemPromptAppendix(["read_file"]);
 		expect(prompt).toContain("# Cost and consent");
 		expect(prompt).toContain("Opt-in gated tools (workflow, ultraloop) require the user's explicit trigger");
+		expect(prompt).toContain("subagent requires an explicit delegation request");
 		expect(prompt).not.toContain("necessary but not sufficient consent");
 		expect(prompt).not.toContain("so the user can steer before you spend");
 	});
@@ -272,44 +274,19 @@ describe("Step system prompt appendix", () => {
 		expect(allTools).not.toContain("Operating mode: read-only");
 	});
 
-	it.skipIf(!hasGit)(
-		"adds git branch and uncommitted count for a git workspace and omits them otherwise",
-		async () => {
-			const root = await mkdtemp(path.join(tmpdir(), "step-prompt-env-"));
-			try {
-				const plain = buildStepSystemPromptAppendix([], { cwd: root });
-				expect(plain).not.toContain("Git branch:");
-				expect(plain).not.toContain("Uncommitted changes:");
-
-				expect(spawnSync("git", ["init", "-b", "step-env-test"], { cwd: root, encoding: "utf8" }).status).toBe(0);
-				await writeFile(path.join(root, "pending.txt"), "uncommitted\n");
-				// Git facts are cached per working directory; the repository was created
-				// after the first build, so drop the "not a repository" entry.
-				invalidateGitEnvironmentCache(root);
-				const repo = buildStepSystemPromptAppendix([], { cwd: root });
-				expect(repo).toContain("Git branch: step-env-test");
-				expect(repo).toContain("Uncommitted changes: 1");
-			} finally {
-				await rm(root, { recursive: true, force: true });
-			}
-		},
-	);
-
-	it.skipIf(!hasGit)("reuses cached git facts across rebuilds until invalidated", async () => {
-		const root = await mkdtemp(path.join(tmpdir(), "step-prompt-cache-"));
+	it.skipIf(!hasGit)("keeps git state out of the system prompt so a checkout cannot rewrite it", async () => {
+		const root = await mkdtemp(path.join(tmpdir(), "step-prompt-env-"));
 		try {
-			expect(spawnSync("git", ["init", "-b", "cache-a"], { cwd: root, encoding: "utf8" }).status).toBe(0);
-			invalidateGitEnvironmentCache(root);
-			expect(buildStepSystemPromptAppendix([], { cwd: root })).toContain("Git branch: cache-a");
+			expect(spawnSync("git", ["init", "-b", "step-env-test"], { cwd: root, encoding: "utf8" }).status).toBe(0);
+			await writeFile(path.join(root, "pending.txt"), "uncommitted\n");
+			const before = buildStepSystemPromptAppendix([], { cwd: root });
+			expect(before).not.toContain("Git branch:");
+			expect(before).not.toContain("Uncommitted changes:");
 
-			// A rebuild burst (one per registered tool) must not re-read git state.
-			expect(spawnSync("git", ["branch", "-m", "cache-b"], { cwd: root, encoding: "utf8" }).status).toBe(0);
-			expect(buildStepSystemPromptAppendix([], { cwd: root })).toContain("Git branch: cache-a");
-
-			invalidateGitEnvironmentCache(root);
-			expect(buildStepSystemPromptAppendix([], { cwd: root })).toContain("Git branch: cache-b");
+			expect(spawnSync("git", ["checkout", "-q", "-b", "other"], { cwd: root, encoding: "utf8" }).status).toBe(0);
+			await writeFile(path.join(root, "second.txt"), "uncommitted\n");
+			expect(buildStepSystemPromptAppendix([], { cwd: root })).toBe(before);
 		} finally {
-			invalidateGitEnvironmentCache(root);
 			await rm(root, { recursive: true, force: true });
 		}
 	});

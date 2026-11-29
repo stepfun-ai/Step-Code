@@ -22,6 +22,14 @@ import {
 	type StepPermissionMode,
 	type StepPermissionPresetId,
 } from "./permissions.ts";
+import {
+	invalidSubagentBackgroundTimeoutMessage,
+	invalidSubagentMaxConcurrencyMessage,
+	isValidSubagentBackgroundTimeout,
+	isValidSubagentMaxConcurrency,
+	SUBAGENT_BACKGROUND_TIMEOUT_MAX_SECONDS,
+	SUBAGENT_BACKGROUND_TIMEOUT_MIN_SECONDS,
+} from "./subagent-limits.ts";
 
 /** Product-owned settings persisted by the Step decorator. */
 export interface StepSettings {
@@ -45,33 +53,22 @@ export interface StepSettings {
 	subagentBackground?: boolean;
 	/** `[subagent] background_timeout_seconds`: default per-turn wall-clock limit of a background lane. */
 	subagentBackgroundTimeoutSeconds?: number;
+	/** `[subagent] max_concurrency`: default number of child processes a parallel subagent batch runs at once. */
+	subagentMaxConcurrency?: number;
 }
 
 type JsonObject = Record<string, unknown>;
 
-/** Bounds and default for the per-turn wall-clock limit of a background subagent lane. */
-export const SUBAGENT_BACKGROUND_TIMEOUT_MIN_SECONDS = 60;
-export const SUBAGENT_BACKGROUND_TIMEOUT_MAX_SECONDS = 7_200;
-export const SUBAGENT_BACKGROUND_TIMEOUT_DEFAULT_SECONDS = 3_600;
-
-/** Whether `value` is an accepted `[subagent] background_timeout_seconds`: an integer within the bounds. */
-export function isValidSubagentBackgroundTimeout(value: unknown): value is number {
-	return (
-		typeof value === "number" &&
-		Number.isInteger(value) &&
-		value >= SUBAGENT_BACKGROUND_TIMEOUT_MIN_SECONDS &&
-		value <= SUBAGENT_BACKGROUND_TIMEOUT_MAX_SECONDS
-	);
-}
-
-/** Message for a configured timeout that is ignored because it is out of bounds or not an integer. */
-export function invalidSubagentBackgroundTimeoutMessage(value: unknown): string {
-	return `[subagent] background_timeout_seconds must be an integer from ${SUBAGENT_BACKGROUND_TIMEOUT_MIN_SECONDS} to ${SUBAGENT_BACKGROUND_TIMEOUT_MAX_SECONDS}; ignoring ${JSON.stringify(value)} and using ${SUBAGENT_BACKGROUND_TIMEOUT_DEFAULT_SECONDS}`;
-}
-
 /** The raw configured timeout values, from the flat key and the `[subagent]` table. */
 function rawSubagentTimeouts(value: JsonObject): unknown[] {
 	return [value.subagentBackgroundTimeoutSeconds, asObject(value.subagent)?.background_timeout_seconds].filter(
+		(candidate) => candidate !== undefined,
+	);
+}
+
+/** The raw configured concurrency values, from the flat key and the `[subagent]` table. */
+function rawSubagentConcurrencies(value: JsonObject): unknown[] {
+	return [value.subagentMaxConcurrency, asObject(value.subagent)?.max_concurrency].filter(
 		(candidate) => candidate !== undefined,
 	);
 }
@@ -272,6 +269,10 @@ function normalizeSettings(value: JsonObject, resetLegacy = true): StepSettings 
 		isValidSubagentBackgroundTimeout,
 	);
 	if (subagentTimeout !== undefined) result.subagentBackgroundTimeoutSeconds = subagentTimeout;
+	const subagentConcurrency = [value.subagentMaxConcurrency, subagent?.max_concurrency].find(
+		isValidSubagentMaxConcurrency,
+	);
+	if (subagentConcurrency !== undefined) result.subagentMaxConcurrency = subagentConcurrency;
 	if (resetLegacy) resetLegacyPermissionSettings(result, winningPresetCandidate, winningModeCandidate);
 	return result;
 }
@@ -290,7 +291,19 @@ function savedPermissionSelection(value: JsonObject): { preset?: string; mode?: 
 	return { preset, mode };
 }
 
-const STEP_SETTING_ALIASES: Record<keyof StepSettings, readonly string[]> = {
+export {
+	invalidSubagentBackgroundTimeoutMessage,
+	invalidSubagentMaxConcurrencyMessage,
+	isValidSubagentBackgroundTimeout,
+	isValidSubagentMaxConcurrency,
+	SUBAGENT_BACKGROUND_TIMEOUT_DEFAULT_SECONDS,
+	SUBAGENT_BACKGROUND_TIMEOUT_MAX_SECONDS,
+	SUBAGENT_BACKGROUND_TIMEOUT_MIN_SECONDS,
+	SUBAGENT_MAX_CONCURRENCY_DEFAULT,
+} from "./subagent-limits.ts";
+
+/** Flat root-level spellings each product setting also answers to. */
+export const STEP_SETTING_ALIASES: Record<keyof StepSettings, readonly string[]> = {
 	permissionPreset: ["permissionMode"],
 	approvalMode: [],
 	nonInteractiveApproval: ["noninteractiveApproval"],
@@ -299,9 +312,11 @@ const STEP_SETTING_ALIASES: Record<keyof StepSettings, readonly string[]> = {
 	feedbackEnabled: [],
 	subagentBackground: [],
 	subagentBackgroundTimeoutSeconds: [],
+	subagentMaxConcurrency: [],
 };
 
-const STEP_SETTING_NESTED_ALIASES: Record<keyof StepSettings, readonly (readonly string[])[]> = {
+/** Nested table spellings each product setting also answers to. */
+export const STEP_SETTING_NESTED_ALIASES: Record<keyof StepSettings, readonly (readonly string[])[]> = {
 	permissionPreset: [
 		["approval", "preset"],
 		["tools", "approval", "preset"],
@@ -329,6 +344,7 @@ const STEP_SETTING_NESTED_ALIASES: Record<keyof StepSettings, readonly (readonly
 	feedbackEnabled: [["feedback", "enabled"]],
 	subagentBackground: [["subagent", "background"]],
 	subagentBackgroundTimeoutSeconds: [["subagent", "background_timeout_seconds"]],
+	subagentMaxConcurrency: [["subagent", "max_concurrency"]],
 };
 
 function deleteNestedAlias(root: JsonObject, path: readonly string[]): void {
@@ -386,6 +402,14 @@ function validatePatch(settings: Partial<StepSettings>): Partial<StepSettings> {
 	) {
 		throw new Error(
 			`Invalid Step subagentBackgroundTimeoutSeconds setting: ${String(settings.subagentBackgroundTimeoutSeconds)} (expected an integer from ${SUBAGENT_BACKGROUND_TIMEOUT_MIN_SECONDS} to ${SUBAGENT_BACKGROUND_TIMEOUT_MAX_SECONDS})`,
+		);
+	}
+	if (
+		settings.subagentMaxConcurrency !== undefined &&
+		!isValidSubagentMaxConcurrency(settings.subagentMaxConcurrency)
+	) {
+		throw new Error(
+			`Invalid Step subagentMaxConcurrency setting: ${String(settings.subagentMaxConcurrency)} (expected a positive integer)`,
 		);
 	}
 	const normalized = { ...settings };
@@ -498,6 +522,10 @@ class StepSettingsStore {
 			if (isValidSubagentBackgroundTimeout(timeout)) continue;
 			this.errors.push({ scope, path, error: new Error(invalidSubagentBackgroundTimeoutMessage(timeout)) });
 		}
+		for (const concurrency of rawSubagentConcurrencies(value)) {
+			if (isValidSubagentMaxConcurrency(concurrency)) continue;
+			this.errors.push({ scope, path, error: new Error(invalidSubagentMaxConcurrencyMessage(concurrency)) });
+		}
 		return value;
 	}
 
@@ -536,7 +564,8 @@ class StepSettingsStore {
 				if (value === undefined) delete next[rawKey];
 				else next[rawKey] = clone(value);
 			}
-			if (path.endsWith(".toml")) writeStepConfig(path, { ...readStepConfig(path), ...next });
+			if (path.endsWith(".toml"))
+				writeStepConfig(path, { ...readStepConfig(path), ...next }, { editorDirective: scope === "global" });
 			else writeFileSync(path, `${JSON.stringify(next, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
 			if (scope === "global") this.global = next;
 			else this.project = next;

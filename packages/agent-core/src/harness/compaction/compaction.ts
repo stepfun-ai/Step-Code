@@ -3,6 +3,7 @@ import {
 	type AssistantMessage,
 	type Context,
 	contentText,
+	estimateTextTokens,
 	type Model,
 	type Models,
 	type RetryCallbacks,
@@ -143,49 +144,19 @@ function combineUsage(first: Usage, second: Usage): Usage {
 export interface CompactionSettings {
 	/** Enable automatic compaction decisions. */
 	enabled: boolean;
-	/** Tokens reserved for summary prompt and output. */
+	/** Response headroom used to choose the automatic compaction trigger. */
 	reserveTokens: number;
 	/** Approximate recent-context tokens to keep after compaction. */
 	keepRecentTokens: number;
 }
 
-/**
- * Hard upper bound on summary output tokens, regardless of `reserveTokens`.
- * Chosen to sit under Anthropic's 32k-per-response cap while giving rich
- * long-horizon sessions enough room to emit a full 8-section handoff without
- * hitting the `stopReason:"length"` guard.
- */
-export const SUMMARY_OUTPUT_TOKENS_CEILING = 32000;
-
 /** Default compaction settings used by the harness. */
 export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
 	enabled: true,
-	// Bumped from 16384: content-rich sessions were flirting with the
-	// 0.8 * 16384 = 13107 maxTokens cap and getting rejected on length-stop.
-	// 24576 gives ~19660-token headroom for the summary (or up to the ceiling
-	// on models that expose a larger native output cap), while still leaving
-	// ~keepRecentTokens for the retained tail.
+	// Reserve room for the next response when choosing the automatic trigger.
 	reserveTokens: 24576,
 	keepRecentTokens: 20000,
 };
-
-/**
- * Pick the summary output cap without letting the trigger reserve bypass output limits.
- * Valid existing budgets are preserved. A positive model limit and the summary
- * ceiling bound the final budget; an unknown model limit uses the reserve fraction
- * bounded by {@link SUMMARY_OUTPUT_TOKENS_CEILING}.
- */
-export function pickSummaryMaxTokens(
-	model: { readonly maxTokens: number },
-	reserveTokens: number,
-	reserveFraction: number,
-): number {
-	const reserveBudget = Math.floor(reserveFraction * reserveTokens);
-	const modelBudget = model.maxTokens > 0 ? Math.min(model.maxTokens, SUMMARY_OUTPUT_TOKENS_CEILING) : 0;
-	// reserveTokens also controls the trigger threshold; an early trigger must not expand the output cap.
-	const requestedBudget = Math.max(reserveBudget, modelBudget) || reserveBudget;
-	return Math.min(requestedBudget, modelBudget || SUMMARY_OUTPUT_TOKENS_CEILING);
-}
 
 /** Calculate total context tokens from provider usage. */
 export function calculateContextTokens(usage: Usage): number {
@@ -275,61 +246,53 @@ export function shouldCompact(contextTokens: number, contextWindow: number, sett
 	return contextTokens > contextWindow - settings.reserveTokens;
 }
 
-const ESTIMATED_IMAGE_CHARS = 4800;
+/** Fixed per-image estimate; images carry no text to measure by bytes. */
+const ESTIMATED_IMAGE_TOKENS = 1200;
 
-function estimateTextAndImageContentChars(content: string | Array<{ type: string; text?: string }>): number {
-	if (typeof content === "string") {
-		return content.length;
-	}
+/** Content blocks mix text (priced by UTF-8 bytes) with images (fixed estimate). */
+function estimateTextAndImageTokens(content: string | Array<{ type: string; text?: string }>): number {
+	if (typeof content === "string") return estimateTextTokens(content);
 
-	let chars = 0;
+	let tokens = 0;
 	for (const block of content) {
-		if (block.type === "text" && block.text) {
-			chars += block.text.length;
-		} else if (block.type === "image") {
-			chars += ESTIMATED_IMAGE_CHARS;
-		}
+		if (block.type === "text" && block.text) tokens += estimateTextTokens(block.text);
+		else if (block.type === "image") tokens += ESTIMATED_IMAGE_TOKENS;
 	}
-	return chars;
+	return tokens;
 }
 
-/** Estimate token count for one message using a conservative character heuristic. */
+/** Estimate token count for one message from its UTF-8 payload size. */
 export function estimateTokens(message: AgentMessage): number {
-	let chars = 0;
-
 	switch (message.role) {
 		case "user": {
-			chars = estimateTextAndImageContentChars(
+			return estimateTextAndImageTokens(
 				(message as { content: string | Array<{ type: string; text?: string }> }).content,
 			);
-			return Math.ceil(chars / 4);
 		}
 		case "assistant": {
 			const assistant = message as AssistantMessage;
+			let tokens = 0;
 			for (const block of assistant.content) {
 				if (block.type === "text") {
-					chars += block.text.length;
+					tokens += estimateTextTokens(block.text);
 				} else if (block.type === "thinking") {
-					chars += block.thinking.length;
+					tokens += estimateTextTokens(block.thinking);
 				} else if (block.type === "toolCall") {
-					chars += block.name.length + safeJsonStringify(block.arguments).length;
+					tokens += estimateTextTokens(block.name) + estimateTextTokens(safeJsonStringify(block.arguments));
 				}
 			}
-			return Math.ceil(chars / 4);
+			return tokens;
 		}
 		case "custom":
 		case "toolResult": {
-			chars = estimateTextAndImageContentChars(message.content);
-			return Math.ceil(chars / 4);
+			return estimateTextAndImageTokens(message.content);
 		}
 		case "bashExecution": {
-			chars = message.command.length + message.output.length;
-			return Math.ceil(chars / 4);
+			return estimateTextTokens(message.command) + estimateTextTokens(message.output);
 		}
 		case "branchSummary":
 		case "compactionSummary": {
-			chars = message.summary.length;
-			return Math.ceil(chars / 4);
+			return estimateTextTokens(message.summary);
 		}
 	}
 
@@ -417,12 +380,10 @@ export function findCutPoint(
 		const messageTokens = estimateTokens(entry.message as AgentMessage);
 		accumulatedTokens += messageTokens;
 		if (accumulatedTokens >= keepRecentTokens) {
-			for (let c = 0; c < cutPoints.length; c++) {
-				if (cutPoints[c] >= i) {
-					cutIndex = cutPoints[c];
-					break;
-				}
-			}
+			// Closest valid cut point at or after this entry. When the newest message alone exceeds
+			// the budget and is a tool result (never a cut point), nothing qualifies; keep from the
+			// newest cut point instead of keeping everything, which left nothing to summarize.
+			cutIndex = cutPoints.find((candidate) => candidate >= i) ?? cutPoints[cutPoints.length - 1];
 			break;
 		}
 	}
@@ -520,7 +481,8 @@ export async function generateSummary(
 	currentMessages: AgentMessage[],
 	models: Models,
 	model: Model<Api>,
-	reserveTokens: number,
+	// Retained for caller compatibility; the provider sizes summary output.
+	_reserveTokens: number | undefined,
 	signal?: AbortSignal,
 	customInstructions?: string,
 	previousSummary?: string,
@@ -532,7 +494,7 @@ export async function generateSummary(
 		currentMessages,
 		models,
 		model,
-		reserveTokens,
+		_reserveTokens,
 		signal,
 		customInstructions,
 		previousSummary,
@@ -548,7 +510,8 @@ export async function generateSummaryWithUsage(
 	currentMessages: AgentMessage[],
 	models: Models,
 	model: Model<Api>,
-	reserveTokens: number,
+	// Retained for caller compatibility; the provider sizes summary output.
+	_reserveTokens: number | undefined,
 	signal?: AbortSignal,
 	customInstructions?: string,
 	previousSummary?: string,
@@ -556,7 +519,6 @@ export async function generateSummaryWithUsage(
 	retry?: RetryPolicy,
 	callbacks?: RetryCallbacks,
 ): Promise<Result<{ text: string; usage: Usage }, CompactionError>> {
-	const maxTokens = pickSummaryMaxTokens(model, reserveTokens, 0.8);
 	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
 	if (customInstructions) {
 		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
@@ -578,9 +540,7 @@ export async function generateSummaryWithUsage(
 	];
 
 	const completionOptions =
-		model.reasoning && thinkingLevel && thinkingLevel !== "off"
-			? { maxTokens, signal, reasoning: thinkingLevel }
-			: { maxTokens, signal };
+		model.reasoning && thinkingLevel && thinkingLevel !== "off" ? { signal, reasoning: thinkingLevel } : { signal };
 
 	const response = await completeSimpleWithRetries(
 		models,
@@ -605,7 +565,7 @@ export async function generateSummaryWithUsage(
 		return err(
 			new CompactionError(
 				"summarization_failed",
-				`Summarization failed: generation hit the ${maxTokens}-token output cap and the summary is incomplete; raise reserveTokens if this recurs`,
+				"Summarization failed: generation hit the token cap and the summary is incomplete; check model output limits and request context headroom",
 			),
 		);
 	}
@@ -742,7 +702,6 @@ export async function compact(
 		tokensBefore,
 		previousSummary,
 		fileOps,
-		settings,
 	} = preparation;
 
 	let summary: string;
@@ -757,7 +716,7 @@ export async function compact(
 				messagesToSummarize,
 				models,
 				model,
-				settings.reserveTokens,
+				undefined,
 				signal,
 				customInstructions,
 				previousSummary,
@@ -773,7 +732,6 @@ export async function compact(
 			turnPrefixMessages,
 			models,
 			model,
-			settings.reserveTokens,
 			signal,
 			thinkingLevel,
 			retry,
@@ -789,7 +747,7 @@ export async function compact(
 			messagesToSummarize,
 			models,
 			model,
-			settings.reserveTokens,
+			undefined,
 			signal,
 			customInstructions,
 			previousSummary,
@@ -817,15 +775,13 @@ async function generateTurnPrefixSummary(
 	messages: AgentMessage[],
 	models: Models,
 	model: Model<Api>,
-	reserveTokens: number,
 	signal?: AbortSignal,
 	thinkingLevel?: ThinkingLevel,
 	retry?: RetryPolicy,
 	callbacks?: RetryCallbacks,
 ): Promise<Result<{ text: string; usage: Usage }, CompactionError>> {
-	// Smaller output budget for turn-prefix summaries: the suffix of the turn
-	// is retained verbatim, so the summary only needs to describe the prefix.
-	const maxTokens = pickSummaryMaxTokens(model, reserveTokens, 0.5);
+	// The suffix of the turn is retained verbatim, so the summary only needs
+	// to describe the prefix.
 	const llmMessages = convertToLlm(messages);
 	const conversationText = serializeConversation(llmMessages);
 	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
@@ -838,9 +794,7 @@ async function generateTurnPrefixSummary(
 	];
 
 	const completionOptions =
-		model.reasoning && thinkingLevel && thinkingLevel !== "off"
-			? { maxTokens, signal, reasoning: thinkingLevel }
-			: { maxTokens, signal };
+		model.reasoning && thinkingLevel && thinkingLevel !== "off" ? { signal, reasoning: thinkingLevel } : { signal };
 	const response = await completeSimpleWithRetries(
 		models,
 		model,
@@ -864,7 +818,7 @@ async function generateTurnPrefixSummary(
 		return err(
 			new CompactionError(
 				"summarization_failed",
-				`Turn prefix summarization failed: generation hit the ${maxTokens}-token output cap and the summary is incomplete; raise reserveTokens if this recurs`,
+				"Turn prefix summarization failed: generation hit the token cap and the summary is incomplete; check model output limits and request context headroom",
 			),
 		);
 	}

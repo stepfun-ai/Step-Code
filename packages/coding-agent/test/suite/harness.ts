@@ -19,9 +19,10 @@ import { AgentSession, type AgentSessionEvent } from "../../src/core/agent-sessi
 import { AuthStorage } from "../../src/core/auth-storage.ts";
 import type { ExtensionRunner } from "../../src/core/extensions/index.ts";
 import { convertToLlm } from "../../src/core/messages.ts";
-import { SessionManager } from "../../src/core/session-manager.ts";
+import { getDefaultSessionDir, SessionManager } from "../../src/core/session-manager.ts";
 import type { Settings } from "../../src/core/settings-manager.ts";
 import { SettingsManager } from "../../src/core/settings-manager.ts";
+import type { SystemPromptProduct } from "../../src/core/system-prompt.ts";
 import type { InlineExtension, ResourceLoader } from "../../src/index.ts";
 import {
 	type CreateTestExtensionsResultInput,
@@ -64,14 +65,21 @@ export interface HarnessOptions {
 	models?: FauxModelDefinition[];
 	settings?: Partial<Settings>;
 	systemPrompt?: string;
+	/** Product fragment the session's prompt builder layers on, e.g. Step's operating contract. */
+	systemPromptProduct?: SystemPromptProduct;
+	/** Prepares the workspace directory before the session is created, e.g. a git repository. */
+	setupWorkspace?: (directory: string) => void;
 	tools?: AgentTool[];
 	initialActiveToolNames?: string[];
 	allowedToolNames?: string[];
 	excludedToolNames?: string[];
 	resourceLoader?: ResourceLoader;
 	extensionFactories?: Array<InlineExtension | CreateTestExtensionsResultInput>;
+	/** Extension bindings the session gets, as a host would pass them. */
+	bindings?: Parameters<AgentSession["bindExtensions"]>[0];
 	withConfiguredAuth?: boolean;
 	modelsJson?: Record<string, unknown>;
+	sessionPersistence?: boolean;
 }
 
 export interface Harness {
@@ -100,6 +108,7 @@ function createTempDir(): string {
 
 export async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
 	const tempDir = createTempDir();
+	options.setupWorkspace?.(tempDir);
 	const fauxProvider: FauxProviderRegistration = registerFauxProvider({
 		models: options.models,
 	});
@@ -109,7 +118,12 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 	const withConfiguredAuth = options.withConfiguredAuth ?? true;
 	const extensionRunnerRef: { current?: ExtensionRunner } = {};
 
-	const sessionManager = SessionManager.inMemory();
+	// Persisted sessions stay beside the workspace, never in the user's real agent
+	// directory (STEP_CODING_AGENT_DIR is inherited when tests run inside StepCode).
+	const sessionAgentDir = `${tempDir}-agent`;
+	const sessionManager = options.sessionPersistence
+		? SessionManager.create(tempDir, getDefaultSessionDir(tempDir, sessionAgentDir))
+		: SessionManager.inMemory();
 	const settingsManager = SettingsManager.inMemory(options.settings);
 
 	const authStorage = AuthStorage.inMemory();
@@ -191,12 +205,15 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 		allowedToolNames: options.allowedToolNames,
 		excludedToolNames: options.excludedToolNames,
 		extensionRunnerRef,
+		systemPromptProduct: options.systemPromptProduct,
 	});
 
 	const events: AgentSessionEvent[] = [];
 	session.subscribe((event) => {
 		events.push(event);
 	});
+
+	if (options.bindings) await session.bindExtensions(options.bindings);
 
 	return {
 		session,
@@ -220,6 +237,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 			if (existsSync(tempDir)) {
 				rmSync(tempDir, { recursive: true });
 			}
+			rmSync(sessionAgentDir, { recursive: true, force: true });
 		},
 	};
 }

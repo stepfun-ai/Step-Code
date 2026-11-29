@@ -1,6 +1,7 @@
 # Step configuration files
 
-Step creates the global `~/.stepcode/config.toml` when it first runs.
+Step creates the global `~/.stepcode/config.toml` when it first runs, together
+with `config.schema.json` and `models.schema.json` beside it.
 The project file `<cwd>/.stepcode/config.toml` is optional: a missing file
 contributes no project settings and does not produce a startup warning.
 Reading or reloading settings does not create the project file or directory.
@@ -18,6 +19,47 @@ There is no automatic import from the legacy pre-Step `config.json` layout. `mod
 and `auth.json` keep their own formats — they hold model definitions and
 credentials, not settings — and a stale Step endpoint recorded in `models.json`
 by an older release is still repaired in place at startup.
+
+## Editor schema and configuration discovery
+
+`config.toml` and `models.json` each have a JSON Schema generated from the same
+TypeBox definitions their loaders validate with, so a key exists in the schema
+exactly when the runtime reads it. Nothing is published at a URL and nothing is
+fetched: the schema travels with the build, which means an editor never
+validates a file against a different version than the binary that wrote it.
+
+| Command | Result |
+| --- | --- |
+| `step config show` | The stored global and project documents, `models.json`, and every resolved path. Values are not merged or defaulted; credentials are redacted |
+| `step config path --json` | The same paths, including both schema files |
+| `step config schema [config\|models]` | The schema on stdout |
+| `step config schema --out <file>` | The schema written to a file |
+| `step config init` | Template, `#:schema ./config.schema.json`, and both schemas beside the file |
+
+The schemas are written beside the global `config.toml` only. A project file
+does not receive a copy: the repository owns that directory, two ~80 KB files in
+every checkout would show up in `git status`, and a relative directive there
+would point at a file that is not present. Use `step config schema --out` when a
+project needs one.
+
+The schemas are committed at `packages/coding-agent/schema/`. `pnpm run
+generate:config-schema` writes them; `pnpm run check:config-schema`, which is
+part of `pnpm run check`, renders them again and fails when the committed copy
+differs. The theme schema is generated the same way into
+`packages/coding-agent/src/theme/theme-schema.json`, which is why the built-in
+themes reference it as `./theme-schema.json` instead of a repository URL.
+
+The global file this product creates starts with the editor directive. An
+existing file keeps its own header, so adding one by hand is the only step
+needed for a file written by an older release:
+
+```toml
+#:schema ./config.schema.json
+```
+
+The schema describes what a file may contain; it does not replace read-time
+validation. Step still reports a bad value once at load and then uses its
+default, and it still ignores an unknown key rather than refusing to start.
 
 ## Step Plan login and API-key fallback
 
@@ -120,26 +162,77 @@ Step screens pass the Step agent directory; generic TUI callers default to the
 system temporary directory. Rendering equivalence tests select the uncached
 renderer through a test-process argument.
 
-### Background subagents
+### Subagents
 
-The `[subagent]` table controls background subagent lanes:
+The `[subagent]` table controls subagent concurrency and background lanes:
 
 ```toml
 [subagent]
 background = true                  # false runs run_in_background calls in the foreground
 background_timeout_seconds = 3600  # default per-turn wall-clock limit of a lane
+max_concurrency = 8                # children running at once across parallel batches
 ```
 
 A trusted project's `config.toml` overrides the global values.
 `background_timeout_seconds` must be an integer from 60 to 7,200; any other
 value is reported as a settings warning and ignored, so the 3,600-second default
-applies. A call's own `timeout_seconds` takes precedence. When
-`STEPCODE_CONFIG_PATH` selects a StepCode JSON config, the same settings live
-under `subagent.background` and `subagent.backgroundTimeoutSeconds`.
+applies. A call's own `timeout_seconds` takes precedence.
+
+`max_concurrency` sets how many child processes run at once across parallel
+subagent batches. It applies to foreground and print batches too, not only to
+background lanes, and is a different limit from the at most eight running lanes
+per session described in the [orchestration
+lifecycle](orchestration-lifecycle.md#background-subagent-lanes). It defaults to
+8 and must be a positive integer; there is no separate upper bound, so a
+configured value may raise the limit above the default, and the batch itself is
+still capped by `maxParallelTasks` (1,000 by default). Batches take slots from
+the same process-wide admission window as workflow nodes, whose capacity is the
+smallest ceiling among the runs currently attached: a concurrent workflow with a
+lower ceiling also lowers a batch, and a 429 seen by either lowers both. The
+value is read on every call, so a config reload takes effect without a restart.
+When `STEPCODE_CONFIG_PATH` selects a StepCode JSON config, the same settings
+live under `subagent.background` and `subagent.backgroundTimeoutSeconds`;
+`max_concurrency` lives under `subagent.maxConcurrency`.
 `STEP_DISABLE_SUBAGENT_BACKGROUND=1` disables background lanes regardless of the
 file. Print and JSON runs never start lanes. See the [orchestration
 lifecycle](orchestration-lifecycle.md#background-subagent-lanes) for lane
 behavior.
+
+#### Naming a child model
+
+A `subagent` call may name the model its child runs on through an optional
+`model` parameter, written as `provider/modelId` or as a bare model id on the
+calling session's provider. The same field exists on `tasks` and `chain` entries,
+so a batch can route each task separately.
+
+Any model the session can run is selectable — there is no separate allowlist to
+configure. The `models` tool lists the catalog, and the parameter description
+tells the model to look an id up there rather than guess one. That catalog is
+deliberately not pasted into the tool definition: it is large and changes with
+credentials, and a tool definition is the most expensive part of the cached
+prompt prefix to change.
+
+An explicit `model` outranks an agent definition's own `model` frontmatter, which
+therefore acts as a default. Omit `model` to inherit the calling session's model,
+which is the default; a call that names no route is never checked. An agent
+definition's `model` is host configuration that predates this parameter, so it is
+passed through to the CLI as written and is never rejected.
+
+An explicit `model` is resolved against the catalog before any child starts, so a
+typo fails as an ordinary tool error naming the models that provider offers,
+rather than as a spawned process with a provider failure. The RPC runner then
+confirms the child's actual route after it starts, rejecting CLI fuzzy matches or
+falls back to a different model. A background lane keeps the route it was launched with
+when a reply respawns its child.
+
+### Model request queue
+
+When Step's model pool is busy, the server can keep a model request sent to
+Step's API in a first-come line instead of rejecting it. Every model request sent
+to `api.stepfun.com` or `api.stepfun.ai` takes part, whichever provider sends it.
+There is no client setting: whether a request waits is decided by the server. See
+[Step integration](../packages/coding-agent/docs/step-integration.md#model-request-queue)
+for the protocol.
 
 ### Plan file storage
 
@@ -193,6 +286,30 @@ that already has a `theme`, written here or through `/settings` or by hand, skip
 the prompt; deleting that line asks again. `/theme` changes the theme later, and
 launches that already carry work (an initial prompt, a resumed session) skip the
 prompt entirely.
+
+## Web search backend selection
+
+`search_web` picks its backend from `[search] provider` in `config.toml`, or the
+`STEPCODE_SEARCH_PROVIDER` environment variable, which takes precedence:
+
+```toml
+[search]
+provider = "auto"   # auto | step | exa | firecrawl | parallel | tavily | tinyfish | off
+```
+
+`auto` walks an ordered chain. The Step search endpoint comes first when the
+current login resolves a search credential; otherwise the credential-free
+providers are used directly, without attempting the paid endpoint. A paid-tier
+failure falls through to the free providers. A provider id pins that backend and
+never falls back, and `off` keeps the tool registered but refuses the call.
+Any other value is treated as `auto`, so an older configuration or a removed
+provider never disables search. Selection is read on every call, so an edit
+applies to the next search rather than requiring a new session.
+
+The free providers are called without a credential. They have no configured key
+and do not accept a Step credential, so their free allowance is the ceiling.
+Their order is shuffled per call, which spreads traffic across the per-provider
+allowances rather than always spending the first provider's.
 
 ## MCP startup in the terminal
 

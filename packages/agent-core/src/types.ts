@@ -46,6 +46,9 @@ export type ToolExecutionMode = "sequential" | "parallel";
  *
  * - "all": drain and inject every queued message at that point.
  * - "one-at-a-time": drain and inject only the oldest queued message, leaving the rest queued for later drain points.
+ *
+ * A delivery filter can withhold messages: "oldest" then means the oldest one it
+ * allows, and withheld messages stay queued in their original order.
  */
 export type QueueMode = "all" | "one-at-a-time";
 
@@ -66,6 +69,46 @@ export interface BeforeToolCallResult {
 	 * Early termination only happens when every finalized tool result in the batch sets this to true.
 	 */
 	terminate?: boolean;
+	/**
+	 * Who blocked the call, as a host-defined code (for example a permission rule
+	 * or a mode that forbids the tool). The loop does not interpret it; it is
+	 * forwarded on `tool_execution_end.notExecuted` so a host can record why the
+	 * call never ran. Ignored unless `block` is true.
+	 */
+	blockedBy?: string;
+}
+
+/**
+ * Why a tool call reached `tool_execution_end` without its `execute` running.
+ *
+ * - `tool_not_found`: no tool with that name is registered for the run.
+ * - `invalid_arguments`: argument preparation or schema validation failed.
+ * - `output_truncated`: the assistant message hit the output limit, so its arguments may be incomplete.
+ * - `skipped_after_stop`: an earlier call in a sequential batch ended the turn.
+ * - `aborted_before_start`: the run was aborted before the call started.
+ */
+export type ToolNotRunReason =
+	| "tool_not_found"
+	| "invalid_arguments"
+	| "output_truncated"
+	| "skipped_after_stop"
+	| "aborted_before_start";
+
+/**
+ * A tool call that never executed. `blocked` means `beforeToolCall` refused it
+ * (or threw, which blocks the call); `by` carries `BeforeToolCallResult.blockedBy`
+ * or `"hook_error"` when the hook threw.
+ */
+export type ToolNotExecuted = { kind: "blocked"; by?: string } | { kind: "not_run"; reason: ToolNotRunReason };
+
+/** Passed to `onToolExecutionStarted` immediately before a tool's `execute` runs. */
+export interface ToolExecutionStartedContext {
+	/** The assistant message that requested the tool call. */
+	assistantMessage: AssistantMessage;
+	/** The raw tool call block from `assistantMessage.content`. */
+	toolCall: AgentToolCall;
+	/** Epoch milliseconds when execution starts. */
+	at: number;
 }
 
 /**
@@ -77,6 +120,7 @@ export interface BeforeToolCallResult {
  * - `isError`: if provided, replaces the tool result error flag
  * - `usage`: if provided, replaces the tool result usage
  * - `terminate`: if provided, replaces the early-termination hint
+ * - `stopTurn`: if provided, replaces the single-result turn barrier
  *
  * Omitted fields keep the original executed tool result values.
  * There is no deep merge for `content`, `details`, or `usage`.
@@ -89,9 +133,17 @@ export interface AfterToolCallResult {
 	usage?: Usage;
 	/**
 	 * Hint that the agent should stop after the current tool batch.
-	 * Early termination only happens when every finalized tool result in the batch sets this to true.
+	 * `stopTurn` on any finalized result also stops the batch; every result setting
+	 * `terminate` is the older, all-or-nothing form.
 	 */
 	terminate?: boolean;
+	/**
+	 * End the turn when this result settles, regardless of sibling results.
+	 * This ends the loop invocation only; a host may start another turn for
+	 * queued input or automatic maintenance. Decision barriers should also run
+	 * sequentially.
+	 */
+	stopTurn?: boolean;
 }
 
 /** Context passed to `beforeToolCall`. */
@@ -146,20 +198,21 @@ export interface AgentLoopTurnUpdate {
 
 export interface PrepareNextTurnContext extends ShouldStopAfterTurnContext {}
 
+/** Context passed to `beforeModelRequest`. */
+export interface BeforeModelRequestContext {
+	/**
+	 * `initial` for the first provider request of a loop invocation (prompt or continue);
+	 * `follow-up` for every later request in the same invocation.
+	 */
+	phase: "initial" | "follow-up";
+	/** Context that the next provider request will send, including prompts, tool results, and injected steering. */
+	context: AgentContext;
+	/** Messages that this loop invocation will return if it exits at this point. */
+	newMessages: AgentMessage[];
+}
+
 export interface AgentLoopConfig extends SimpleStreamOptions {
 	model: Model<any>;
-
-	/**
-	 * Bounded resampling for turns whose tool call leaked into plain text.
-	 *
-	 * Serving-side tool parsers can fail on the model's raw output, leaving
-	 * `<tool_call>`/`<function=` markup in the text content with no
-	 * structured tool call: the model meant to act, but the turn would end
-	 * the loop. Each retry drops the leaked attempt from the request context
-	 * (its message events remain in the event stream) and streams the
-	 * identical context again. Default 2; set 0 to disable.
-	 */
-	toolCallLeakRetries?: number;
 
 	/**
 	 * Converts AgentMessage[] to LLM-compatible Message[] before each LLM call.
@@ -244,6 +297,19 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	) => AgentLoopTurnUpdate | undefined | Promise<AgentLoopTurnUpdate | undefined>;
 
 	/**
+	 * Called immediately before every provider request, including the first request of a prompt or
+	 * continuation, after pending steering messages have been appended to the context. On follow-up
+	 * requests that have not received steering yet, the loop polls steering once more after this hook
+	 * returns, so input queued during a long-running hook (for example, compaction) reaches the same request.
+	 * Return replacement context/model/thinking state to affect that request, or undefined to keep it.
+	 *
+	 * Contract: must not throw or reject. Throwing interrupts the low-level agent loop without producing a normal event sequence.
+	 */
+	beforeModelRequest?: (
+		context: BeforeModelRequestContext,
+	) => AgentLoopTurnUpdate | undefined | Promise<AgentLoopTurnUpdate | undefined>;
+
+	/**
 	 * Returns steering messages to inject into the conversation mid-run.
 	 *
 	 * Called after the current assistant turn finishes executing its tool calls, unless `shouldStopAfterTurn` exits first.
@@ -304,6 +370,15 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 */
 	afterToolCall?: (context: AfterToolCallContext, signal?: AbortSignal) => Promise<AfterToolCallResult | undefined>;
 
+	/**
+	 * Notification that a tool is about to execute: arguments are valid, `beforeToolCall`
+	 * allowed it, and its `execute` is called next. Not called for calls that never run.
+	 * In parallel mode this fires when each call actually starts, after the whole batch
+	 * has been prepared, so it can be later than `tool_execution_start`.
+	 *
+	 * Synchronous and best-effort: a throwing callback is ignored and does not affect execution.
+	 */
+	onToolExecutionStarted?: (context: ToolExecutionStartedContext) => void;
 	/**
 	 * Final content-only transform for every tool outcome, including validation failures,
 	 * denied calls and truncated-call rejections. Runs after execution hooks and before
@@ -383,7 +458,7 @@ export interface AgentState {
 
 /** Final or partial result produced by a tool. */
 export interface AgentToolResult<T> {
-	/** A failed tool result may retain successful partial output and structured details. */
+	/** Tool or invocation failure, not a business outcome such as a command's exit code. Failed results may retain observed output and details. */
 	isError?: boolean;
 	/** Text or image content returned to the model. */
 	content: (TextContent | ImageContent)[];
@@ -394,8 +469,20 @@ export interface AgentToolResult<T> {
 	/** Names of tools introduced by this result and available from this transcript point onward. */
 	addedToolNames?: string[];
 	/**
+	 * End this turn regardless of sibling results. In a sequential batch, later
+	 * calls receive skipped results instead of executing; parallel calls already
+	 * in flight still settle. Use sequential execution for decision barriers.
+	 *
+	 * The barrier ends the loop invocation. Hosts may still start another turn,
+	 * for example for input queued after `agent_end` or for automatic context
+	 * maintenance, so a product that must wait for the user has to keep that
+	 * policy on its own side.
+	 */
+	stopTurn?: boolean;
+	/**
 	 * Hint that the agent should stop after the current tool batch.
 	 * Early termination only happens when every finalized tool result in the batch sets this to true.
+	 * A single `stopTurn` result ends the turn without this batch-wide agreement.
 	 */
 	terminate?: boolean;
 }
@@ -465,7 +552,20 @@ export type AgentEvent =
 	// Only emitted for assistant messages during streaming
 	| { type: "message_update"; message: AgentMessage; assistantMessageEvent: AssistantMessageEvent }
 	| { type: "message_end"; message: AgentMessage }
-	// Tool execution lifecycle
-	| { type: "tool_execution_start"; toolCallId: string; toolName: string; args: any }
+	// Tool execution lifecycle. `at` is the epoch milliseconds when the loop emitted the
+	// event; it is set by the agent loop and optional only for other event producers.
+	// `tool_execution_start` is emitted before approval and preparation, not when the
+	// tool starts running (see `AgentLoopConfig.onToolExecutionStarted`).
+	| { type: "tool_execution_start"; toolCallId: string; toolName: string; args: any; at?: number }
 	| { type: "tool_execution_update"; toolCallId: string; toolName: string; args: any; partialResult: any }
-	| { type: "tool_execution_end"; toolCallId: string; toolName: string; result: any; isError: boolean };
+	| {
+			type: "tool_execution_end";
+			toolCallId: string;
+			toolName: string;
+			result: any;
+			isError: boolean;
+			at?: number;
+			/** False when the call never executed; `notExecuted` then says why. */
+			executed?: boolean;
+			notExecuted?: ToolNotExecuted;
+	  };

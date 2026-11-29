@@ -50,6 +50,14 @@ separate blue variants. `step-violet-light/step-violet` remains available for
 automatic violet light/dark switching. Non-interactive
 `step --export` uses the same precedence as startup: explicit `--use-theme`,
 saved settings, then the Step product default.
+Every Step request names the product it came from in `x-step-client`:
+`stepcode-cli` (this build's default, `STEP_CLIENT`), or whatever a host sets —
+`stepcode-desktop` for the desktop app, `stepcode-web` for its web server.
+It also sends that product's release version in `x-step-client-version`: the
+version embedded by the release build, or `STEPCODE_VERSION_OVERRIDE` when set.
+Source runs report the fallback development version. The server reads the two
+headers together, so each product's minimum version is configured separately.
+
 Set `STEP_PROVIDER`, `STEP_MODEL`, `STEP_API_KEY`, or the provider endpoint
 variables to override the defaults. The Step launcher also disables upstream
 release and install checks so the product does not contact those services.
@@ -68,7 +76,7 @@ The built-in Step provider uses the `anthropic-messages` adapter, which appends
 accepts the older `.../v1` and `.../v1/messages` spellings; the provider
 normalizes them before registering the model so the version segment is never
 sent twice. Startup also repairs the same stale spellings in an existing
-`.stepcode/agent/models.json`, including model-level overrides. If an older
+`~/.stepcode/models.json`, including model-level overrides. If an older
 legacy Step projection recorded a built-in Step id as an OpenAI-compatible
 model, startup restores its `anthropic-messages` API and Step endpoint as well.
 Upgrading from an earlier Step build therefore does not require signing
@@ -94,12 +102,15 @@ from it, and `step login status` validates the credential against that profile's
 binary updates and the steppage plugin still use mainland endpoints regardless of
 profile.
 
-The Step tool profile also registers `search_web`, backed by the remote
-`stepsearch.web_search` Streamable HTTP MCP tool. The search credential is
-resolved from an explicit `step --api-key`, then `STEPCODE_SEARCH_API_KEY`,
-then the Step login entry in `auth.json`; it is sent only as a Bearer header.
-Each login profile has its own endpoint, because the endpoint decides which
-account the search is billed to: `step_plan` uses
+The Step tool profile also registers `search_web`, which resolves an ordered
+candidate chain on every call instead of binding one endpoint when the session
+starts.
+
+The paid tier is the remote `stepsearch.web_search` Streamable HTTP MCP tool.
+Its credential is resolved from an explicit `step --api-key`, then
+`STEPCODE_SEARCH_API_KEY`, then the Step login entry in `auth.json`; it is sent
+only as a Bearer header. Each login profile has its own endpoint, because the
+endpoint decides which account the search is billed to: `step_plan` uses
 `https://api.stepfun.com/step_plan/v1/mcp/web_search/mcp` and
 `step_plan_oversea` uses `https://api.stepfun.ai/step_plan/v1/mcp/web_search/mcp`,
 both billed to the Step Plan quota; `platform_cn` uses
@@ -112,13 +123,37 @@ a Step Plan credential is never one of those, since it only comes from `/login`,
 which always records a profile. `STEPCODE_SEARCH_WEB_MCP_URL` overrides this
 profile-based selection; an override that supplies only an origin keeps the path
 of the profile's own endpoint, so redirecting the host cannot move a plan user's
-searches onto the billed platform path. This adapter does not add a separate
-search credential store or `integrations.search` settings surface. The
-`STEP_API_KEY` environment variable is deliberately excluded from that
-chain: StepCode injects it together with `STEP_BASE_URL` to reach its own
-model gateway, and because the search endpoint never follows that base URL,
-reusing the value would authenticate a gateway key against
-`api.stepfun.com` and fail.
+searches onto the billed platform path.
+
+When the credential resolves, the paid endpoint is the first candidate. When it
+does not, the paid endpoint is not attempted at all: the free candidates are
+used directly, so a call that could only fail is never made. A paid-tier failure
+(quota exhausted, rejected credential, unreachable endpoint) advances to the
+free candidates instead of failing the tool, and the answer records which
+backend served it.
+
+The free candidates are Exa, Firecrawl, Tavily, Parallel, and TinyFish, all
+called without a credential: these endpoints do not accept a Step credential and
+none of them is configured with one. They answer a single stateless
+`tools/call`, skipping the handshake and catalog listing the paid endpoint
+performs; a provider that refuses the stateless form is retried once through the
+MCP client. Their order is shuffled per call with a deterministic fallback, so
+traffic is spread across per-provider free allowances instead of always spending
+the first one's. A failed candidate is skipped for a cooldown instead of being
+retried on the next call, the whole walk shares one 25-second budget, and a
+caller cancellation stops it immediately.
+
+Selection comes from `STEPCODE_SEARCH_PROVIDER`, then `[search] provider` in
+`config.toml`, then `auto`. `auto` walks the chain; a provider id pins that one
+backend and never falls back; `off` keeps the tool registered but refuses the
+call. Any other value is treated as `auto`, so an older configuration or a
+removed provider never disables search; selection is read on every call. This
+adapter does not add a separate search credential store or
+`integrations.search` settings surface. The `STEP_API_KEY` environment variable
+is deliberately excluded from that chain: StepCode injects it together with
+`STEP_BASE_URL` to reach its own model gateway, and because the search endpoint
+never follows that base URL, reusing the value would authenticate a gateway key
+against `api.stepfun.com` and fail.
 
 Session storage is also selected through the Step wrapper. The wrapper keeps
 the native `SessionManager` class, JSONL format, and tree operations unchanged,
@@ -180,10 +215,104 @@ They do not alter the session file format or agent loop. Callers that supply a
 custom or in-memory manager should pass explicit `stepSettingsPaths` when
 they need to control where the Step sidecar is stored.
 
-`/init` submits a Codex-style repository-instructions prompt through the
+`/init` submits a repository-instructions prompt through the
 normal user-message path. The model inspects the project and uses the native
 write and approval flow; the prompt explicitly preserves an existing
 `AGENTS.md` instead of replacing it.
+
+## Model request queue
+
+When Step's model pool is busy, the server keeps a model request sent to Step's
+API in a first-come line instead of rejecting it, and the client waits its
+turn (`src/step/model-queue.ts`, installed through the generic
+[`modelFetch`](sdk.md#model-request-fetch) hook).
+
+**Switch.** There is no client switch. The client always speaks the protocol
+on Step's API hosts, and whether a request waits is the server's decision alone,
+for every host alike (the CLI, the desktop app, the web app and subagent
+children). The server tells StepCode clients apart by `x-step-client` and
+`x-step-client-version`.
+
+**Mount points.** The CLI composition root passes the queue factory to every
+mode (interactive, `-p`, `--mode json`, `--mode rpc`, and the subagent children
+that run those modes). `createStepAgentSession()` and
+`createStepAgentSessionServices()` install it by default for embedded hosts.
+
+**Which requests.** Every model request sent to one of Step's two API hosts
+(conversation turns, compaction and branch summaries, subagent children, and
+`/btw` side questions),
+whatever the provider (the official `step` provider or a user's own provider
+pointed at Step), login profile or route: the request host makes it a StepCode
+request. The host also picks the queue:
+
+| Request host | Status | Cancel |
+| --- | --- | --- |
+| `api.stepfun.com` | `GET https://api.stepfun.com/stepcode/v1/queue` | `POST https://api.stepfun.com/stepcode/v1/queue/cancel` |
+| `api.stepfun.ai` | `GET https://api.stepfun.ai/stepcode/v1/queue` | `POST https://api.stepfun.ai/stepcode/v1/queue/cancel` |
+
+Both control requests name the place by the `X-StepCode-Queue-ID` header (no
+query parameter, no body) and carry the model request's own headers minus those
+describing its body, so its credentials authorize them.
+
+The endpoints are fixed, not configurable. A request to any other host (for
+example an endpoint override through `STEP_BASE_URL`) is sent as it is, with no
+header and no queue.
+
+**Protocol.** Every such request carries a fresh
+`X-StepCode-Queue-ID`; whether it waits is the server's decision:
+
+- HTTP 429 with `X-StepCode-Queue-State: waiting` means the request holds a
+  place in line (`X-StepCode-Queue-Position`). The client polls its region's
+  status endpoint every `Retry-After-Ms` (status `retry_after_ms`; 5s when the
+  server names none, at most 30s) and on `ready` reports the new phase and sends
+  the original bytes again under the same id; a queued answer to the resend
+  keeps polling. One call waits
+  in line at most 20 minutes in all, across resends; past that it ends with the
+  410 below, reason `max_wait_exceeded`.
+  The stream idle watchdog is held only while polling.
+- `closed` (a status answer, or a 429 with `X-StepCode-Queue-State: closed` and
+  the code in `X-StepCode-Queue-Reason` on the first send or a resend), or a
+  status answer of 404, ends the request with a
+  synthesized HTTP 410 `queue_closed` error carrying `x-should-retry: false`, so
+  no retry re-enters the line under a new id. Its message is readable English
+  followed by the reason code. The server names only reasons a user can act on,
+  a fixed list shared with it (`StepQueueClosedReason`): `queue_full`,
+  `user_limit`, `max_wait_exceeded`; a place closed for any other reason, or with
+  a code this client does not know, gets the generic text and no code.
+  `error.reason` keeps a named code. A 401 or 403 status answer is returned to the
+  caller as it is. A 429 or 5xx status answer, or a network error, is retried
+  with backoff from 1s to 8s; after 30s without a good answer the request ends
+  with the same 410. Any other status answer ends it too.
+- Once the server queued the call (it answered `429` with
+  `X-StepCode-Queue-State: waiting`), every way this side stops waiting releases
+  the place with the region's cancel endpoint (queue id header, no body; 200 on
+  success): a stop, the 20-minute bound, or a status endpoint that keeps failing
+  or answers an unexpected status. A place the server closed is not cancelled
+  again. A stop before any such
+  answer sends nothing more; the server's lease ends a place the client never
+  saw, so a host without the queue never gets a cancel. The stopped call awaits
+  the cancel for at most 1s, and a queued call is a registered request teardown
+  until it settles, so disposing the session (every exit path: `-p`/json
+  signals, rpc shutdown, the TUI, a desktop session closing) waits for it before
+  the process exits. A request to a control endpoint is never wrapped or
+  queued, and keeps the queue id it names.
+- Any other response, including an ordinary 429, goes back to the existing retry
+  policy with its status, error codes and headers unchanged. A 429 carrying
+  `X-StepCode-Limit-Scope` gains a leading sentence on whose limit it hit:
+  `user_quota` (the user's own usage limit) or `upstream_capacity` (Step's
+  capacity).
+
+**Presentation.** Each change of place in line, and each change of phase
+(waiting → ready), is a `model_queue` session event (`{ queueId, queue:
+{ state: "waiting" | "ready", position? } | null, closedReason? }`), a live
+frame like `message_update`. A `ready` place has no position left: the server
+admitted the request and it is about to be sent again. The TUI covers the status
+row with "Queued: position N" while any request waits, "Starting..." while one
+waits for its resend, and restores the covered row (working, retry or
+compaction) when the last one leaves; `-p` writes each change to stderr;
+`--mode json` / `--mode rpc` write the event with `--include-live-events`, which
+subagent parents always pass. The status shows the place in line only, never a
+wait estimate.
 
 ## Shell command execution
 
@@ -304,8 +433,8 @@ active in the session. A denied combined call does not apply the edit. SDK
 `acceptEdits` does not auto-approve an edit carrying `then_run`. SDK
 `PreToolUse` hooks and third-party `tool_call` handlers see it as
 `input.then_run`; embedders that skip the Step extension must gate it
-themselves. In plan mode a `then_run` on the plan file behaves like
-`run_command`, which keeps normal permissions there.
+themselves. Plan mode blocks a `then_run` entirely, including on the plan file
+itself: writing the proposal is allowed, running a shell command with it is not.
 
 ## Plans and tasks
 
@@ -324,11 +453,12 @@ restore; this option does not migrate existing plans or project settings.
 See [plan file storage](../../../docs/step-configuration.md#plan-file-storage)
 for path rules and retention responsibilities.
 
-- `enter_plan_mode`, `/plan`, and `--plan` share the same setup. Entry takes
+- Only the user enters plan mode: `/plan` and `--plan` share the same setup,
+  and the model has no entry tool. Entry takes
   effect immediately; it does not request approval. An explicit `--plan`
   applies at process startup, including a continued session whose mode was off;
-  later reloads and session/branch navigation do not reapply it. The plan path is
-  announced. Plan mode does not remove tools from the request — that would
+  later reloads and session/branch navigation do not reapply it. Plan mode does
+  not remove tools from the request — that would
   invalidate the provider's cached prompt prefix — so enforcement lives in the
   `tool_call` policy: `write_file`, `edit_file`, `write`, and `edit` may only
   target the plan file, and every other target is rejected with an actionable
@@ -336,12 +466,25 @@ for path rules and retention responsibilities.
   that check. This is **not a shell sandbox**: command tools retain the existing
   permission policy, and the model is instructed to keep commands read-only
   while planning.
+- The default system prompt carries no planning method. When the mode changes,
+  the next turn appends one hidden `step-plan-mode` message: a
+  `<collaboration_mode>` block with the plan method and the plan path on entry,
+  and a short Default block after a plan cycle ends. An unchanged mode is never
+  repeated, so the system prompt, tool block, and earlier history stay
+  byte-identical. If compaction summarizes the block away, or the mode changes
+  mid-run, the `context` hook adds it to that request only, without writing
+  history. See [plan approval](../../../docs/plan-approval.md#mode-announcements).
 - `exit_plan_mode` submits the written proposal for review, requiring a readable,
-  nonempty regular plan file. In the TUI, the user can approve execution, stay in
-  plan mode, or provide refinement notes. Cancel
-  leaves planning active. Headless and RPC runs retain their existing automatic
-  exit behavior after validation; the caller must gate approval externally
-  before allowing execution. `/plan` can still explicitly toggle planning off.
+  nonempty regular plan file. In the TUI, the user can approve execution or
+  provide refinement notes; dismissal keeps planning active and ends the turn.
+  A host that declares `planReviewSurface` — an interactive app that draws the
+  proposal itself — keeps plan mode on, ends the turn, and records the reviewed
+  snapshot as `pendingProposalHash` in the `step-plan` entry; approval, a change
+  request, or leaving clears it. Runs without that surface hand the proposal to
+  their caller instead: plan mode exits, the turn ends immediately, and the
+  caller must gate approval externally before allowing execution. `/plan` states
+  the mode outright (`on`, `off`) and answers a submitted proposal (`approve`,
+  `approve <hash>`).
 - `task_create`, `task_update`, `task_get`, and `task_list` are the only task
   tools and work with or without plan mode. Each execution checklist is a
   separate task plan, distinct from the Markdown proposal. Tasks retain their
@@ -426,11 +569,8 @@ tools a profile lacks (`version: 2` entries) store no replaced list, so a branch
 written by them never replays an older snapshot. There is no
 additional `TodoWrite` / `update_plan` alias or second checklist store.
 
-The separation follows [Claude Code's plan and task tools](https://code.claude.com/docs/en/tools-reference)
-and [permission modes](https://code.claude.com/docs/en/permission-modes). The
-[Codex checklist handler](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/handlers/plan.rs)
-also distinguishes its `update_plan` checklist from Plan mode. Step borrows the
-separation, not model-specific restrictions on which task tools are available.
+Plan mode and the task checklist remain separate tools. Step does not restrict
+which task tools are available by model.
 
 ## Compatibility matrix
 
@@ -446,7 +586,7 @@ service and are not silently faked by this fork.
 | StepCode OAuth login/logout and legacy credential normalization | `features/step-provider`, `step/auth.ts`, `step/models-endpoint-repair.ts` | aligned; endpoint repair is tested |
 | Global/project settings and session paths | Native managers wrapped by `step/settings-manager.ts` and `step/session.ts` | aligned; writes use `.stepcode` |
 | Step permissions, `/permissions`, `/init` | Step extension/facades over native selectors and hooks | aligned; `/effort` replaces the native `/thinking`, while `/permission` and `/mode` remain absent |
-| Built-in `search_web` | Step tool profile backed by `stepsearch.web_search` over Streamable HTTP MCP | aligned; uses search-specific environment overrides and the Step login credential fallback |
+| Built-in `search_web` | Step tool profile backed by an ordered candidate chain: `stepsearch.web_search` over Streamable HTTP MCP, then credential-free providers | aligned; uses search-specific environment overrides, the Step login credential, and a shared failure budget |
 | Top-level `step feedback` and TUI `/feedback` | `step/feedback/`, `stepcode.ts`, and the Step extension over the current session/UI | aligned; the body and optional session bundle use separate Step collector requests |
 | `/status`, self-memory/skills governance, `/refresh`, `/rewind`, `/copy` full-transcript semantics | Previous gateway/TUI product layer | not yet ported; no misleading alias is registered |
 | `/multi-agent`, `/connect`, `/trace`, gateway/cron | Previous gateway and external channel services | separate product; requires an explicit Step service implementation |

@@ -3,6 +3,7 @@ import type { AgentTool } from "@step-harness/agent-core";
 import { fauxAssistantMessage, fauxToolCall } from "@step-harness/providers";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it } from "vitest";
+import { bashExecutionToText } from "../../src/core/messages.ts";
 import type { BashOperations } from "../../src/core/tools/bash.ts";
 import { createHarness, type Harness } from "./harness.ts";
 
@@ -123,6 +124,30 @@ describe("AgentSession bash and persistence characterization", () => {
 		expect(harness.session.messages[harness.session.messages.length - 1]?.role).toBe("bashExecution");
 	});
 
+	it("persists structured command facts for a user bash execution and restores their model view", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const result = await harness.session.executeBash("fixture", undefined, {
+			operations: {
+				exec: async (_command, _cwd, { onData }) => {
+					onData(Buffer.from("partial output"));
+					return { exitCode: 0, timedOut: true, timeoutSeconds: 1 };
+				},
+			},
+		});
+		expect(result.execution).toMatchObject({ status: "timed_out", exitCode: 0, timedOut: true, timeoutSeconds: 1 });
+		const message = harness.session.messages.find((entry) => entry.role === "bashExecution");
+		if (!message || message.role !== "bashExecution") throw new Error("Bash execution message is missing");
+		expect(message.execution).toEqual(result.execution);
+		expect(bashExecutionToText(message)).toContain("Command timed out after 1 seconds");
+		expect(harness.sessionManager.getEntries()).toContainEqual(
+			expect.objectContaining({
+				type: "message",
+				message: expect.objectContaining({ execution: result.execution }),
+			}),
+		);
+	});
+
 	it("cancels running bash commands with abortBash", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);
@@ -223,13 +248,18 @@ describe("AgentSession bash and persistence characterization", () => {
 		await harness.session.prompt("start");
 
 		const entries = harness.sessionManager.getEntries();
-		expect(entries.map((entry) => entry.type)).toEqual([
+		// Execution-trace records (`step.turn`, `step.tool_execution`) sit between the
+		// messages; they are `custom` entries and never reach the model.
+		expect(entries.filter((entry) => entry.type !== "custom").map((entry) => entry.type)).toEqual([
 			"custom_message",
 			"message",
 			"message",
 			"message",
 			"message",
 		]);
+		expect(
+			entries.filter((entry) => entry.type === "custom").every((entry) => entry.customType.startsWith("step.")),
+		).toBe(true);
 		expect(harness.session.messages.map((message) => message.role)).toEqual([
 			"custom",
 			"user",
@@ -278,7 +308,11 @@ describe("AgentSession bash and persistence characterization", () => {
 		await harness.session.abort();
 		await promptPromise;
 
-		const lastEntry = harness.sessionManager.getEntries()[harness.sessionManager.getEntries().length - 1];
+		// The last message entry; the turn's closing trace record follows it.
+		const lastEntry = harness.sessionManager
+			.getEntries()
+			.filter((entry) => entry.type !== "custom")
+			.at(-1);
 		expect(lastEntry?.type).toBe("message");
 		if (lastEntry?.type === "message") {
 			expect(lastEntry.message.role).toBe("assistant");

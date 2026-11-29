@@ -129,6 +129,21 @@ test("optional provider concurrency ignores blank and invalid environment values
 	expect(configuredWorkflowConcurrencyLimit(" 8 ")).toBe(8);
 });
 
+test("a non-positive shared ceiling cannot wedge the admission window", async () => {
+	// The pool's capacity is the smallest ceiling among attached members, so a bad
+	// value from one caller must not become a capacity that admits nothing.
+	const semaphore = new WorkflowSemaphore(4);
+	semaphore.setCeiling(0);
+	expect(semaphore.max).toBe(1);
+	const release = await semaphore.acquire();
+	release();
+	semaphore.setCeiling(Number.NaN);
+	expect(semaphore.max).toBe(1);
+	const releaseAgain = await semaphore.acquire();
+	releaseAgain();
+	semaphore.dispose();
+});
+
 test("a long server Retry-After cannot freeze the shared admission window", async () => {
 	// A node's own retry honors Retry-After verbatim, but the admission window is
 	// process-wide, so an hour-long (or far-future-date) cooldown must not stall
@@ -410,7 +425,7 @@ test("usage reported by a runner after cancellation is still charged to the budg
 	expect(entries.at(-1)).toMatchObject({ status: "aborted", usage: { input: 7 } });
 });
 
-test("a resampled request in the same turn is tagged with the current congestion epoch", async () => {
+test("a follow-up request without a started event is tagged with the current congestion epoch", async () => {
 	let finish!: () => void;
 	const gate = new Promise<void>((resolve) => {
 		finish = resolve;
@@ -430,7 +445,7 @@ test("a resampled request in the same turn is tagged with the current congestion
 			runtime.semaphore.throttle(runtime.semaphore.epoch, 0);
 			expect(runtime.semaphore.max).toBe(3);
 			// The first success belongs to the pre-throttle epoch and is ignored. The
-			// resample that follows has no "started" event and must count again.
+			// follow-up request has no "started" event and must count again.
 			for (let i = 0; i < 5; i++) input.onModelRequest?.({ type: "succeeded" });
 			capAfterRecovery = runtime.semaphore.max;
 			finish();

@@ -1,7 +1,7 @@
 import type { ThinkingLevel } from "@step-harness/agent-core";
-import type { TuiMode as RendererTuiMode, ScrollViewScrollbar, TerminalCapabilities } from "@step-harness/pi-tui";
+import type { ScrollViewScrollbar, TerminalCapabilities } from "@step-harness/pi-tui";
 import { supportsTerminalProgress } from "@step-harness/pi-tui";
-import type { Transport } from "@step-harness/providers";
+import { DEFAULT_STREAM_IDLE_TIMEOUT_MS } from "@step-harness/providers";
 import { randomUUID } from "crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
@@ -11,148 +11,38 @@ import { normalizePath, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
 import { type AutoClmSettings, resolveAutoClmSettings } from "./compaction/live-context/auto-options.ts";
 import type { ContextProjectionMode } from "./compaction/projection.ts";
+import { type CompactionTriggerSettings, resolveCompactionTriggerSettings } from "./compaction/trigger-policy.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dispatcher.ts";
+import type {
+	DefaultProjectTrust,
+	FullscreenExitOutput,
+	MermaidRenderingMode,
+	PackageSource,
+	Settings,
+	ThinkingBudgetsSettings,
+	TransportSetting,
+	TuiMode,
+	WarningSettings,
+} from "./settings-schema.ts";
 
-export interface CompactionSettings {
-	enabled?: boolean; // default: true
-	reserveTokens?: number; // default: 16384
-	keepRecentTokens?: number; // default: 20000
-	/** Projection mode: clm-v1 by default when automatic compaction is enabled. */
-	contextProjection?: ContextProjectionMode;
-	/** Host-triggered maintenance inside clm-v1; native compaction remains the fallback. */
-	autoClm?: Partial<AutoClmSettings>;
-}
-
-export interface BranchSummarySettings {
-	reserveTokens?: number; // default: 16384 (tokens reserved for prompt + LLM response)
-	skipPrompt?: boolean; // default: false - when true, skips "Summarize branch?" prompt and defaults to no summary
-}
-
-export interface ProviderRetrySettings {
-	timeoutMs?: number; // SDK/provider request timeout in milliseconds
-	maxRetries?: number; // SDK/provider retry attempts
-	maxRetryDelayMs?: number; // default: 60000 (max server-requested delay before failing)
-}
-
-export interface RetrySettings {
-	enabled?: boolean; // default: true
-	maxRetries?: number; // default: 3
-	rateLimitMaxRetries?: number; // default: 3; independent of transient and schema retries
-	baseDelayMs?: number; // default: 2000 (exponential backoff: 2s, 4s, 8s)
-	provider?: ProviderRetrySettings;
-}
-
-export type TuiMode = RendererTuiMode;
-export type FullscreenExitOutput = "transcript" | "resume-hint";
-
-export interface TerminalSettings {
-	showImages?: boolean; // default: true (only relevant if terminal supports images)
-	imageWidthCells?: number; // default: 60 (preferred inline image width in terminal cells)
-	clearOnShrink?: boolean; // default: false (clear empty rows when content shrinks)
-	showTerminalProgress?: boolean; // default: auto, on in Otty and Ghostty (OSC 9;4 terminal progress indicators)
-	hyperlinks?: boolean | "auto";
-	images?: "kitty" | "iterm2" | "auto" | false;
-	trueColor?: boolean | "auto";
-}
-
-export interface ImageSettings {
-	autoResize?: boolean; // default: true (resize images to 2000x2000 max for better model compatibility)
-	blockImages?: boolean; // default: false - when true, prevents all images from being sent to LLM providers
-}
-
-export interface ThinkingBudgetsSettings {
-	minimal?: number;
-	low?: number;
-	medium?: number;
-	high?: number;
-}
-
-export type MermaidRenderingMode = "off" | "final" | "streaming";
-
-export interface MarkdownSettings {
-	codeBlockIndent?: string; // default: "  "
-	mermaid?: MermaidRenderingMode; // default: "streaming"
-}
-
-export interface WarningSettings {
-	anthropicExtraUsage?: boolean; // default: true
-}
-
-export type DefaultProjectTrust = "ask" | "always" | "never";
-
-export type TransportSetting = Transport;
-
-/**
- * Package source for npm/git packages.
- * - String form: load all resources from the package
- * - Object form: filter which resources to load
- * - autoload=false: start empty and only apply explicit resource patterns
- */
-export type PackageSource =
-	| string
-	| {
-			source: string;
-			autoload?: boolean;
-			extensions?: string[];
-			skills?: string[];
-			prompts?: string[];
-			themes?: string[];
-	  };
-
-export interface Settings {
-	lastChangelogVersion?: string;
-	defaultProvider?: string;
-	defaultModel?: string;
-	recentModels?: { provider: string; id: string }[];
-	defaultThinkingLevel?: ThinkingLevel;
-	modelThinkingLevels?: Record<string, ThinkingLevel>; // per-model default thinking level overrides keyed by "provider/modelId"
-	transport?: TransportSetting; // default: "auto"
-	steeringMode?: "all" | "one-at-a-time";
-	followUpMode?: "all" | "one-at-a-time";
-	theme?: string;
-	compaction?: CompactionSettings;
-	branchSummary?: BranchSummarySettings;
-	retry?: RetrySettings;
-	hideThinkingBlock?: boolean;
-	statusTips?: boolean; // default: true - one-line tip under the working status row, one per turn
-	showCacheMissNotices?: boolean; // default: false - show prompt-cache miss and compaction cost notices
-	externalEditor?: string; // Command for Ctrl+G external editor; takes precedence over VISUAL/EDITOR
-	shellPath?: string; // Custom shell path (e.g., for Cygwin users on Windows); supports leading ~ expansion
-	quietStartup?: boolean;
-	defaultProjectTrust?: DefaultProjectTrust; // default: "ask"; global setting only
-	shellCommandPrefix?: string; // Prefix prepended to every bash command (e.g., "shopt -s expand_aliases" for alias support)
-	npmCommand?: string[]; // Command used for npm package lookup/install operations, argv-style (e.g., ["mise", "exec", "node@20", "--", "npm"])
-	collapseChangelog?: boolean; // Show condensed changelog after update
-	enableAnalytics?: boolean; // default: false - opt-in analytics data sharing
-	trackingId?: string; // analytics tracking identifier, generated when analytics is enabled
-	packages?: PackageSource[]; // Array of npm/git package sources (string or object with filtering)
-	extensions?: string[]; // Array of local extension file paths or directories
-	skills?: string[]; // Array of local skill file paths or directories
-	prompts?: string[]; // Array of local prompt template paths or directories
-	themes?: string[]; // Array of local theme file paths or directories
-	enableSkillCommands?: boolean; // default: true - register skills as /skill:name commands
-	terminal?: TerminalSettings;
-	images?: ImageSettings;
-	enabledModels?: string[]; // Model patterns for cycling (same format as --models CLI flag)
-	defaultTools?: string[]; // Initial built-in tool selection
-	doubleEscapeAction?: "fork" | "tree" | "none"; // Action for double-escape with empty editor (default: "tree")
-	treeFilterMode?: "default" | "no-tools" | "user-only" | "labeled-only" | "all"; // Default filter when opening /tree
-	thinkingBudgets?: ThinkingBudgetsSettings; // Custom token budgets for thinking levels
-	editorPaddingX?: number; // Horizontal padding for input editor (default: 0)
-	outputPad?: 0 | 1; // Horizontal padding for chat message output (default: 1)
-	autocompleteMaxVisible?: number; // Max visible items in autocomplete dropdown (default: 5)
-	showHardwareCursor?: boolean; // Show terminal cursor while still positioning it for IME
-	markdown?: MarkdownSettings;
-	warnings?: WarningSettings;
-	sessionDir?: string; // Custom session storage directory (same format as --session-dir CLI flag)
-	httpProxy?: string; // Proxy URL applied as HTTP_PROXY and HTTPS_PROXY for Pi-managed HTTP clients
-	httpIdleTimeoutMs?: number; // HTTP header/body idle timeout in milliseconds; 0 disables it
-	websocketConnectTimeoutMs?: number; // WebSocket connect/open handshake timeout in milliseconds; 0 disables it
-	tuiMode?: TuiMode; // default: "regular"
-	fullscreenExitOutput?: FullscreenExitOutput; // default: "transcript"; no effect in regular TUI mode
-	fullscreenScrollbar?: ScrollViewScrollbar; // default: "auto"; no effect in regular TUI mode
-	fullscreenCopyOnSelect?: boolean; // default: true; no effect in regular TUI mode
-}
+export type {
+	BranchSummarySettings,
+	CompactionSettings,
+	DefaultProjectTrust,
+	FullscreenExitOutput,
+	ImageSettings,
+	MarkdownSettings,
+	MermaidRenderingMode,
+	PackageSource,
+	ProviderRetrySettings,
+	RetrySettings,
+	Settings,
+	TerminalSettings,
+	ThinkingBudgetsSettings,
+	TransportSetting,
+	TuiMode,
+	WarningSettings,
+} from "./settings-schema.ts";
 
 function isMergeableObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -404,6 +294,10 @@ export class SettingsManager {
 		if (projectLoad.error) {
 			initialErrors.push(toSettingsError("project", projectLoad.error, settingsPaths.project));
 		}
+		for (const warning of globalLoad.warnings)
+			initialErrors.push(toSettingsError("global", warning, settingsPaths.global));
+		for (const warning of projectLoad.warnings)
+			initialErrors.push(toSettingsError("project", warning, settingsPaths.project));
 
 		return new SettingsManager(
 			storage,
@@ -447,11 +341,16 @@ export class SettingsManager {
 		storage: SettingsStorage,
 		scope: SettingsScope,
 		projectTrusted = true,
-	): { settings: Settings; error: Error | null } {
+	): { settings: Settings; error: Error | null; warnings: Error[] } {
 		try {
-			return { settings: SettingsManager.loadFromStorage(storage, scope, projectTrusted), error: null };
+			const settings = SettingsManager.loadFromStorage(storage, scope, projectTrusted);
+			// Invalid trigger values fall back to defaults at read time; report them once per load.
+			const warnings = resolveCompactionTriggerSettings(settings.compaction ?? {}).warnings.map(
+				(warning) => new Error(warning),
+			);
+			return { settings, error: null, warnings };
 		} catch (error) {
-			return { settings: {}, error: error as Error };
+			return { settings: {}, error: error as Error, warnings: [] };
 		}
 	}
 
@@ -551,6 +450,7 @@ export class SettingsManager {
 		if (projectLoad.error) {
 			this.recordError("project", projectLoad.error);
 		}
+		for (const warning of projectLoad.warnings) this.recordError("project", warning);
 		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
 	}
 
@@ -564,6 +464,7 @@ export class SettingsManager {
 			this.globalSettingsLoadError = globalLoad.error;
 			this.recordError("global", globalLoad.error);
 		}
+		for (const warning of globalLoad.warnings) this.recordError("global", warning);
 
 		this.modifiedFields.clear();
 		this.modifiedNestedFields.clear();
@@ -578,6 +479,7 @@ export class SettingsManager {
 			this.projectSettingsLoadError = projectLoad.error;
 			this.recordError("project", projectLoad.error);
 		}
+		for (const warning of projectLoad.warnings) this.recordError("project", warning);
 
 		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
 	}
@@ -904,13 +806,14 @@ export class SettingsManager {
 
 	/**
 	 * Selected context projection mode (`step.compaction.contextProjection`).
-	 * Defaults to CLM when compaction is enabled; explicit modes take precedence.
-	 * Disabling compaction also disables implicit CLM, while an explicit clm-v1
-	 * setting retains manual edits. Invalid values fail closed to "off".
+	 * Defaults to native compaction (`off`). CLM is opt-in: near a full window its
+	 * maintenance request recomputes almost the whole context to save about 12%, which
+	 * made it slower than native compaction where speed mattered most. An explicit
+	 * `clm-v1` keeps manual edits even with compaction disabled. Invalid values fail
+	 * closed to "off".
 	 */
 	getContextProjectionMode(): ContextProjectionMode {
 		const mode = this.settings.compaction?.contextProjection;
-		if (mode === undefined) return this.getCompactionEnabled() ? "clm-v1" : "off";
 		return mode === "lightweight-v1" || mode === "clm-v1" ? mode : "off";
 	}
 
@@ -939,6 +842,11 @@ export class SettingsManager {
 			keepRecentTokens: this.getCompactionKeepRecentTokens(),
 			contextProjection: this.getContextProjectionMode(),
 		};
+	}
+
+	/** Automatic compaction trigger configuration; invalid values were reported when settings loaded. */
+	getCompactionTriggerSettings(): CompactionTriggerSettings {
+		return resolveCompactionTriggerSettings(this.settings.compaction ?? {}).settings;
 	}
 
 	getBranchSummarySettings(): { reserveTokens: number; skipPrompt: boolean } {
@@ -991,11 +899,22 @@ export class SettingsManager {
 		this.save();
 	}
 
-	getProviderRetrySettings(): { timeoutMs?: number; maxRetries?: number; maxRetryDelayMs: number } {
+	getProviderRetrySettings(): {
+		timeoutMs?: number;
+		maxRetries?: number;
+		maxRetryDelayMs: number;
+		streamIdleTimeoutMs: number;
+	} {
+		const streamIdleTimeoutMs = this.settings.retry?.provider?.streamIdleTimeoutMs;
 		return {
 			timeoutMs: this.settings.retry?.provider?.timeoutMs,
 			maxRetries: this.settings.retry?.provider?.maxRetries,
 			maxRetryDelayMs: this.settings.retry?.provider?.maxRetryDelayMs ?? 60000,
+			// Invalid values keep the default rather than disabling the bound by accident.
+			streamIdleTimeoutMs:
+				typeof streamIdleTimeoutMs === "number" && Number.isFinite(streamIdleTimeoutMs) && streamIdleTimeoutMs >= 0
+					? Math.floor(streamIdleTimeoutMs)
+					: DEFAULT_STREAM_IDLE_TIMEOUT_MS,
 		};
 	}
 

@@ -45,9 +45,11 @@ function exitPlanModeDefinition(): ToolDefinition<any, any, any> {
 	} as unknown as ExtensionAPI;
 	registerPlanModeTools(api, {
 		isPlanModeActive: () => true,
-		enterPlanMode: () => "/tmp/plan.md",
 		exitPlanMode: () => {},
 		resolvePlanFilePath: () => "/tmp/plan.md",
+		recordPendingProposal: () => {},
+		handOffProposal: () => {},
+		clearPendingProposal: () => {},
 	} satisfies StepPlanModeController);
 	return tools.get("exit_plan_mode") as ToolDefinition<any, any, any>;
 }

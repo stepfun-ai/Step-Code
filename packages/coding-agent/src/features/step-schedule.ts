@@ -10,6 +10,7 @@ import type {
 	ExtensionFactory,
 } from "../core/extensions/types.ts";
 import { type StepTelemetryReporter, trackStepTelemetry } from "../step/telemetry.ts";
+import { takeLeadingSkillCommands } from "../utils/skill-block.ts";
 import { formatElapsedTime } from "../utils/time.ts";
 
 const MAX_OBJECTIVE_LENGTH = 16_000;
@@ -739,7 +740,12 @@ export class StepGoalRuntime {
 		this.run.attemptActive = false;
 		this.recordMessages(messages);
 		const assistant = lastAssistant(this.run.messages);
-		this.lastStopReason = assistant?.stopReason ?? "error";
+		// Only what the message itself proves: a provider error or a cancellation. An
+		// empty turn keeps the provider's own stop reason, so whether it ended the run
+		// is the settled outcome's decision, not this attempt's.
+		const stopReason = assistant?.stopReason;
+		this.lastStopReason =
+			stopReason === "error" || stopReason === "aborted" ? stopReason : assistant ? "stop" : "error";
 		this.lastErrorMessage =
 			boundedText(assistant?.errorMessage, 500) || (assistant ? undefined : "Agent run ended without a response.");
 		if (this.goal && this.run.participated && this.run.goalId === this.goal.id) {
@@ -749,7 +755,14 @@ export class StepGoalRuntime {
 	}
 
 	/** Pi calls this after retries, compaction, and native queues have settled. */
-	onAgentSettled(): GoalContinuation | undefined {
+	onAgentSettled(failure?: { message: string }): GoalContinuation | undefined {
+		// The settled run is the authoritative outcome: an empty turn keeps the
+		// provider's stop reason on its message, so `agent_end` alone cannot tell a
+		// failed run from a quiet one.
+		if (failure) {
+			this.lastStopReason = "error";
+			this.lastErrorMessage = boundedText(failure.message, 500);
+		}
 		const run = this.run;
 		if (run?.attemptActive) return undefined;
 		const participated = Boolean(run?.participated && this.goal && run.goalId === this.goal.id);
@@ -1056,11 +1069,17 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
 		const setContext = (ctx: ExtensionContext): void => {
 			const host: Partial<GoalHostCallbacks> = {
 				isIdle: () => ctx.isIdle(),
-				hasPendingMessages: () => ctx.hasPendingMessages(),
+				hasPendingMessages: () => ctx.hasPendingMessages() || ctx.hasPendingUserDecision?.() === true,
 			};
 			if (ownsRuntime) {
 				host.persist = (snapshot) => pi.appendEntry("step-goal", snapshot);
 				host.requestContinuation = ({ goal, delivery }) => {
+					// The objective's leading `/skill:` commands load their instructions on the
+					// goal's first turn only. Later turns read them from the transcript, so
+					// another continuation never injects a second copy of the same
+					// instructions. `iteration` counts completed rounds, so a goal that ran
+					// before this feature existed resumes without loading anything new.
+					const skills = goal.iteration === 0 ? takeLeadingSkillCommands(goal.objective).names : [];
 					pi.sendMessage(
 						{
 							customType: "step-goal",
@@ -1068,7 +1087,12 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
 							display: false,
 							details: { goalId: goal.id, iteration: goal.iteration },
 						},
-						delivery === "immediate" ? { triggerTurn: true } : { deliverAs: "followUp", triggerTurn: true },
+						{
+							...(delivery === "immediate"
+								? { triggerTurn: true }
+								: { deliverAs: "followUp" as const, triggerTurn: true }),
+							...(skills.length > 0 ? { expandSkills: skills } : {}),
+						},
 					);
 				};
 			}
@@ -1138,10 +1162,10 @@ export function createStepGoalExtension(options: StepGoalExtensionOptions = {}):
 			runtime.onMessageEnd(event.message);
 			updateStatus(ctx);
 		});
-		pi.on("agent_settled", (_event, ctx) => {
+		pi.on("agent_settled", (event, ctx) => {
 			setContext(ctx);
 			const before = runtime.get()?.status;
-			runtime.onAgentSettled();
+			runtime.onAgentSettled(event.failure);
 			notifyAutoStop(before, ctx);
 			updateStatus(ctx);
 		});

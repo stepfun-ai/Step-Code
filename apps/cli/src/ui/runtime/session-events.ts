@@ -28,6 +28,8 @@ import {
 	type AgentSessionEvent,
 	createCompactionSummaryMessage,
 	getStepGoalStatus,
+	INCOMPLETE_TURN_RECOVERY_ATTEMPTS,
+	INCOMPLETE_TURN_RECOVERY_CUSTOM_TYPE,
 	theme,
 } from "@step-harness/coding-agent";
 import { Spacer, Text } from "@step-harness/pi-tui";
@@ -42,6 +44,17 @@ import {
 } from "../view/index.ts";
 import type { RuntimeContext } from "./context.ts";
 import { keepLatestTaskUpdateResult, registerTaskUpdateCall } from "./task-update-transcript.ts";
+
+/**
+ * Automatic compaction can run before a provider request inside an active agent loop, after
+ * `turn_start` already showed the working indicator. Clearing the compaction indicator would
+ * otherwise leave the streaming response without one until the next `turn_start`.
+ */
+function restoreWorkingIndicatorAfterCompaction(ctx: RuntimeContext): void {
+	if (ctx.session?.agent?.state.isStreaming && ctx.workingVisible && ctx.activeStatusIndicator?.kind !== "working") {
+		ctx.showWorkingStatusIndicator();
+	}
+}
 
 /** Subscribe to the session's agent events. Returns/records the unsubscribe handle (owned by the composition root). */
 export function subscribeToAgent(ctx: RuntimeContext): void {
@@ -124,6 +137,26 @@ export async function handleSessionEvent(ctx: RuntimeContext, event: AgentSessio
 
 		case "message_start":
 			if (event.message.role === "custom") {
+				// This event starts the actual recovery input, unlike the earlier turn
+				// classification. Use past tense because showStatus adds a history row.
+				if (event.message.customType === INCOMPLETE_TURN_RECOVERY_CUSTOM_TYPE) {
+					const details = event.message.details;
+					const recordedAttempt =
+						typeof details === "object" && details !== null && "attempt" in details ? details.attempt : undefined;
+					const recordedMax =
+						typeof details === "object" && details !== null && "maxAttempts" in details
+							? details.maxAttempts
+							: undefined;
+					const attempt =
+						typeof recordedAttempt === "number" && Number.isInteger(recordedAttempt) && recordedAttempt > 0
+							? recordedAttempt
+							: 1;
+					const maxAttempts =
+						typeof recordedMax === "number" && Number.isInteger(recordedMax) && recordedMax > 0
+							? recordedMax
+							: INCOMPLETE_TURN_RECOVERY_ATTEMPTS;
+					ctx.showStatus(`Retry attempt ${attempt}/${maxAttempts} started after an empty model turn.`);
+				}
 				ctx.addMessageToChat(event.message);
 				ctx.redraw.requestRender();
 			} else if (event.message.role === "user") {
@@ -316,6 +349,8 @@ export async function handleSessionEvent(ctx: RuntimeContext, event: AgentSessio
 
 		case "agent_end":
 			ctx.ui.terminal.setProgress(false);
+			// A run that ends while a request waits (a stop) leaves no queue row behind.
+			ctx.clearModelQueue();
 			ctx.clearStatusIndicator("working");
 			// Turn-done marker: only for normally-ended turns (aborted/error
 			// turns already show an error line in the transcript); stays
@@ -335,6 +370,9 @@ export async function handleSessionEvent(ctx: RuntimeContext, event: AgentSessio
 			break;
 
 		case "agent_settled":
+			// A settled run is not automatically a successful one, and the transcript line
+			// alone reads as a remark about one turn. Say the run ended, and why.
+			if (event.failure) ctx.showError(event.failure.message);
 			await ctx.checkShutdownRequested();
 			break;
 
@@ -368,6 +406,7 @@ export async function handleSessionEvent(ctx: RuntimeContext, event: AgentSessio
 				ctx.autoCompactionEscapeHandler = undefined;
 			}
 			ctx.clearStatusIndicator("compaction");
+			restoreWorkingIndicatorAfterCompaction(ctx);
 			void ctx.flushCompactionQueue({ willRetry: true });
 			ctx.redraw.requestRender();
 			break;
@@ -380,6 +419,7 @@ export async function handleSessionEvent(ctx: RuntimeContext, event: AgentSessio
 				ctx.autoCompactionEscapeHandler = undefined;
 			}
 			ctx.clearStatusIndicator("compaction");
+			restoreWorkingIndicatorAfterCompaction(ctx);
 			if (event.aborted) {
 				if (event.reason === "manual") {
 					ctx.showError("Compaction cancelled");
@@ -418,6 +458,12 @@ export async function handleSessionEvent(ctx: RuntimeContext, event: AgentSessio
 				}
 			}
 			void ctx.flushCompactionQueue({ willRetry: event.willRetry });
+			ctx.redraw.requestRender();
+			break;
+		}
+
+		case "model_queue": {
+			ctx.updateModelQueue(event.queueId, event.queue);
 			ctx.redraw.requestRender();
 			break;
 		}

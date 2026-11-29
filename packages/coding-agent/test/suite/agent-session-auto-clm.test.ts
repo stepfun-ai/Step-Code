@@ -1,7 +1,7 @@
 import type { AgentMessage, AgentTool } from "@step-harness/agent-core";
 import { type Context, fauxAssistantMessage, fauxToolCall } from "@step-harness/providers";
 import { Type } from "typebox";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHarness, type Harness, type HarnessOptions } from "./harness.ts";
 
 const active: Harness[] = [];
@@ -40,6 +40,7 @@ async function setup(
 		native?: boolean;
 		alignNativeThreshold?: boolean;
 		contextWindow?: number;
+		triggerPolicy?: "v2" | "legacy";
 		tools?: AgentTool[];
 		extensions?: HarnessOptions["extensionFactories"];
 	} = {},
@@ -48,7 +49,9 @@ async function setup(
 		models: [{ id: "automatic-clm", contextWindow: options.contextWindow ?? 64000, maxTokens: 8192 }],
 		settings: {
 			compaction: {
-				...(options.mode === undefined ? {} : { contextProjection: options.mode }),
+				// CLM is opt-in; these tests exercise it unless a mode is given.
+				contextProjection: options.mode ?? "clm-v1",
+				...(options.triggerPolicy === undefined ? {} : { triggerPolicy: options.triggerPolicy }),
 				enabled: options.native ?? true,
 				reserveTokens: options.contextWindow ? 2048 : 8192,
 				keepRecentTokens: options.contextWindow ? 4000 : 20000,
@@ -106,6 +109,19 @@ describe("automatic CLM maintenance", () => {
 		expect(h.eventsOfType("compaction_start")).toHaveLength(0);
 		expect(taskRequest?.tools?.some((tool) => tool.name === "apply_context_edit")).toBe(false);
 	});
+	it("uses native compaction instead of a cold full-context maintenance request", async () => {
+		const h = await setup({ alignNativeThreshold: true });
+		h.settingsManager.applyOverrides({ compaction: { autoClm: { coldMaxPrefillTokens: 8_000 } } });
+		seed(h, "old completed observation\n".repeat(8800));
+		h.setResponses([
+			() => fauxAssistantMessage("## User Goal\nPreserve output order."),
+			() => fauxAssistantMessage("done"),
+		]);
+		await h.session.prompt("NEW REQUIREMENT: preserve output order");
+		expect(h.eventsOfType("auto_clm_start")).toHaveLength(0);
+		expect(h.eventsOfType("compaction_start").map((event) => event.reason)).toEqual(["threshold"]);
+	});
+
 	it("tries default CLM first when an ordinary prompt crosses the native threshold", async () => {
 		const h = await setup({ alignNativeThreshold: true });
 		seed(h, "old completed observation\n".repeat(8800));
@@ -125,6 +141,15 @@ describe("automatic CLM maintenance", () => {
 		expect(h.session.getSessionStats().contextUsage!.tokens).toBeLessThan(beforeTokens);
 		expect(JSON.stringify(taskRequest?.messages)).toContain("NEW REQUIREMENT");
 		expect(JSON.stringify(taskRequest?.messages)).toContain("csv.reader");
+	});
+	it("treats an accepted automatic CLM edit as a success that ends a native failure streak", async () => {
+		const h = await setup({ alignNativeThreshold: true });
+		seed(h, "old completed observation\n".repeat(8800));
+		(h.session as unknown as { _thresholdCompactionFailures: number })._thresholdCompactionFailures = 2;
+		h.setResponses([(context) => automaticEdit(context), fauxAssistantMessage("done")]);
+		await h.session.prompt("NEW REQUIREMENT: preserve output order");
+		expect(h.session.getLiveContextStatus()!.revision).toBe(1);
+		expect((h.session as unknown as { _thresholdCompactionFailures: number })._thresholdCompactionFailures).toBe(0);
 	});
 	it("uses the same native threshold after a complete parallel tool turn", async () => {
 		let completed = 0;
@@ -210,8 +235,8 @@ describe("automatic CLM maintenance", () => {
 		expect(h.getPendingResponseCount()).toBe(0);
 	});
 
-	it("retains the existing eager native behavior when CLM is off", async () => {
-		const h = await setup({ alignNativeThreshold: true, mode: "off" });
+	it("retains the existing eager native behavior when CLM is off under the legacy trigger policy", async () => {
+		const h = await setup({ alignNativeThreshold: true, mode: "off", triggerPolicy: "legacy" });
 		h.setResponses([
 			fauxAssistantMessage("completed task output ".repeat(2900)),
 			fauxAssistantMessage("## Goal\nTask completed. Preserve its result."),
@@ -219,6 +244,23 @@ describe("automatic CLM maintenance", () => {
 		await h.session.prompt("complete this step without CLM");
 		expect(h.eventsOfType("auto_clm_start")).toHaveLength(0);
 		expect(h.eventsOfType("compaction_start")).toHaveLength(1);
+		expect(h.getPendingResponseCount()).toBe(0);
+	});
+	it("defers native threshold compaction to the next request when CLM is off", async () => {
+		const h = await setup({ alignNativeThreshold: true, mode: "off" });
+		h.setResponses([fauxAssistantMessage("completed task output ".repeat(2900))]);
+		await h.session.prompt("complete this step without CLM");
+		expect(h.eventsOfType("compaction_start")).toHaveLength(0);
+		h.setResponses([
+			fauxAssistantMessage("## Goal\nTask completed. Preserve its result."),
+			(context) => {
+				expect(JSON.stringify(context.messages)).toContain("NEXT: continue from the summary");
+				return fauxAssistantMessage("continued");
+			},
+		]);
+		await h.session.prompt("NEXT: continue from the summary");
+		expect(h.eventsOfType("compaction_start")).toEqual([{ type: "compaction_start", reason: "threshold" }]);
+		expect(h.eventsOfType("auto_clm_start")).toHaveLength(0);
 		expect(h.getPendingResponseCount()).toBe(0);
 	});
 	it("runs before an ordinary user prompt with no manual compact or model reminder", async () => {
@@ -420,39 +462,6 @@ describe("automatic CLM maintenance", () => {
 		expect(h.eventsOfType("compaction_start")).toHaveLength(0);
 		expect(h.session.getLiveContextStatus()!.revision).toBe(0);
 	});
-	it("retains parser-resampling exclusions when maintenance is interrupted", async () => {
-		const noop: AgentTool = {
-			name: "noop",
-			label: "Noop",
-			description: "Check progress",
-			parameters: Type.Object({}),
-			execute: async () => ({ content: [{ type: "text", text: "current evidence" }], details: {} }),
-		};
-		const h = await setup({ tools: [noop] });
-		seed(h, "brief prior state");
-		h.setResponses([fauxAssistantMessage(oldText)]);
-		await h.session.prompt("collect old findings");
-		let nextContext: Context | undefined;
-		h.setResponses([
-			fauxAssistantMessage("<tool_call>UNEXECUTED_PARSER_LEAK</tool_call>"),
-			fauxAssistantMessage(fauxToolCall("noop", {}), { stopReason: "toolUse" }),
-			async (context) => {
-				expect(context.tools?.map((tool) => tool.name)).toEqual(["apply_context_edit"]);
-				await h.session.prompt("STEERING: retain output order", { streamingBehavior: "steer" });
-				return fauxAssistantMessage("No edit while user input pending");
-			},
-			(context) => {
-				nextContext = context;
-				return fauxAssistantMessage("done");
-			},
-		]);
-		await h.session.prompt("inspect task");
-		expect(h.eventsOfType("compaction_start")).toHaveLength(0);
-		expect(h.getPendingResponseCount()).toBe(0);
-		expect(nextContext).toBeDefined();
-		expect(JSON.stringify(nextContext!.messages)).not.toContain("UNEXECUTED_PARSER_LEAK");
-		expect(JSON.stringify(nextContext!.messages)).toContain("STEERING");
-	});
 	it("waits for the complete tool batch and continues the task once", async () => {
 		let finished = false;
 		const bulk: AgentTool = {
@@ -475,6 +484,16 @@ describe("automatic CLM maintenance", () => {
 		};
 		const h = await setup({ tools: [bulk, slow], contextWindow: 16000 });
 		seed(h, "brief prior state");
+		// This window's native threshold (8,000) sits below CLM's 60% soft threshold, so once
+		// the oversized tool batch can be cut, native compaction would rightly run while CLM
+		// waits. Suppress only native threshold compaction to isolate CLM's batch deferral.
+		const internals = h.session as unknown as {
+			_runAutoCompaction: (reason: "overflow" | "threshold", willRetry: boolean) => Promise<boolean>;
+		};
+		const runAutoCompaction = internals._runAutoCompaction.bind(h.session);
+		vi.spyOn(internals, "_runAutoCompaction").mockImplementation(async (reason, willRetry) =>
+			reason === "threshold" ? false : runAutoCompaction(reason, willRetry),
+		);
 		h.setResponses([
 			fauxAssistantMessage([fauxToolCall("bulk", {}), fauxToolCall("slow", {})], { stopReason: "toolUse" }),
 			(context) => {

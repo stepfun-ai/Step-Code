@@ -317,16 +317,46 @@
        * Parse a skill block from message text.
        * Returns null if the text doesn't contain a skill block.
        * Matches the format: <skill name="..." location="...">\n...\n</skill>\n\nuser message
+       * Keep in sync with src/utils/skill-block.ts, including the encoding="xml" form.
        */
       function parseSkillBlock(text) {
-        const match = text.match(/^<skill name="([^"]+)" location="([^"]+)">\n([\s\S]*?)\n<\/skill>(?:\n\n([\s\S]+))?$/);
+        const match = text.match(/^<skill name="([^"]+)" location="([^"]+)"( encoding="xml")?>\n([\s\S]*?)\n<\/skill>(?:\n\n([\s\S]+))?$/);
         if (!match) return null;
+        const encoded = match[3] !== undefined;
+        const decode = (value) =>
+          encoded
+            ? value.replaceAll('&quot;', '"').replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&')
+            : value;
         return {
-          name: match[1],
-          location: match[2],
-          content: match[3],
-          userMessage: match[4]?.trim() || undefined,
+          name: decode(match[1]),
+          location: decode(match[2]),
+          content: decode(match[4]),
+          userMessage: match[5]?.trim() || undefined,
+          encoded,
         };
+      }
+
+      /**
+       * The skill instructions a user message shows.
+       *
+       * A message that recorded its skill spans names exactly what it loaded,
+       * including several skills in one turn; slicing its text keeps the bodies
+       * byte-identical. Older messages carry one legacy wrapper instead.
+       * Keep in sync with messageSkillInvocations in src/utils/skill-block.ts.
+       */
+      function messageSkillInvocations(msg, text) {
+        const spans = Array.isArray(msg.skills) ? msg.skills : null;
+        if (spans && spans.length > 0) {
+          // From the last recorded span, so a request that contains '</skill>' is not cut.
+          const closeAt = text.indexOf('</skill>', spans[spans.length - 1].end);
+          const request = (closeAt === -1 ? text : text.slice(closeAt + '</skill>'.length)).trim();
+          return {
+            skills: spans.map(s => ({ name: s.name, content: text.slice(s.start, s.end) })),
+            request: request || undefined,
+          };
+        }
+        const block = parseSkillBlock(text);
+        return block ? { skills: [{ name: block.name, content: block.content }], request: block.userMessage } : null;
       }
 
       function getSearchableText(entry, label) {
@@ -645,11 +675,12 @@
             const msg = entry.message;
             if (msg.role === 'user') {
               const rawContent = extractContent(msg.content);
-              const skillBlock = parseSkillBlock(rawContent);
-              if (skillBlock) {
-                let treeHtml = labelHtml + `<span class="tree-role-skill">skill:</span> ${escapeHtml(skillBlock.name)}`;
-                if (skillBlock.userMessage) {
-                  treeHtml += ` · <span class="tree-role-user">user:</span> ${escapeHtml(truncate(normalize(skillBlock.userMessage)))}`;
+              const invocations = messageSkillInvocations(msg, rawContent);
+              if (invocations) {
+                const names = invocations.skills.map(skill => escapeHtml(skill.name)).join(', ');
+                let treeHtml = labelHtml + `<span class="tree-role-skill">skill:</span> ${names}`;
+                if (invocations.request) {
+                  treeHtml += ` · <span class="tree-role-user">user:</span> ${escapeHtml(truncate(normalize(invocations.request)))}`;
                 }
                 return treeHtml;
               }
@@ -901,9 +932,47 @@
         return out;
       }
 
+      /**
+       * A command's exit status is a result fact, not an invocation failure.
+       * Read the declared observation first and fall back to the legacy flag.
+       *
+       * The format mirrors `formatCommandExecutionOutcome` in agent-core; this
+       * static template cannot import it, so any wording change must be applied
+       * in both places and is covered by the export-html regression.
+       */
+      function commandOutcomeFailed(execution, fallback) {
+        if (!execution || typeof execution !== 'object') return fallback;
+        return !(execution.status === 'exited' && execution.exitCode === 0);
+      }
+
+      function commandOutcomeLabel(execution) {
+        if (!execution || typeof execution !== 'object') return '';
+        if (execution.status === 'canceled') return 'Command aborted';
+        if (execution.status === 'timed_out') {
+          const seconds = typeof execution.timeoutSeconds === 'number' ? ` after ${execution.timeoutSeconds} seconds` : '';
+          const signal = typeof execution.signal === 'string' ? ` (signal ${execution.signal})` : '';
+          return `Command timed out${seconds}${signal}`;
+        }
+        if (execution.status === 'signaled') return `Command terminated by signal ${execution.signal}`;
+        // A clean exit needs no status: absence already says it completed.
+        if (execution.status === 'exited' && execution.exitCode === 0) return '';
+        if (execution.status === 'exited') return `Command exited with code ${execution.exitCode}`;
+        return 'Command returned no exit code; check its effects before repeating it.';
+      }
+
+      function commandExecutionOf(result) {
+        if (!result || !result.details || typeof result.details !== 'object') return undefined;
+        if (result.details.execution) return result.details.execution;
+        // An embedded check reports its outcome under thenRun; an applied mutation
+        // with a failing check must not be styled as a clean success.
+        const thenRun = result.details.thenRun;
+        return thenRun && typeof thenRun === 'object' ? thenRun.execution : undefined;
+      }
+
       function renderToolCall(call) {
         const result = findToolResult(call.id);
-        const isError = result?.isError || false;
+        const execution = commandExecutionOf(result);
+        const isError = commandOutcomeFailed(execution, result?.isError || false);
         const statusClass = result ? (isError ? 'error' : 'success') : 'pending';
 
         const getResultText = () => {
@@ -1184,20 +1253,22 @@
             const content = msg.content;
             const text = typeof content === 'string' ? content :
               content.filter(c => c.type === 'text').map(c => c.text).join('\n');
-            const skillBlock = parseSkillBlock(text);
+            const invocations = messageSkillInvocations(msg, text);
 
-            if (skillBlock) {
+            if (invocations) {
               // Collect images from content array
               const images = Array.isArray(content) ? content.filter(c => c.type === 'image') : [];
-              const hasUserContent = skillBlock.userMessage || images.length > 0;
+              const hasUserContent = invocations.request || images.length > 0;
               let html = `<div class="skill-user-entry" id="${entryDomId}">${copyBtnHtml}${tsHtml}`;
 
-              // Skill invocation (collapsed by default, click to expand)
-              html += `<div class="skill-invocation" onclick="if(window.getSelection().toString())return;this.classList.toggle('expanded')">
-                <div class="skill-invocation-label">[skill] ${escapeHtml(skillBlock.name)}</div>
-                <div class="skill-invocation-collapsed">${escapeHtml(skillBlock.name)} (click to expand)</div>
-                <div class="skill-invocation-content markdown-content">${safeMarkedParse(skillBlock.content)}</div>
+              // One invocation block per skill the message loaded (collapsed by default, click to expand)
+              for (const skill of invocations.skills) {
+                html += `<div class="skill-invocation" onclick="if(window.getSelection().toString())return;this.classList.toggle('expanded')">
+                <div class="skill-invocation-label">[skill] ${escapeHtml(skill.name)}</div>
+                <div class="skill-invocation-collapsed">${escapeHtml(skill.name)} (click to expand)</div>
+                <div class="skill-invocation-content markdown-content">${safeMarkedParse(skill.content)}</div>
               </div>`;
+              }
 
               // User message (separate block if present)
               if (hasUserContent) {
@@ -1209,8 +1280,8 @@
                   }
                   html += '</div>';
                 }
-                if (skillBlock.userMessage) {
-                  html += `<div class="markdown-content">${safeMarkedParse(skillBlock.userMessage)}</div>`;
+                if (invocations.request) {
+                  html += `<div class="markdown-content">${safeMarkedParse(invocations.request)}</div>`;
                 }
                 html += '</div>';
               }
@@ -1271,12 +1342,19 @@
           }
 
           if (msg.role === 'bashExecution') {
-            const isError = msg.cancelled || (msg.exitCode !== 0 && msg.exitCode !== null);
+            const execution = msg.execution;
+            const isError = commandOutcomeFailed(
+              execution,
+              msg.cancelled || (msg.exitCode !== 0 && msg.exitCode !== null),
+            );
             let html = `<div class="tool-execution ${isError ? 'error' : 'success'}" id="${entryDomId}">${tsHtml}`;
             html += `<div class="tool-command">$ ${escapeHtml(msg.command)}</div>`;
             if (msg.output) html += formatExpandableOutput(msg.output, 10);
-            if (msg.cancelled) {
+            const outcomeLabel = commandOutcomeLabel(execution);
+            if (msg.cancelled || (execution && execution.status === 'canceled')) {
               html += '<div style="color: var(--warning)">(cancelled)</div>';
+            } else if (outcomeLabel) {
+              html += `<div style="color: var(--error)">${escapeHtml(outcomeLabel)}</div>`;
             } else if (msg.exitCode !== 0 && msg.exitCode !== null) {
               html += `<div style="color: var(--error)">(exit ${msg.exitCode})</div>`;
             }

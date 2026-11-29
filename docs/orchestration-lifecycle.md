@@ -146,7 +146,7 @@ subagent runner passes no ACL: its children read as top-level and each started a
 further wave of workflow agents, multiplying concurrent provider streams well past
 the account limit and producing cascading rate-limit failures.
 
-A turn settles on `agent_settled`, a failed prompt ack, or child exit. Because a
+A turn settles on `agent_settled`, a failed prompt ack, or child exit. Settlement is not success: a run that produced no usable answer reports it on `agent_settled.failure`, and the lane's exit code follows that rather than the absence of an error in the transcript. Because a
 child that stays alive without emitting any of those would strand its parent
 indefinitely, and `executeSubagent` awaits every lane, each turn also carries an
 idle watchdog. The budget is measured against child output rather than wall clock:
@@ -155,6 +155,38 @@ deltas, so a live generation continuously defers it. Tripping the watchdog settl
 the turn as failed and ends the child even for a keep-alive lane. The default is
 30 minutes, deliberately generous because a long `run_command` is silent while it
 runs; `STEP_SUBAGENT_TURN_IDLE_TIMEOUT_MS` overrides it and `0` disables it.
+
+## Child resource cleanup
+
+The RPC adapter finalizes each child exit once, even when both `close` and the
+bounded stdio drain report it. Spawn-error and exit paths share one temporary
+prompt-directory removal promise. Windows transient deletion failures receive
+up to three retries with 100 ms linear backoff; a failure after retries is best
+effort and must not reject into the host process. `terminate()` skips synchronous
+removal when that promise already owns cleanup. A successful synchronous removal
+prevents another removal on exit; a failed one can be retried after the child exits.
+
+When an isolated worktree is explicitly not retained, cleanup failure does not
+replace the child's completed result or its original failure. Failed worktree
+allocation reports the original Git error even if removing the temporary parent
+also fails. A locked directory can remain under the OS temporary root; cleanup
+failure is not evidence that the child task failed. These local error boundaries
+do not suppress unrelated unhandled rejections or uncaught exceptions globally.
+
+## Subagent delegation authorization
+
+Delegation guidance is split by owner. The `subagent` tool description holds the
+default gate (spawn only when the user, applicable AGENTS.md, or a skill explicitly
+asks for subagents, delegation, or parallel agent work), the delegation method, and
+the lane facts; it does not change within a session. The system prompt's
+`# Coordination primitives` section only routes between direct tools, `subagent`,
+`workflow`, `cron_create`, and `create_goal` once one is authorized. Session-standing
+ultracode is the proactive switch: its on reminder also authorizes proactive
+delegation, and its off reminder restores the explicit-request gate. A per-turn
+`ultracode: <task>` opt-in authorizes a workflow for that turn only; it does not
+lift the subagent gate, because the workflow already fans out its own agents. Like workflow
+opt-in, this is model guidance, not a permission gate; `subagent` calls are not
+rejected for lacking a request.
 
 ## Background subagent lanes
 
@@ -176,6 +208,39 @@ boundary](../packages/coding-agent/docs/tool-output-retention.md): oversized
 output is saved under the session's `tool-output` directory and replaced by a
 preview with its path. `subscribe: "progress"` adds throttled progress messages
 that do not wake the parent. A child's needs-input request does wake it.
+
+Live hosts subscribe to `SUBAGENT_LANE_CHANNEL` (`step:subagent-lane`) on the
+session's extension event bus. Each `SubagentLaneSnapshot` replaces that lane's
+state and carries bounded child session ids, current output, tools and usage.
+This channel is independent of TUI widgets and `subscribe`, never enters model
+context, and is not written to JSON/RPC records. Hosts keep the latest snapshot
+for reconnects and must isolate it by session. Shutdown invalidates late callbacks.
+
+A child assistant's successful final answer (`stopReason: "stop"`) is a separate
+fact from full lane settlement. Each answer is retained once as a
+`step-subagent-response` custom entry in the parent journal. Oversized text uses
+the shared output-retention boundary. A queued follow-up, a failed later response,
+or stopping the lane does not replace that completed answer. Terminal notifications
+and `agent_send status` include completed answers alongside the current outcome;
+an interrupted lane remains interrupted, not falsely successful. Retention errors
+are reported in the terminal notification, with the child's own transcript still
+available. Progress frames contain no completed-response history.
+
+Outcome and failure diagnostics precede historical answer bodies. Status and
+notification views use independent byte budgets for diagnostics, current output,
+session metadata and recent answers, report omitted
+answers explicitly, and refer to the journal/child transcripts for the complete
+history. This does not remove durable answers. A normalized full-answer hash
+prevents a retained preview or trailing whitespace from duplicating the current
+answer; substring matches never discard an independent answer. Clipped views
+retain their complete lane snapshot in the owned tool-output namespace and show
+its file path. Answer views keep both the introduction and conclusion. Only
+32 recent answers and 128,000 characters of answer/task payload remain cached in
+memory; all completed-answer journal facts and child transcripts stay intact.
+Each new reply immediately publishes its running state and starts a fresh
+retention-error scope. Stopping a lane publishes its settled roster after cleanup, so skipped
+steps do not remain queued in a reconnect snapshot. Consumers validate bus input
+with `readSubagentLaneSnapshot`, which re-projects the bounded live allowlist.
 
 `agent_send` takes `{lane_id, action, prompt?, interrupt?}`:
 
@@ -209,7 +274,8 @@ Lanes belong to the session runtime that started them. `session_shutdown`
 (quit, signals, `/new`, `/resume`, `/fork`, and reload) aborts every lane of that
 runtime, stops its children, and waits up to three seconds. Children still
 running after that are killed, and their temporary directories are removed.
-The lane list and widget are cleared, and results that arrive later are dropped.
+The lane list and widget are cleared, and results that arrive later are dropped. Background lanes
+draw no widget above the editor: `/subagents` reads their live state on demand.
 Lanes are not persisted or resumed. Lane children are also registered for the
 host's process-exit sweep. Shutting down one runtime never touches another
 runtime's lanes. A host that keeps several sessions open, such as a web client,
@@ -226,7 +292,94 @@ this run mode; ran in the foreground.`. `STEP_DISABLE_SUBAGENT_BACKGROUND=1` or
 `[subagent] background = false` does the same everywhere, with a matching
 notice.
 
+## Background commands and process ownership
+
+`run_command` with `run_in_background: true` starts a detached process tree for
+long-lived work such as a dev server. The tree is registered in the process
+registry under the calling session, with `kind: "bash"`.
+
+Kind decides whether a tree counts as unfinished work. `subagent` and
+`workflow` are the session's own work, so they count. `bash` is a side effect
+the user inspects afterwards: a session with a running dev server is still a
+finished session, and its row does not read as busy.
+
+Ownership decides when the tree stops:
+
+| Event | Background command |
+| --- | --- |
+| Switching which session is viewed | keeps running |
+| Forking a session | keeps running; the new session starts with none of them |
+| Starting a new session, or resuming another one | keeps running |
+| Reloading settings or extensions | keeps running |
+| The owning session is deleted | stopped |
+| The host exits | stopped |
+
+Stopping goes through three layers, from narrowest to widest:
+
+1. `releaseOwnerGracefully(ownerId)` sends `SIGTERM` to the tree's process
+   group, then `SIGKILL` after `PROCESS_TREE_TERM_GRACE_MS` (3s). The owning
+   session calls it from its `session_shutdown` handler. A command the user
+   interrupted uses the shorter `INTERRUPTED_COMMAND_GRACE_MS` (500ms) instead:
+   an Escape or an elapsed deadline must look stopped immediately, and the call
+   still waits for the tree to exit.
+2. `releaseAllProcessesSync()` runs from a `process.exit` listener registered
+   inside the registry module. Every host inherits it, including hosts that do
+   not write their own shutdown path.
+3. A detached parent-death supervisor holds one IPC lease per armed group.
+   When the channel closes — including when the host is `SIGKILL`ed — the
+   supervisor signals the group. No in-process handler can cover that case.
+   Every command arms it, foreground or background: both are spawned detached,
+   so both would otherwise outlive a killed host. The supervisor is one process
+   per host, so a foreground command costs a lease, not a process.
+
+The registry also decides what the model and the UI can see. `bash_list` returns
+the calling session's own commands with pid, status, and log path; `bash_kill`
+stops one or all of them and refuses pids owned by another session. A fork
+therefore starts with an empty list even though the parent's commands keep
+running.
+
+Log files survive their command: they are the only record of what a dev server
+printed before it was stopped, so the registry keeps the `logPath` and does not
+delete it.
+
+### When a command is released
+
+`session_shutdown` fires for five reasons, and only `quit` ends the session.
+`new`, `resume` and `fork` replace the runtime while the old conversation stays
+on disk — and, in a multi-session host, on screen — and `reload` keeps the same
+session object. Releasing on those would stop a dev server the user is still
+watching, so the release is gated on `reason === "quit"`, which covers a host
+that is exiting and a session that is deleted. A host killed outright is covered
+by the `process.exit` sweep.
+
+### Reading them from a terminal
+
+`/ps` lists this session's background commands with pid, state, elapsed time and
+log path, and stops one or all of them. `/subagents` lists the running subagent
+lanes with the step each child is on. Both print into the transcript and fold
+when long. Both are terminal commands. A graphical host is expected to project
+this state itself, where it can stay live instead of being a snapshot; the
+concrete reason the commands refuse elsewhere is that the `notify` they depend on
+is a no-op in an RPC host, so they would appear to do nothing.
+
+Background lanes draw no widget above the editor. A permanent panel competes
+with the conversation for as long as a lane runs, and its rows cannot show which
+step a child is on — the question a user actually has. Progress notifications to
+the model stay out of the transcript for the same reason; completion and
+needs-input still display.
+
 ## Cron scheduling and delivery
+
+A fired job is delivered as one execution of an existing task. Its stored
+message stays `[cron] <prompt>`; the model sees the `renderCronExecution`
+assignment, rebuilt from the message details on every request, and a
+`CronExecutionScope` refuses cron write tools until the run fully settles,
+without removing their definitions or rewriting the system prompt. The cron
+extension owns that scope for jobs it fires; an embedding host that admits
+saved tasks itself passes its own scope and owns admission, retries,
+cancellation and cleanup. See
+[scheduled execution](../packages/coding-agent/docs/scheduled-execution.md)
+for the API and lifecycle contract.
 
 `cron_create` accepts numeric five-field local-time cron expressions. Fields
 support wildcards, lists, ascending ranges, and integer steps on a wildcard or
@@ -241,8 +394,7 @@ drains at `agent_settled`, after retry and compaction recovery. Due work waits
 while the current turn runs; missed intervals do not create a burst of catch-up
 turns.
 
-Offsets follow the documented Claude Code bounds and are derived from the task
-ID by default:
+Offsets are derived from the task ID by default:
 
 | Task | Offset from the matching local-time minute |
 | --- | --- |
@@ -299,20 +451,15 @@ If the process crashes or a disk write fails after handoff, the stored occurrenc
 can be delivered again on recovery. Atomic exactly-once execution would require
 an acknowledged outbox/consumer protocol across that boundary.
 
-## Remaining Claude Code differences
+## Follow-ups
 
-The comparison uses official documentation retrieved on 2026-09-20:
-[workflows](https://code.claude.com/docs/en/workflows),
-[goals](https://code.claude.com/docs/en/goal), and
-[scheduled tasks](https://code.claude.com/docs/en/scheduled-tasks).
-
-| Area | Current StepCode behavior | Follow-up for closer alignment |
+| Area | Current StepCode behavior | Follow-up |
 | --- | --- | --- |
 | Workflow entry | `/ultracode` and `/ultraloop` share session controls; `ultracode: <task>` and `ultraloop: <task>` opt in for one turn | — |
 | Workflow execution | Foreground tool with live agent counts/tasks, journals, cancellation, replay | Background workflow task view with pause/resume controls |
 | Goal completion | Working agent calls `update_goal`; user pause/resume and persisted budgets | Independent completion evaluator with visible verdict/reason and a no-progress stop policy |
 | Interval scheduling | `cron_create`, `cron_list`, `cron_delete`, `/cron` | `/loop` convenience command, including a design for completion-relative intervals |
-| Scheduling persistence | Optional shared project store | Claude Code session schedules are session-local; retain the stronger StepCode persistence contract explicitly |
+| Scheduling persistence | Optional shared project store | Keep the project-store persistence contract explicit |
 
 See [session goal lifecycle](goal-lifecycle.md) for goal controls, budget recovery,
 and cancellation semantics. The prior

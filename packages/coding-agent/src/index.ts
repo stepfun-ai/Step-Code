@@ -1,5 +1,9 @@
 // Core session management
 
+// The user-facing wording for an empty turn, and its reason type. A host that
+// renders a run needs both; re-exporting keeps it from depending on the provider
+// package directly.
+export { INCOMPLETE_TURN_MESSAGES, type IncompleteTurnReason } from "@step-harness/providers";
 export { type Args, type Mode, parseArgs } from "./cli/args.ts";
 // -----------------------------------------------------------------------------
 // S4-0 barrel widening: symbols consumed by the interactive UI that moved to the
@@ -30,15 +34,20 @@ export {
 	VERSION,
 } from "./config.ts";
 export {
+	type AgentRunFailure,
 	AgentSession,
 	type AgentSessionConfig,
 	type AgentSessionEvent,
 	type AgentSessionEventListener,
+	type MessageSkillInvocations,
 	type ModelCycleResult,
+	messageSkillInvocations,
 	type ParsedSkillBlock,
 	type PromptOptions,
 	parseSkillBlock,
 	type SessionStats,
+	type SkillInstructionView,
+	type SubmitOptions,
 } from "./core/agent-session.ts";
 export { SessionImportFileNotFoundError } from "./core/agent-session-runtime.ts";
 export { readStoredCredential } from "./core/auth-storage.ts";
@@ -86,6 +95,12 @@ export {
 	type EventBus,
 	type EventBusController,
 } from "./core/event-bus.ts";
+export {
+	TOOL_EXECUTION_ENTRY_TYPE,
+	type ToolExecutionEndData,
+	type ToolExecutionOutcome,
+	type ToolExecutionStartData,
+} from "./core/execution-trace.ts";
 // Extension system
 export type {
 	AgentEndEvent,
@@ -229,6 +244,11 @@ export { FooterDataProvider } from "./core/footer-data-provider.ts";
 // rather than reimplement them, or it would act on empty/detached local state.
 // -----------------------------------------------------------------------------
 export { configureHttpDispatcher, formatHttpIdleTimeoutMs, HTTP_IDLE_TIMEOUT_CHOICES } from "./core/http-dispatcher.ts";
+export {
+	createIncompleteTurnRecoveryMessage,
+	INCOMPLETE_TURN_RECOVERY_ATTEMPTS,
+	INCOMPLETE_TURN_RECOVERY_CUSTOM_TYPE,
+} from "./core/incomplete-turn-recovery.ts";
 export { KeybindingsManager } from "./core/keybindings.ts";
 export {
 	type BranchSummaryMessage,
@@ -237,6 +257,16 @@ export {
 	convertToLlm,
 	createCompactionSummaryMessage,
 } from "./core/messages.ts";
+export {
+	type ModelFetch,
+	type ModelFetchFactory,
+	type ModelFetchRequest,
+	ModelQueueChannel,
+	type ModelQueueExit,
+	type ModelQueueListener,
+	type ModelQueuePhase,
+	type ModelQueueState,
+} from "./core/model-fetch.ts";
 export { ModelRegistry } from "./core/model-registry.ts";
 export {
 	type ModelRequestCompleted,
@@ -277,6 +307,21 @@ export type {
 	ResolvedResource,
 } from "./core/package-manager.ts";
 export { DefaultPackageManager } from "./core/package-manager.ts";
+export {
+	forgetProcess,
+	HOST_OWNER,
+	isUnfinishedWork,
+	listProcesses,
+	listUnfinishedWork,
+	PROCESS_TERM_GRACE_MS,
+	type ProcessKind,
+	type ProcessRegistration,
+	registerProcess,
+	releaseAllProcessesSync,
+	releaseOwnerGracefully,
+	releaseOwnerProcessesSync,
+	subscribeToProcessRegistry,
+} from "./core/process-registry.ts";
 export type { AppMode } from "./core/project-trust.ts";
 export type {
 	ResourceCollision,
@@ -385,18 +430,34 @@ export {
 export { BUILTIN_SLASH_COMMANDS } from "./core/slash-commands.ts";
 export { createSyntheticSourceInfo } from "./core/source-info.ts";
 export {
+	isThinkingTimingEntryType,
+	LEGACY_THINKING_TIMING_ENTRY_TYPE,
+	readThinkingObservation,
+	savedThinkingTimings,
+	THINKING_TIMING_ENTRY_TYPE,
+	ThinkingClock,
+	type ThinkingObservation,
+	type ThinkingTiming,
+	type ThinkingTimings,
+} from "./core/thinking-timing.ts";
+export {
 	type EditDiffResult,
 	generateDiffString,
 	generateUnifiedPatch,
 } from "./core/tools/edit-diff.ts";
 // Tools
 export {
+	type BashExecutionOutcome,
+	type BashExecutionResult,
 	type BashOperations,
 	type BashSpawnContext,
 	type BashSpawnHook,
 	type BashToolDetails,
 	type BashToolInput,
 	type BashToolOptions,
+	type CommandExecutionOutcome,
+	type CommandOutputFooter,
+	commandOutcomeNotice,
 	createAllToolDefinitions,
 	createBashToolDefinition,
 	createEditToolDefinition,
@@ -423,6 +484,7 @@ export {
 	type GrepToolDetails,
 	type GrepToolInput,
 	type GrepToolOptions,
+	isToolCommandFailure,
 	type LsOperations,
 	type LsToolDetails,
 	type LsToolInput,
@@ -437,6 +499,9 @@ export {
 	type ReadToolDetails,
 	type ReadToolInput,
 	type ReadToolOptions,
+	readCommandExecutionOutcome,
+	readCommandOutputFooter,
+	readToolCommandNotice,
 	type ToolName,
 	type ToolsOptions,
 	type TruncationOptions,
@@ -465,6 +530,7 @@ export {
 	createUsageTotals,
 	getUsageCostBreakdown,
 } from "./core/usage-totals.ts";
+export { CronExecutionScope, renderCronExecution } from "./features/cron-execution.ts";
 export {
 	createStepExtension,
 	createStepExtensionInline,
@@ -474,11 +540,19 @@ export {
 } from "./features/step.ts";
 export { createStepCapabilitiesExtensionInline } from "./features/step-capabilities.ts";
 export {
+	CRON_MAX_PROMPT_LENGTH,
+	CRON_MAX_TITLE_LENGTH,
+	type CronCreateOptions,
 	type CronCreateResult,
 	type CronDelivery,
 	CronFileStore,
 	type CronFileStoreOptions,
 	type CronJob,
+	type CronJobStatus,
+	type CronRunStatus,
+	type CronRuntimeLike,
+	type CronStatusReason,
+	type CronUpdatePatch,
 	createStepCronExtension,
 	SimpleCronExpression,
 	type StepCronExtensionOptions,
@@ -486,7 +560,11 @@ export {
 	type StepCronRuntimeOptions,
 	stepCronExtensionInline,
 } from "./features/step-cron.ts";
-export { createStepProviderConfig, STEP_PROVIDER_ID } from "./features/step-provider/index.ts";
+export { createStepProviderConfig, isStepProvider, STEP_PROVIDER_ID } from "./features/step-provider/index.ts";
+export {
+	createStepRuntimeContextExtension,
+	type StepRuntimeContextExtensionOptions,
+} from "./features/step-runtime-context.ts";
 export {
 	CreateGoalParams,
 	continuationPrompt,
@@ -507,6 +585,13 @@ export {
 	stepScheduleExtensionInline,
 	UpdateGoalParams,
 } from "./features/step-schedule.ts";
+export {
+	type CompletedSubagentResponse,
+	readSubagentLaneSnapshot,
+	SUBAGENT_LANE_CHANNEL,
+	SUBAGENT_RESPONSE_ENTRY,
+	type SubagentLaneSnapshot,
+} from "./features/subagent/lane-events.ts";
 // Optional Step Workflow capability. The extension remains feature-gated at
 // registration time, while the pure runtime contracts are useful to embedders
 // and tests.
@@ -655,6 +740,12 @@ export {
 export { ambiguousPluginServerNames, resolveStepMcpServer } from "./step/mcp.ts";
 export { describeStepMcpImportOutcome, runStepMcpImportPrompt } from "./step/mcp-import-prompt.ts";
 export { hasStoredMcpOAuthCredential, loginMcpServer, logoutMcpServer } from "./step/mcp-oauth.ts";
+export {
+	createStepModelQueueFactory,
+	type StepLimitScope,
+	type StepQueueClosedReason,
+	stepModelQueueStatusText,
+} from "./step/model-queue.ts";
 export { resolveStepLoginProfiles } from "./step/onboarding.ts";
 export {
 	AUTO_RESUME_PROMPT,
@@ -872,8 +963,8 @@ export {
 } from "./utils/image-resize.ts";
 export { detectSupportedImageMimeTypeFromFile } from "./utils/mime.ts";
 export { openBrowser } from "./utils/open-browser.ts";
+export { armParentDeathGuard, type ParentDeathGuard } from "./utils/parent-death-guard.ts";
 export { canonicalizePath, getCwdRelativePath, isLocalPath, resolvePath } from "./utils/paths.ts";
-export { getPiUserAgent } from "./utils/pi-user-agent.ts";
 // Shell utilities
 export { getPowerShellConfig, getShellConfig, killTrackedDetachedChildren } from "./utils/shell.ts";
 export { loadAllHighlightLanguages } from "./utils/syntax-highlight.ts";
