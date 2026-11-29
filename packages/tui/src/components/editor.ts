@@ -2303,9 +2303,11 @@ export class Editor implements Component, Focusable {
 
 		this.autocompleteAbort = undefined;
 
+		// Suggestions complete the keystroke that requested them, so their frames count
+		// as user interaction (a menu that closes must not strand the editor mid-screen).
 		if (!suggestions || !Array.isArray(suggestions.items) || suggestions.items.length === 0) {
 			this.cancelAutocomplete();
-			this.tui.requestRender();
+			this.tui.requestRender(false, { interaction: true });
 			return;
 		}
 
@@ -2324,12 +2326,12 @@ export class Editor implements Component, Focusable {
 			this.state.cursorLine = result.cursorLine;
 			this.setCursorCol(result.cursorCol);
 			if (this.onChange) this.onChange(this.getText());
-			this.tui.requestRender();
+			this.tui.requestRender(false, { interaction: true });
 			return;
 		}
 
 		this.applyAutocompleteSuggestions(suggestions, options.force ? "force" : "regular");
-		this.tui.requestRender();
+		this.tui.requestRender(false, { interaction: true });
 	}
 
 	private isAutocompleteRequestCurrent(

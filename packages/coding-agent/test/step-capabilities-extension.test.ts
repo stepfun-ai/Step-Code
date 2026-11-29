@@ -11,7 +11,7 @@ import {
 	visibleWidth,
 } from "@step-harness/pi-tui";
 import { type Model, validateToolArguments } from "@step-harness/providers";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "../src/core/extensions/types.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { createStepCapabilitiesExtension } from "../src/features/step-capabilities.ts";
@@ -281,6 +281,21 @@ test("subagent rejects unknown fields and ignores an empty chain beside parallel
 	)) as AgentToolResult<{ mode?: string }>;
 	expect(result.details?.mode).toBe("parallel");
 	expect(calls).toEqual(["first inspection", "second inspection"]);
+});
+
+test("clarify_user marks the native dialog as waiting for a user decision", async () => {
+	const { api, tools } = createApi();
+	createStepCapabilitiesExtension({ subagent: { includeBuiltinAgents: false } })(api);
+	const ctx = createContext("/workspace");
+	const dialogShown = new Error("dialog shown");
+	const present = vi.fn(async (_options: Parameters<ExtensionContext["ui"]["custom"]>[1]) => {
+		throw dialogShown;
+	});
+	ctx.ui.custom = (_factory, options) => present(options);
+	await expect(
+		tools.get("clarify_user")!.execute("ask", { question: "Describe the change" }, undefined, undefined, ctx),
+	).rejects.toBe(dialogShown);
+	expect(present).toHaveBeenCalledExactlyOnceWith({ waitingForApproval: true });
 });
 
 test("Step capability adapters report clarification, plan, and subagent telemetry", async () => {
