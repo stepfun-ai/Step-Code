@@ -355,8 +355,7 @@ const SUBAGENT_MODEL_DESCRIPTION = [
  * full instruction and is far too long to identify a row, so a caller that
  * starts several children of one agent type names each of them here.
  */
-const SUBAGENT_DESCRIPTION_LABEL =
-	'Short label (3-5 words) naming this task in lists, e.g. "Audit auth middleware". Omit to show the start of the task.';
+const SUBAGENT_DESCRIPTION_LABEL = "Short label (3-5 words) naming this task in the UI";
 
 /** A `tasks`/`chain` entry. Same shape as before plus the route. */
 export interface StepDelegatedTaskItem {
@@ -407,12 +406,12 @@ const StepSubagentParamsSchema = Type.Object(
 	{
 		agent: Type.Optional(Type.String({ description: "Name of the agent to invoke (for single mode)" })),
 		task: Type.Optional(Type.String({ description: "Task to delegate (for single mode)" })),
-		description: Type.Optional(Type.String({ description: SUBAGENT_DESCRIPTION_LABEL })),
+		description: Type.Optional(Type.String({ description: `${SUBAGENT_DESCRIPTION_LABEL} (for single mode)` })),
 		tasks: Type.Optional(Type.Array(StepTaskItem, { description: "Array of {agent, task} for parallel execution" })),
 		chain: Type.Optional(
 			Type.Array(StepChainItem, { description: "Array of {agent, task} for sequential execution" }),
 		),
-		model: Type.Optional(Type.String({ description: SUBAGENT_MODEL_DESCRIPTION })),
+		model: Type.Optional(Type.String({ description: `${SUBAGENT_MODEL_DESCRIPTION} (single mode)` })),
 		agentScope: Type.Optional(StepAgentScopeSchema),
 		confirmProjectAgents: Type.Optional(
 			Type.Boolean({ description: "Prompt before running project-local agents. Default: true.", default: true }),
