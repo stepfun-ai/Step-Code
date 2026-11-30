@@ -36,6 +36,7 @@ export interface SubagentLaneSnapshot {
 
 const USAGE_FIELDS = ["input", "output", "cacheRead", "cacheWrite", "cost", "contextTokens", "turns"];
 const LIVE_STRING_FIELDS = [
+	"description",
 	"model",
 	"stopReason",
 	"errorMessage",

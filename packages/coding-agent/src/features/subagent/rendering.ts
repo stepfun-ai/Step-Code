@@ -104,6 +104,7 @@ function renderExpandedRecord(record: StepSubagentResultRecord, theme: Theme): C
 		),
 	);
 	container.addChild(new Spacer(1));
+	if (record.description) container.addChild(new Text(theme.bold(record.description), 0, 0));
 	container.addChild(new Text(theme.fg("muted", "Task"), 0, 0));
 	container.addChild(new Text(theme.fg("dim", record.task), 0, 0));
 	if (record.worktreePath) {
@@ -269,7 +270,7 @@ export class SubagentListWidget implements Component {
 			// child's live tool call, then its streamed text, which rewrote every
 			// row on every delta: the column churned too fast to read and each
 			// change dragged the host through another republish and redraw.
-			const title = fitLine(record.task, width - fixed);
+			const title = fitLine(record.description ?? record.task, width - fixed);
 			const gap = Math.max(1, width - fixed - visibleWidth(title) + 1);
 			const row = `   ${statusIcon(record.status, theme)} ${theme.fg("accent", name)} ${theme.fg("toolOutput", title)}${" ".repeat(gap)}${theme.fg("dim", metric.padStart(metricWidth))}`;
 			lines.push(visibleWidth(row) > width ? truncateToWidth(row, width, "\u2026") : row);

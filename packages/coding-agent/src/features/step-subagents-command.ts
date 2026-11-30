@@ -97,7 +97,9 @@ function formatLane(snapshot: SubagentLaneSnapshot, now: number): string[] {
 	for (const record of shown) {
 		const activity = activityOf(record);
 		const meta = [record.status, elapsedOf(record, now)].filter(Boolean).join(" \u00b7 ");
-		lines.push(`    ${statusMark(record.status)} ${record.agent} \u2014 ${oneLine(record.task, 70) ?? "(no task)"}`);
+		lines.push(
+			`    ${statusMark(record.status)} ${record.agent} \u2014 ${oneLine(record.description ?? record.task, 70) ?? "(no task)"}`,
+		);
 		lines.push(`      ${meta}${activity ? ` \u2014 ${activity}` : ""}`);
 	}
 	const omitted = total - shown.length;

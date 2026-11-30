@@ -115,6 +115,9 @@ export function liveRecord(record: StepSubagentResultRecord): StepSubagentResult
 		agent: clipMiddle(record.agent, LIVE_IDENTIFIER_CHARS),
 		agentSource: record.agentSource,
 		task: clipMiddle(record.task, LIVE_TASK_CHARS),
+		...(record.description === undefined
+			? {}
+			: { description: clipMiddle(record.description, LIVE_IDENTIFIER_CHARS) }),
 		status: record.status,
 		exitCode: record.exitCode,
 		messages: [],
@@ -224,6 +227,9 @@ export function finalRecord(record: StepSubagentResultRecord, budget: Budget): S
 		agent: clipMiddle(record.agent, FINAL_IDENTIFIER_CHARS),
 		agentSource: record.agentSource,
 		task: task ?? "(unspecified task)",
+		...(record.description === undefined
+			? {}
+			: { description: clipMiddle(record.description, FINAL_IDENTIFIER_CHARS) }),
 		status: record.status,
 		exitCode: record.exitCode,
 		messages: [],

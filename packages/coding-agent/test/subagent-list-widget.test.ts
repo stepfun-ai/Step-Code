@@ -82,6 +82,20 @@ test("the title is the task, not the child's live activity", () => {
 	expect(rows[2]).not.toContain("429");
 });
 
+test("a row is titled by its short label, and falls back to the task without one", () => {
+	const widget = new SubagentListWidget(
+		details([
+			record({ agent: "a", task: "long instruction for the scheduler audit", description: "Audit scheduler" }),
+			record({ agent: "b", task: "audit the parser" }),
+		]),
+		plainTheme,
+	);
+	const rows = widget.render(120).slice(1);
+	expect(rows[0]).toContain("Audit scheduler");
+	expect(rows[0]).not.toContain("long instruction");
+	expect(rows[1]).toContain("audit the parser");
+});
+
 test("a task too long for its cell keeps its head, so the row stays identifiable", () => {
 	const widget = new SubagentListWidget(
 		details([record({ task: `Audit packages/agent-core ${"x".repeat(200)} TAIL-MARKER` })]),

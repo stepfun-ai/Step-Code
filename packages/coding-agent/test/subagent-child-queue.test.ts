@@ -132,3 +132,21 @@ test("a lane snapshot with a malformed queue is refused whole, never half truste
 	expect(readSubagentLaneSnapshot(lane({ state: "waiting", position: -1 }))).toBeUndefined();
 	expect(readSubagentLaneSnapshot(lane("waiting"))).toBeUndefined();
 });
+
+test("a task's short label crosses the live projection and the validation boundary", () => {
+	const labelled = { ...record(), description: "Audit auth middleware" };
+	expect(liveRecord(labelled).description).toBe("Audit auth middleware");
+	expect("description" in liveRecord(record())).toBe(false);
+	// A label is bounded like every other live identifier.
+	expect(liveRecord({ ...record(), description: "x".repeat(5000) }).description?.length).toBeLessThan(500);
+
+	const withLabel = (description: unknown) => {
+		const value = lane(undefined);
+		value.details.results = [{ ...value.details.results[0], description }] as typeof value.details.results;
+		return value;
+	};
+	expect(readSubagentLaneSnapshot(withLabel("Audit auth middleware"))?.details.results[0]?.description).toBe(
+		"Audit auth middleware",
+	);
+	expect(readSubagentLaneSnapshot(withLabel(42))).toBeUndefined();
+});

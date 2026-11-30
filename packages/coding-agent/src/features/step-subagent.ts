@@ -223,6 +223,8 @@ export interface StepSubagentResultRecord extends StepSubagentRunResult {
 	agent: string;
 	agentSource: StepAgentConfig["source"] | "unknown";
 	task: string;
+	/** Caller-supplied short label for the task; absent when the call gave none. */
+	description?: string;
 	/**
 	 * `queued`: not started yet (a later chain step, or a parallel task waiting
 	 * on maxConcurrency). `skipped`: a chain step that never started because an
@@ -348,10 +350,19 @@ const SUBAGENT_MODEL_DESCRIPTION = [
 	"Omit to inherit this session's model.",
 ].join(" ");
 
+/**
+ * The short label a task shows in lists and headings. `task` is the child's
+ * full instruction and is far too long to identify a row, so a caller that
+ * starts several children of one agent type names each of them here.
+ */
+const SUBAGENT_DESCRIPTION_LABEL =
+	'Short label (3-5 words) naming this task in lists, e.g. "Audit auth middleware". Omit to show the start of the task.';
+
 /** A `tasks`/`chain` entry. Same shape as before plus the route. */
 export interface StepDelegatedTaskItem {
 	agent: string;
 	task: string;
+	description?: string;
 	cwd?: string;
 	model?: string;
 	isolateWorkspace?: boolean;
@@ -363,6 +374,7 @@ export const StepTaskItem = Type.Object(
 	{
 		agent: Type.String({ description: "Name of the agent to invoke" }),
 		task: Type.String({ description: "Task to delegate to the agent" }),
+		description: Type.Optional(Type.String({ description: SUBAGENT_DESCRIPTION_LABEL })),
 		cwd: Type.Optional(Type.String({ description: "Working directory for the agent process" })),
 		model: Type.Optional(Type.String({ description: SUBAGENT_MODEL_DESCRIPTION })),
 	},
@@ -373,6 +385,7 @@ export const StepChainItem = Type.Object(
 	{
 		agent: Type.String({ description: "Name of the agent to invoke" }),
 		task: Type.String({ description: "Task with optional {previous} placeholder for prior output" }),
+		description: Type.Optional(Type.String({ description: SUBAGENT_DESCRIPTION_LABEL })),
 		cwd: Type.Optional(Type.String({ description: "Working directory for the agent process" })),
 		model: Type.Optional(Type.String({ description: SUBAGENT_MODEL_DESCRIPTION })),
 	},
@@ -394,6 +407,7 @@ const StepSubagentParamsSchema = Type.Object(
 	{
 		agent: Type.Optional(Type.String({ description: "Name of the agent to invoke (for single mode)" })),
 		task: Type.Optional(Type.String({ description: "Task to delegate (for single mode)" })),
+		description: Type.Optional(Type.String({ description: SUBAGENT_DESCRIPTION_LABEL })),
 		tasks: Type.Optional(Type.Array(StepTaskItem, { description: "Array of {agent, task} for parallel execution" })),
 		chain: Type.Optional(
 			Type.Array(StepChainItem, { description: "Array of {agent, task} for sequential execution" }),
