@@ -281,14 +281,18 @@ header and no queue.
   a code this client does not know, gets the generic text and no code.
   `error.reason` keeps a named code. A 401 or 403 status answer is returned to the
   caller as it is. A 429 or 5xx status answer, or a network error, is retried
-  with backoff from 1s to 8s; after 30s without a good answer the request ends
-  with the same 410. Any other status answer ends it too.
+  with backoff from 1s to 8s; after 30s without a good answer the original
+  bytes go out again under the same id, as on `ready` (the server runs a request
+  without its queue when it cannot keep one, and seats again a request whose
+  place expired); a queued answer starts a fresh 30s budget. Any other status
+  answer ends the request with the same 410.
 - Once the server queued the call (it answered `429` with
   `X-StepCode-Queue-State: waiting`), every way this side stops waiting releases
   the place with the region's cancel endpoint (queue id header, no body; 200 on
-  success): a stop, the 20-minute bound, or a status endpoint that keeps failing
-  or answers an unexpected status. A place the server closed is not cancelled
-  again. A stop before any such
+  success): a stop, the 20-minute bound, a status endpoint that answers an
+  unexpected status, or a resend that fails on the way (the failure then goes to
+  the retry policy, which retries under a new id). A place the server closed is
+  not cancelled again. A stop before any such
   answer sends nothing more; the server's lease ends a place the client never
   saw, so a host without the queue never gets a cancel. The stopped call awaits
   the cancel for at most 1s, and a queued call is a registered request teardown
