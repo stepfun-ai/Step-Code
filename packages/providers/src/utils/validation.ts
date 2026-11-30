@@ -292,6 +292,14 @@ function formatValidationPath(error: TLocalizedValidationError): string {
 	return path || "root";
 }
 
+function formatValidationMessage(error: TLocalizedValidationError): string {
+	if (error.keyword === "additionalProperties") {
+		const names = (error.params as { additionalProperties?: string[] }).additionalProperties;
+		if (names && names.length > 0) return `${error.message}: ${names.join(", ")}`;
+	}
+	return error.message;
+}
+
 /**
  * Finds a tool by name and validates the tool call arguments against its TypeBox schema
  * @param tools Array of tool definitions
@@ -341,7 +349,7 @@ export function validateToolArguments(tool: Tool, toolCall: ToolCall): any {
 	const errors =
 		validator
 			.Errors(args)
-			.map((error) => `  - ${formatValidationPath(error)}: ${error.message}`)
+			.map((error) => `  - ${formatValidationPath(error)}: ${formatValidationMessage(error)}`)
 			.join("\n") || "Unknown validation error";
 
 	const errorMessage = `Validation failed for tool "${toolCall.name}":\n${errors}\n\nReceived arguments:\n${JSON.stringify(toolCall.arguments, null, 2)}`;
