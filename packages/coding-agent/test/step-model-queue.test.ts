@@ -675,8 +675,10 @@ test("a Request input's own signal also reaches the resend", async () => {
 	await assert.rejects(h.fetchRequest(input), { name: "AbortError" });
 	assert.deepEqual(
 		h.calls.map((call) => call.method),
-		["POST", "GET", "POST"],
+		["POST", "GET", "POST", "POST"],
 	);
+	// The resend stopped on its own signal, not the caller's: the place is released, as a retry gets a new id.
+	assertCancel(h.calls.at(-1));
 	assert.equal(h.released(), 1);
 	assert.equal(h.states.at(-1), null);
 });
@@ -710,17 +712,46 @@ test("backs off on poll failures without changing the id", async () => {
 	assert.deepEqual(polls, new Set([`${QUEUE} q-1`]));
 });
 
-test("gives up once polling has failed for the whole budget", async () => {
+test("once polling has failed for the whole budget, resends under the same id instead of ending the call", async () => {
 	const failures: Reply[] = Array.from({ length: 4 }, () => new Response("down", { status: 502 }));
-	const h = harness([queued(1), ...failures, new Response("{}", { status: 200 })], { budgetMs: 10_000 });
+	const h = harness([queued(1), ...failures, ok()], { budgetMs: 10_000 });
 	const response = await h.post();
-	assert.equal(response.status, 410);
-	const body = (await response.json()) as { error: { message: string } };
-	assert.match(body.error.message, /HTTP 502/u);
+	assert.equal(response.status, 200);
 	// 5000 + 1000 + 2000 + 4000 >= 10000 since the last success.
 	assert.deepEqual(h.sleeps, [5000, 1000, 2000, 4000]);
-	// This side stopped waiting, so it releases the place.
+	const resend = h.calls.at(-1);
+	assert.equal(resend?.method, "POST");
+	assert.equal(resend?.url, CHAT);
+	assert.equal(resend?.headers.get("X-StepCode-Queue-ID"), "q-1");
+	assert.equal(text(resend?.body), BODY);
+	// Nothing was given up: no cancel.
+	assert.equal(h.calls.filter((call) => call.url === `${QUEUE}/cancel`).length, 0);
+	assert.equal(h.states.at(-1), null);
+});
+
+test("a resend after the failure budget that is queued again polls with a fresh budget", async () => {
+	const failures = (): Reply[] => Array.from({ length: 4 }, () => new Response("down", { status: 502 }));
+	const h = harness(
+		[queued(1), ...failures(), queued(2), new Response("down", { status: 502 }), status("ready"), ok()],
+		{
+			budgetMs: 10_000,
+		},
+	);
+	const response = await h.post();
+	assert.equal(response.status, 200);
+	// The queued resend resets the backoff and the budget: one failure, then the next poll answers.
+	assert.deepEqual(h.sleeps, [5000, 1000, 2000, 4000, 5000, 1000]);
+	assert.deepEqual(
+		h.calls.map((call) => call.method),
+		["POST", "GET", "GET", "GET", "GET", "POST", "GET", "GET", "POST"],
+	);
+});
+
+test("a resend that fails on the way releases the place and surfaces the failure", async () => {
+	const h = harness([queued(1), status("ready"), new TypeError("fetch failed"), new Response("{}", { status: 200 })]);
+	await assert.rejects(h.post(), { message: "fetch failed" });
 	assertCancel(h.calls.at(-1));
+	assert.equal(h.calls.filter((call) => call.url === `${QUEUE}/cancel`).length, 1);
 	assert.equal(h.states.at(-1), null);
 });
 

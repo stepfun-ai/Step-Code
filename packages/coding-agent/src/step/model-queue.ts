@@ -17,11 +17,15 @@ import type { ModelFetch, ModelFetchFactory, ModelFetchRequest, ModelQueueState 
  * `ready` sends the original bytes again under the same id. The poll interval is
  * the server's `retry_after_ms` (5 s when it names none). A `closed` place (a
  * poll, or a 429 with `X-StepCode-Queue-State: closed` on the first send or a
- * resend) ends the call with an error naming the reason. A call waits in line at most 20 minutes in all; when it
- * stops waiting on its own side (the caller's stop, that bound, or a status
- * endpoint that keeps failing) it releases the place with `POST <queue>/cancel`
- * (the id in `X-StepCode-Queue-ID`, no body). A stop before any queued answer
- * sends nothing more: the server's lease ends a place nobody saw.
+ * resend) ends the call with an error naming the reason. A status endpoint that
+ * keeps failing does not end the call: once the failures outlast their budget
+ * the original bytes go out again under the same id, as on `ready` (the server
+ * may run the request without its queue, or seat it again). A call waits in line
+ * at most 20 minutes in all; when it stops waiting on its own side (the caller's
+ * stop, that bound, an unexpected status answer, or a resend that fails) it
+ * releases the place with `POST <queue>/cancel` (the id in
+ * `X-StepCode-Queue-ID`, no body). A stop before any queued answer sends nothing
+ * more: the server's lease ends a place nobody saw.
  *
  *   POST .../chat/completions          -> 429 queued (position 3)
  *   GET  <queue>   (X-StepCode-Queue-ID) -> waiting (position 1)
@@ -325,11 +329,11 @@ export function createStepModelQueueFetch(
 		controlHeaders.set(QUEUE_ID_HEADER, queueId);
 		// Leave the line so the place is not held until its lease expires. Sent only
 		// once the server has queued this call, so a host without the queue never
-		// sees it, and only when this side stops waiting (a stop, the wait bound, or
-		// a status endpoint that keeps failing); a place the server closed is gone
-		// already. Awaited (within CANCEL_TIMEOUT_MS) so a process exiting on the
-		// stop sends it; its outcome changes nothing for the call, so failures are
-		// dropped.
+		// sees it, and only when this side stops waiting (a stop, the wait bound, an
+		// unexpected status answer, or a resend that fails); a place the server
+		// closed is gone already. Awaited (within CANCEL_TIMEOUT_MS) so a process
+		// exiting on the stop sends it; its outcome changes nothing for the call, so
+		// failures are dropped.
 		const leave = async (): Promise<void> => {
 			try {
 				const response = await base(`${queueBase}/cancel`, {
@@ -403,7 +407,6 @@ export function createStepModelQueueFetch(
 		try {
 			let lastSuccess = now();
 			let failures = 0;
-			let lastFailure = "";
 			for (;;) {
 				const remaining = deadline - now();
 				if (remaining <= 0) return await giveUp("max_wait_exceeded");
@@ -420,7 +423,6 @@ export function createStepModelQueueFetch(
 					});
 					if (response.ok) {
 						status = readQueueStatus(await response.json().catch(() => undefined));
-						if (!status) lastFailure = "invalid queue status";
 					} else if (response.status === 401 || response.status === 403) {
 						// A credential problem is the caller's to see, as it would be on the model route.
 						return response;
@@ -432,18 +434,22 @@ export function createStepModelQueueFetch(
 						// cannot improve by asking again.
 						else if (response.status !== 429 && response.status < 500)
 							return await giveUp(undefined, `Queue status request failed with HTTP ${response.status}`);
-						else lastFailure = `HTTP ${response.status}`;
 					}
-				} catch (error) {
+				} catch {
 					if (caller.aborted) throw abortError(caller);
-					lastFailure = error instanceof Error ? error.message : String(error);
 				}
 				if (!status) {
-					if (now() - lastSuccess >= failureBudgetMs)
-						return await giveUp(undefined, `Queue status unavailable: ${lastFailure}`);
-					delay = Math.min(FIRST_POLL_BACKOFF_MS * 2 ** failures, MAX_POLL_BACKOFF_MS);
-					failures++;
-					continue;
+					if (now() - lastSuccess < failureBudgetMs) {
+						delay = Math.min(FIRST_POLL_BACKOFF_MS * 2 ** failures, MAX_POLL_BACKOFF_MS);
+						failures++;
+						continue;
+					}
+					// The status endpoint keeps failing, while the generation route may
+					// still answer: the server runs a request without its queue when it
+					// cannot keep one, and seats again a request whose place expired.
+					// Send again under the same id instead of ending the call; a queued
+					// answer starts a fresh failure budget.
+					status = { state: "ready", retryAfterMs: delay };
 				}
 				lastSuccess = now();
 				failures = 0;
@@ -463,7 +469,16 @@ export function createStepModelQueueFetch(
 				// The SDK's per-attempt signal joins the resend only while it is live: an
 				// abort it already carries is its request timeout expiring in line.
 				unhold();
-				const response = await send(attempt && !attempt.aborted ? AbortSignal.any([caller, attempt]) : caller);
+				let response: Response;
+				try {
+					response = await send(attempt && !attempt.aborted ? AbortSignal.any([caller, attempt]) : caller);
+				} catch (error) {
+					// A resend that failed on the way (not a stop) leaves the place at the
+					// front of the line, where it would hold a slot until its lease ends:
+					// release it, then let the retry policy see the failure.
+					if (!caller.aborted) await leave();
+					throw error;
+				}
 				if (!isQueued(response)) {
 					// The server closed the place on the resend (the wait bound, say): end the call, never re-enter
 					// the line under a new id through a retry.
