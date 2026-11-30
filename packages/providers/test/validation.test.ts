@@ -207,4 +207,25 @@ describe("validateToolArguments", () => {
 			expect(() => validateToolArguments(tool, toolCall)).toThrow("Validation failed");
 		}
 	});
+
+	it("names the unexpected properties in additionalProperties errors", () => {
+		const tool: Tool = {
+			name: "echo",
+			description: "Echo tool",
+			parameters: Type.Object(
+				{
+					items: Type.Array(Type.Object({ id: Type.String() }, { additionalProperties: false })),
+				},
+				{ additionalProperties: false },
+			),
+		};
+		const toolCall: ToolCall = {
+			type: "toolCall",
+			id: "tool-1",
+			name: "echo",
+			arguments: { items: [{ id: "a" }, { id: "b", note: "x" }] },
+		};
+
+		expect(() => validateToolArguments(tool, toolCall)).toThrow("items.1: must not have additional properties: note");
+	});
 });
