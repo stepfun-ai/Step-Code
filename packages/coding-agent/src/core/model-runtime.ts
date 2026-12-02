@@ -35,9 +35,11 @@ import {
 	type ProviderRequestOptions,
 	type SimpleStreamOptions,
 	type StreamOptions,
+	type UserAgentClient,
 } from "@step-harness/providers";
 import * as builtinProviderCatalog from "@step-harness/providers/providers/all";
 import { getAgentDir, STEP_ENTRYPOINT } from "../config.ts";
+import { resolveStepClientIdentity } from "../step/client-identity.ts";
 import { operationSignal, raceWithAbortSignal } from "../utils/abort.ts";
 import { AuthStorage as DefaultAuthStorage } from "./auth-storage.ts";
 import { ModelConfig } from "./model-config.ts";
@@ -82,6 +84,12 @@ export interface CreateModelRuntimeOptions {
 	 * Defaults to false under the Step entrypoint (StepFun-only), true otherwise.
 	 */
 	includeDefaultBuiltins?: boolean;
+	/**
+	 * Product identity appended to the provider `User-Agent` as `name/version`.
+	 * Defaults to the resolved Step client identity (`STEP_CLIENT` plus the build
+	 * version), so a host only overrides it to report something else.
+	 */
+	userAgent?: UserAgentClient;
 }
 
 export interface ModelRuntimeAuthOverrides extends AuthOperationOptions {
@@ -139,6 +147,7 @@ export class ModelRuntime implements Models {
 	private readonly extensionProviders = new Map<string, ProviderConfigInput>();
 	private readonly compositionErrors = new Map<string, string>();
 	private readonly modelsPath: string | undefined;
+	private readonly userAgent: UserAgentClient;
 	private config: ModelConfig;
 	private snapshot: ModelRuntimeSnapshot = {
 		all: [],
@@ -159,13 +168,17 @@ export class ModelRuntime implements Models {
 		modelsPath: string | undefined,
 		modelsStore: ModelsStore,
 		providers: readonly Provider[],
+		userAgent: UserAgentClient,
 	) {
 		this.credentials = credentials;
 		this.config = config;
 		this.modelsPath = modelsPath;
+		this.userAgent = userAgent;
 		this.defaultBuiltins = new Map(providers.map((provider) => [provider.id, provider]));
 		for (const [providerId, provider] of this.defaultBuiltins) this.builtins.set(providerId, provider);
-		this.models = createModels({ credentials, modelsStore });
+		// Every model request this runtime dispatches names the product that sent
+		// it, so provider logs can attribute traffic to a client release.
+		this.models = createModels({ credentials, modelsStore, userAgent });
 		this.rebuildProviders();
 	}
 
@@ -181,7 +194,14 @@ export class ModelRuntime implements Models {
 				: new InMemoryCodingAgentModelsStore());
 		const includeDefaultBuiltins = options.includeDefaultBuiltins ?? !STEP_ENTRYPOINT;
 		const providers = includeDefaultBuiltins ? builtinProviderCatalog.builtinProviders() : [];
-		const runtime = new ModelRuntime(credentials, config, modelsPath, modelsStore, providers);
+		const runtime = new ModelRuntime(
+			credentials,
+			config,
+			modelsPath,
+			modelsStore,
+			providers,
+			options.userAgent ?? resolveStepClientIdentity(),
+		);
 		runtime.resetBuiltinProviders();
 		runtime.rebuildProviders();
 		const refreshFromNetwork = options.allowModelNetwork === true;
@@ -570,6 +590,7 @@ export class ModelRuntime implements Models {
 			resolution.env || providerOptions.env
 				? { ...(resolution.env ?? {}), ...(providerOptions.env ?? {}) }
 				: undefined;
+		const userAgent = providerOptions.userAgent ?? this.userAgent;
 		return {
 			provider,
 			model: resolution.auth.baseUrl ? { ...model, baseUrl: resolution.auth.baseUrl } : model,
@@ -578,6 +599,7 @@ export class ModelRuntime implements Models {
 				apiKey: providerOptions.apiKey ?? resolution.auth.apiKey,
 				headers,
 				env,
+				...(userAgent === undefined ? {} : { userAgent }),
 			} as Omit<TOptions, "transformHeaders"> & ProviderRequestOptions,
 		};
 	}

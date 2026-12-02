@@ -5,6 +5,7 @@ import {
 	type Api,
 	type AssistantMessage,
 	createAssistantMessageEventStream,
+	getPiUserAgent,
 	type Model,
 	type ProviderHeaders,
 	type SimpleStreamOptions,
@@ -15,6 +16,7 @@ import { AuthStorage } from "../src/core/auth-storage.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import { resolveStepClientIdentity } from "../src/step/client-identity.ts";
 
 import { createInMemoryModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
 
@@ -83,6 +85,18 @@ describe("createAgentSession provider headers", () => {
 			sessionId?: string;
 		} = {},
 	): Promise<ProviderHeaders | undefined> {
+		const capturedOptions = await captureOptions(model, options);
+		return capturedOptions?.headers;
+	}
+
+	async function captureOptions(
+		model: Model<Api>,
+		options: {
+			providerHeaders?: Record<string, string>;
+			requestHeaders?: Record<string, string>;
+			sessionId?: string;
+		} = {},
+	): Promise<SimpleStreamOptions | undefined> {
 		const settingsManager = SettingsManager.create(cwd, agentDir);
 
 		const authStorage = AuthStorage.inMemory({
@@ -125,12 +139,20 @@ describe("createAgentSession provider headers", () => {
 				},
 			);
 			await stream.result();
-			return capturedOptions?.headers;
+			return capturedOptions;
 		} finally {
 			session.dispose();
 			modelRegistry.unregisterProvider(model.provider);
 		}
 	}
+
+	it("names the Step client and release in the provider User-Agent", async () => {
+		const captured = await captureOptions(createModel("custom", "https://provider.example/v1"));
+		const identity = resolveStepClientIdentity();
+
+		expect(captured?.userAgent).toEqual(identity);
+		expect(getPiUserAgent(captured?.userAgent)).toMatch(/^stepcode \([^)]*\) stepcode-cli\/\S+$/u);
+	});
 
 	it("adds StepCode attribution headers for OpenRouter models without changing the provider", async () => {
 		const headers = await captureHeaders(createModel("openrouter", "https://openrouter.ai/api/v1"));
