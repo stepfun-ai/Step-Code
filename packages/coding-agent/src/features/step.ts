@@ -39,6 +39,7 @@ import { type StepTelemetryReporter, trackStepTelemetry } from "../step/telemetr
 import type { TraceHeaderPolicy } from "../step/telemetry-contract.ts";
 import { getThenRunCommand } from "../step/then-run.ts";
 import { applyStepTraceHeaders } from "../step/trace-headers.ts";
+import { registerRepeatToolCallNotice } from "./repeat-tool-call.ts";
 import { isPlanExtensionMounted, planModeToolCallDecision } from "./step-plan.ts";
 import {
 	fetchStepModelEfforts,
@@ -551,6 +552,9 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
 				await handlePermissionCommand(args, ctx);
 			},
 		});
+
+		// Observe settled calls; blocking stays with the policies registered above.
+		registerRepeatToolCallNotice(pi);
 	};
 }
 
