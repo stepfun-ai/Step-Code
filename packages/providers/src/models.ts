@@ -33,6 +33,7 @@ import type {
 	Usage,
 } from "./types.ts";
 import { operationSignal, raceWithAbortSignal } from "./utils/abort.ts";
+import type { UserAgentClient } from "./utils/pi-user-agent.ts";
 
 export { ModelsError, type ModelsErrorCode } from "./auth/resolve.ts";
 
@@ -233,6 +234,12 @@ export interface CreateModelsOptions {
 	credentials?: CredentialStore;
 	modelsStore?: ModelsStore;
 	authContext?: AuthContext;
+	/**
+	 * Product identity appended to the provider `User-Agent` as `name/version`
+	 * for every request this collection dispatches. Set it at the composition
+	 * root; a per-request `userAgent` still wins.
+	 */
+	userAgent?: UserAgentClient;
 }
 
 function mergeHeaders(
@@ -256,6 +263,7 @@ class ModelsImpl implements MutableModels {
 	private credentials: CredentialStore;
 	private modelsStore: ModelsStore;
 	private authContext: AuthContext;
+	private userAgent: UserAgentClient | undefined;
 	private refreshGenerations = new Map<string, number>();
 	private refreshControllers = new Map<string, AbortController>();
 	private publicationChains = new Map<string, Promise<unknown>>();
@@ -264,6 +272,7 @@ class ModelsImpl implements MutableModels {
 		this.credentials = options?.credentials ?? new InMemoryCredentialStore();
 		this.modelsStore = options?.modelsStore ?? new InMemoryModelsStore();
 		this.authContext = options?.authContext ?? defaultAuthContext();
+		this.userAgent = options?.userAgent;
 	}
 
 	setProvider(provider: Provider): void {
@@ -658,8 +667,14 @@ class ModelsImpl implements MutableModels {
 		const env = resolution.env || options?.env ? { ...(resolution.env ?? {}), ...(options?.env ?? {}) } : undefined;
 		const requestModel = auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
 		const { transformHeaders: _transformHeaders, ...providerOptions } = options ?? {};
-		const requestOptions = { ...providerOptions, apiKey, headers, env } as Omit<TOptions, "transformHeaders"> &
-			ProviderRequestOptions;
+		const userAgent = (providerOptions as ProviderRequestOptions).userAgent ?? this.userAgent;
+		const requestOptions = {
+			...providerOptions,
+			apiKey,
+			headers,
+			env,
+			...(userAgent === undefined ? {} : { userAgent }),
+		} as Omit<TOptions, "transformHeaders"> & ProviderRequestOptions;
 
 		return { requestModel, requestOptions };
 	}

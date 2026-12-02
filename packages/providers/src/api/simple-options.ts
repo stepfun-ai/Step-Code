@@ -53,6 +53,7 @@ export function buildBaseOptions(
 		maxRetryDelayMs: options?.maxRetryDelayMs,
 		metadata: options?.metadata,
 		env: options?.env,
+		userAgent: options?.userAgent,
 	};
 }
 

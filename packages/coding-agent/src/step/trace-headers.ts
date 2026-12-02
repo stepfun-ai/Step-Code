@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import process from "node:process";
-import { STEP_CLIENT_DEFAULT } from "./environment.ts";
-import { STEPCODE_VERSION } from "./version.ts";
+import { resolveStepClientIdentity } from "./client-identity.ts";
 
 /** Values copied from the request context into Step's attribution headers. */
 export interface StepTraceContext {
@@ -54,10 +53,11 @@ const STEP_TRACE_PRODUCT_PROVIDERS = new Set(["stepfunModelProxy", "neocodex"]);
  * Add Step attribution headers in place.
  *
  * `x-step-client` and `x-step-client-version` are sent on every request
- * (`STEP_CLIENT_DEFAULT`, or the caller's `clientType` when it names the
- * product; the Step product version, or the caller's `clientVersion`). The
- * server reads the pair to decide which client releases may use Step-specific
- * capacity.
+ * ({@link resolveStepClientIdentity} — `STEP_CLIENT` or the CLI default, and the
+ * Step product version — unless the caller's `clientType` / `clientVersion`
+ * replaces a half). The server reads the pair to decide which client releases
+ * may use Step-specific capacity; the same identity is appended to the provider
+ * `User-Agent` as `name/version`.
  * The high-sensitivity fields
  * (session/workspace/goal/...) are sent only when the request URL matches
  * `options.allowedBaseUrls` AND the field appears in
@@ -71,8 +71,9 @@ export function applyStepTraceHeaders(
 	trace: StepTraceContext,
 	options: StepTraceHeaderOptions = {},
 ): void {
-	setHeader(headers, "x-step-client", options.clientType ?? STEP_CLIENT_DEFAULT);
-	setHeader(headers, "x-step-client-version", options.clientVersion ?? STEPCODE_VERSION.value);
+	const identity = resolveStepClientIdentity();
+	setHeader(headers, "x-step-client", options.clientType ?? identity.name);
+	setHeader(headers, "x-step-client-version", options.clientVersion ?? identity.version);
 
 	const traceAllowed =
 		options.requestUrl === undefined ||

@@ -658,6 +658,11 @@ export {
 	migrateLegacyStepCredential,
 } from "./step/auth.ts";
 export {
+	resolveStepClientIdentity,
+	resolveStepClientName,
+	type StepClientIdentity,
+} from "./step/client-identity.ts";
+export {
 	isStepConfigCommand,
 	normalizeStepSessionSelectorArgs,
 	parseStepUpdateCommand,
