@@ -44,7 +44,7 @@ Core provides mechanisms that product features compose. Do not put a feature's s
 | Subagents | `step-subagent.ts`, `step-subagent-agents.ts`, `subagent/` | Agent definition discovery, persistent RPC children, lane lifecycles, notifications, results, and timeouts |
 | Workflows | `workflow/` | QuickJS VM, host bridge, agent runner, journal, budgets, path ACLs, progress, and session-scoped Ultracode activation |
 | Goal / cron | `step-schedule.ts`, `step-cron.ts` | Session-goal budgets and continuation; cron scheduling and durable jobs in trusted projects |
-| Other product capabilities | `step-questionnaire.ts`, `step-stream-recovery.ts`, `repeat-tool-call.ts`, `llama/` | User questionnaires, stream recovery, repeated-call notices, and local model integration |
+| Other product capabilities | `step-questionnaire.ts`, `step-stream-recovery.ts`, `repeat-tool-call.ts`, `llama/` | User questionnaires, stream recovery, the repeated tool call guard, and local model integration |
 
 Features connect through existing extension and session-event interfaces. Reuse core tools, sessions, and completion semantics rather than maintain another execution loop.
 

@@ -164,32 +164,40 @@ renderer through a test-process argument.
 
 ### Repeated tool calls
 
-A run that keeps issuing the same tool call is noticed, and a run that keeps
-going is stopped:
+A run that keeps issuing the same tool calls and getting the same answers is
+noticed, then stopped:
 
 ```toml
 [tools]
 repeat_call_guard = true   # default; false turns both the notice and the stop off
 ```
 
-Two shapes are recognised, and both compare the **tool name and the complete
-arguments** — two calls with different arguments are never treated as a repeat,
-so ordinary work is not interrupted:
+The guard compares two facts the client observes directly: the calls of one
+assistant turn (tool name and complete arguments; order ignored, any number of
+calls), and exactly what every one of those calls returned — including the error
+of a call that never ran. A retention path the product generated for oversized
+output differs on every run and is left out of that comparison.
 
-- One call repeating (`read a.ts` four times in a row) is reported at the third
-  consecutive success and stopped at the tenth.
-- A short cycle of distinct calls repeating in the same order (`ABAB`,
-  `ABCABC`) is reported once it has repeated three times. It is never stopped: a
-  cycle can be a legitimate retry loop over external state, and an `edit` that
-  changes something followed by a `test` keyed by different arguments does not
-  match.
+- Same calls with **different** output are new information — a log that grew, a
+  test rerun after an edit — and never count. Any call that returns something
+  new drops every count.
+- A call's third consecutive identical output carries a notice at the start of
+  its result, where it stays in the transcript beside the repetition.
+- After three identical runs of a batch, the next issue of it is refused without
+  running, and the model gets another turn; the refusal tells it to wait inside
+  one command if it is waiting for something to change. Issuing the same batch
+  again after that refusal is refused and ends the run.
 
-At most one notice joins a request, so a stuck run cannot spend prompt space
-repeating it. A call that failed or never ran resets the count — a retry after an
-error is not a repetition — and a new user message starts a new count. The
-notice is a hidden request-only message and never enters the transcript.
+A message the user wrote drops the counts as well, since the user may ask for
+the same check on purpose; a model that resumes the same loop afterwards is
+refused again after two more identical runs. Compaction and switching sessions
+reset everything, because the earlier output is no longer in view.
 
-The setting is read on every call, so a config reload takes effect without a
+Only byte-identical repetition is recognised: a loop that changes an argument,
+or adds a call whose output changes every turn, is bounded only by the step
+limit.
+
+The setting is read on every turn, so a config reload takes effect without a
 restart. With a StepCode JSON config the same switch lives under
 `tools.repeatCallGuard`.
 

@@ -1121,7 +1121,7 @@
 		},
 		"repeatToolCallGuard": {
 			"type": "boolean",
-			"description": "Notice and stop repeated identical tool calls (default true)."
+			"description": "Notice and stop tool calls that keep returning identical output (default true)."
 		},
 		"subagentBackground": {
 			"type": "boolean",
@@ -1485,7 +1485,7 @@
 				},
 				"repeat_call_guard": {
 					"type": "boolean",
-					"description": "Notice and stop repeated identical tool calls (default true)."
+					"description": "Notice and stop tool calls that keep returning identical output (default true)."
 				}
 			},
 			"additionalProperties": false,

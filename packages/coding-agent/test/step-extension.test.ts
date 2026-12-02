@@ -5,6 +5,7 @@ import type {
 	ExtensionCommandContext,
 	ExtensionContext,
 } from "../src/core/extensions/types.ts";
+import { REPEAT_NOTICE_PREFIX, REPEAT_REFUSE_AFTER } from "../src/features/repeat-tool-call.ts";
 import { createStepExtension, stepExtension } from "../src/features/step.ts";
 import { STEP_INIT_PROMPT } from "../src/step/init-prompt.ts";
 import { STEPCODE_VERSION } from "../src/step/version.ts";
@@ -248,6 +249,54 @@ describe("Step extension", () => {
 		) => Promise<unknown>;
 		const result = await handler({ toolName: "write_file", input: { path: "x", content: "y" } }, { hasUI: false });
 		expect(result).toMatchObject({ block: true, terminate: true });
+	});
+
+	test("decides a repeated batch before the permission policy", async () => {
+		const on = vi.fn();
+		createStepExtension({
+			// The policy would block this call with its own reason; the repeat refusal must come first.
+			permission: { toolOverrides: { write_file: "deny" } },
+		})({
+			registerProvider: vi.fn(),
+			on,
+			registerCommand: vi.fn(),
+			sendUserMessage: vi.fn(),
+		} as unknown as ExtensionAPI);
+		const all = (name: string) => on.mock.calls.filter(([event]) => event === name).map(([, handler]) => handler);
+		const fire = async (name: string, event: unknown) => {
+			let result: unknown;
+			for (const handler of all(name)) result = (await handler(event, { hasUI: false })) ?? result;
+			return result;
+		};
+		const issue = (id: string) =>
+			fire("message_end", {
+				type: "message_end",
+				message: {
+					role: "assistant",
+					content: [{ type: "toolCall", id, name: "write_file", arguments: { path: "x", content: "y" } }],
+				},
+			});
+		for (let run = 1; run <= REPEAT_REFUSE_AFTER; run++) {
+			await issue(`w${run}`);
+			await fire("tool_result", {
+				type: "tool_result",
+				toolCallId: `w${run}`,
+				toolName: "write_file",
+				input: { path: "x", content: "y" },
+				content: [{ type: "text", text: "wrote x" }],
+				isError: false,
+			});
+			await fire("turn_end", { type: "turn_end", turnIndex: run, message: {}, toolResults: [] });
+		}
+		await issue("refused");
+
+		const handler = all("tool_call")[0] as (event: unknown, ctx: unknown) => Promise<{ reason?: string }>;
+		const result = await handler(
+			{ type: "tool_call", toolName: "write_file", toolCallId: "refused", input: { path: "x", content: "y" } },
+			{ hasUI: false },
+		);
+		expect(result).toMatchObject({ block: true });
+		expect(result.reason).toContain(REPEAT_NOTICE_PREFIX);
 	});
 
 	test("restores and persists the Step approval triple through the settings decorator", async () => {

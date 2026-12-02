@@ -1299,7 +1299,7 @@ export interface ToolCallEventResult {
 	 * Why the call was blocked, recorded in the session's execution trace
 	 * (`step.tool_execution`). Built-in policies use `user` (an approval prompt was
 	 * refused), `permission_rule`, `no_approver`, `plan_mode`,
-	 * `then_run_unavailable`, `sdk_hook` and `workflow_acl`. A block without a code
+	 * `then_run_unavailable`, `sdk_hook`, `workflow_acl` and `repeat_call_guard`. A block without a code
 	 * is recorded as `extension`. Ignored unless `block` is true.
 	 */
 	blockedBy?: string;
