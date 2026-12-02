@@ -273,11 +273,11 @@ export function registerRepeatToolCallNotice(pi: ExtensionAPI, options: RepeatTo
 		return { messages: [...event.messages, message] };
 	});
 
-	// One notice per turn, and a new instruction restarts the count: repeating
-	// across it is a new task. In-flight calls stay tracked — they belong to the
-	// run, not to the streak.
+	// A new turn may spend one notice again. The streak and the cycle history
+	// survive it: a loop does not care where a turn boundary falls.
 	pi.on("turn_start", () => {
 		noticeSentThisTurn = false;
 	});
+	// A new instruction starts a new count: repeating across it is a new task.
 	pi.on("input", resetStreak);
 }
