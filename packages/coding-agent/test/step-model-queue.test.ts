@@ -254,7 +254,7 @@ test("forwards the request's own headers to the control requests, except those d
 		headers: {
 			authorization: "Bearer sk-test",
 			"x-api-key": "k",
-			"x-step-session-id": "s1",
+			"x-session-id": "s1",
 			"content-type": "application/json",
 			"content-length": String(BODY.length),
 		},
@@ -262,7 +262,7 @@ test("forwards the request's own headers to the control requests, except those d
 	const poll = h.calls[1];
 	assert.equal(poll?.headers.get("authorization"), "Bearer sk-test");
 	assert.equal(poll?.headers.get("x-api-key"), "k");
-	assert.equal(poll?.headers.get("x-step-session-id"), "s1");
+	assert.equal(poll?.headers.get("x-session-id"), "s1");
 	assert.equal(poll?.headers.get("accept"), "application/json");
 	assert.equal(poll?.headers.has("content-type"), false);
 	assert.equal(poll?.headers.has("content-length"), false);
