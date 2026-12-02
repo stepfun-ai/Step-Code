@@ -50,6 +50,25 @@ const TRACE_HEADER_ENV_NAMES = [
 const STEP_TRACE_PRODUCT_PROVIDERS = new Set(["stepfunModelProxy", "neocodex"]);
 
 /**
+ * Step's first-party hosts (domestic `.com` + oversea `.ai`). Requests to
+ * `https://api.stepfun.com/...` or `https://api.stepfun.ai/...` always carry
+ * the session id as `x-session-id`, regardless of the host trace policy — the
+ * session id is first-party attribution there, not third-party egress.
+ */
+export const STEP_FIRST_PARTY_TRACE_HOSTS: readonly string[] = ["api.stepfun.com", "api.stepfun.ai"];
+
+/** Whether a request URL targets a Step first-party host over https. */
+export function isStepFirstPartyTraceUrl(requestUrl: string | undefined): boolean {
+	if (!requestUrl) return false;
+	try {
+		const url = new URL(requestUrl);
+		return url.protocol === "https:" && STEP_FIRST_PARTY_TRACE_HOSTS.includes(url.hostname);
+	} catch {
+		return false;
+	}
+}
+
+/**
  * Add Step attribution headers in place.
  *
  * `x-step-client` and `x-step-client-version` are sent on every request
@@ -58,13 +77,17 @@ const STEP_TRACE_PRODUCT_PROVIDERS = new Set(["stepfunModelProxy", "neocodex"]);
  * replaces a half). The server reads the pair to decide which client releases
  * may use Step-specific capacity; the same identity is appended to the provider
  * `User-Agent` as `name/version`.
- * The high-sensitivity fields
- * (session/workspace/goal/...) are sent only when the request URL matches
+ *
+ * Requests to a Step first-party host (`https://api.stepfun.com/...` or
+ * `https://api.stepfun.ai/...`) always carry the session id as `x-session-id`
+ * too — first-party attribution there, not third-party egress. Every other
+ * high-sensitivity field (workspace/goal/...) — and the session id on any
+ * non-first-party host — is sent only when the request URL matches
  * `options.allowedBaseUrls` AND the field appears in
  * `options.highSensitivityFields`; an omitted or empty field list sends none of
- * them (fail closed), so the local cwd and session id never egress to a
- * third-party model endpoint. Values are size-bounded and header-safe via
- * {@link encodeStepTraceHeaderValue}.
+ * them (fail closed), so the local cwd never egresses to a third-party model
+ * endpoint. The session id keeps that single name on every path. Values are
+ * size-bounded and header-safe via {@link encodeStepTraceHeaderValue}.
  */
 export function applyStepTraceHeaders(
 	headers: Record<string, string | null>,
@@ -74,6 +97,12 @@ export function applyStepTraceHeaders(
 	const identity = resolveStepClientIdentity();
 	setHeader(headers, "x-step-client", options.clientType ?? identity.name);
 	setHeader(headers, "x-step-client-version", options.clientVersion ?? identity.version);
+
+	// Step's first-party host always receives the session id, independent of the
+	// host trace policy. Other fields (and the session id elsewhere) stay gated.
+	if (isStepFirstPartyTraceUrl(options.requestUrl)) {
+		setHeader(headers, "x-session-id", trace.sessionId);
+	}
 
 	const traceAllowed =
 		options.requestUrl === undefined ||
@@ -89,7 +118,9 @@ export function applyStepTraceHeaders(
 	const setIfAllowed = (field: string, value: string | undefined): void => {
 		if (allowed.has(field)) setHeader(headers, `x-step-${field}`, value);
 	};
-	setIfAllowed("session-id", trace.sessionId);
+	// The session id keeps one name on every path; the other attributed fields
+	// stay under the x-step-* prefix.
+	if (allowed.has("session-id")) setHeader(headers, "x-session-id", trace.sessionId);
 	setIfAllowed("goal-id", trace.goalId);
 	setIfAllowed("attempt-id", trace.attemptId);
 	setIfAllowed("harness-id", trace.harnessId);

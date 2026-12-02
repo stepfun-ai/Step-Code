@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
 	applyStepTraceHeaders,
 	encodeStepTraceHeaderValue,
+	isStepFirstPartyTraceUrl,
 	isStepTraceRequestAllowed,
 	matchesStepTraceBaseUrl,
 	resolveStepTraceAllowlist,
@@ -66,7 +67,7 @@ describe("Step trace headers", () => {
 		const headers: Record<string, string | null> = {
 			"X-Step-Client": "stale",
 			"X-Step-Client-Version": "0.0.1",
-			"x-step-session-id": "stale-session",
+			"x-session-id": "stale-session",
 			accept: "application/json",
 		};
 		applyStepTraceHeaders(headers, trace, {
@@ -76,12 +77,80 @@ describe("Step trace headers", () => {
 			allowedBaseUrls: ["https://allowed.example/v1"],
 		});
 
+		// Not a first-party host and outside the allowlist: the caller's own
+		// `x-session-id` is left alone, and no attribution field is added.
 		expect(headers).toEqual({
 			"x-step-client": "stepcode-desktop",
 			"x-step-client-version": "1.4.0",
-			"x-step-session-id": "stale-session",
+			"x-session-id": "stale-session",
 			accept: "application/json",
 		});
+	});
+
+	it("sends the session id as x-session-id on Step's first-party hosts", () => {
+		for (const requestUrl of [
+			"https://api.stepfun.com/step_plan/v1/chat/completions",
+			"https://api.stepfun.com/v1/messages",
+			"https://api.stepfun.ai/v1/responses",
+		]) {
+			const headers: Record<string, string | null> = {};
+			// No allowlist and no field policy: the first-party host still gets the
+			// session id, and nothing else beyond the client pair.
+			applyStepTraceHeaders(headers, trace, { requestUrl, allowedBaseUrls: [] });
+			expect(headers).toEqual({
+				"x-step-client": "stepcode-cli",
+				"x-step-client-version": STEPCODE_VERSION.value,
+				"x-session-id": "session-1",
+			});
+		}
+	});
+
+	it("keeps the session id off every other host", () => {
+		const headers: Record<string, string | null> = {};
+		applyStepTraceHeaders(headers, trace, {
+			requestUrl: "https://api.stepfun.com.example/v1",
+			allowedBaseUrls: [],
+		});
+		expect(headers).toEqual({
+			"x-step-client": "stepcode-cli",
+			"x-step-client-version": STEPCODE_VERSION.value,
+		});
+	});
+
+	it("omits x-session-id on a first-party host when the session id is absent", () => {
+		const headers: Record<string, string | null> = {};
+		applyStepTraceHeaders(headers, {}, { requestUrl: "https://api.stepfun.com/step_plan/v1", allowedBaseUrls: [] });
+		expect(headers).toEqual({
+			"x-step-client": "stepcode-cli",
+			"x-step-client-version": STEPCODE_VERSION.value,
+		});
+	});
+
+	it("recognizes only https first-party hosts", () => {
+		expect(isStepFirstPartyTraceUrl("https://api.stepfun.com/step_plan/v1")).toBe(true);
+		expect(isStepFirstPartyTraceUrl("https://API.Stepfun.Com/v1")).toBe(true);
+		expect(isStepFirstPartyTraceUrl("https://api.stepfun.ai/v1")).toBe(true);
+		expect(isStepFirstPartyTraceUrl("http://api.stepfun.com/v1")).toBe(false);
+		expect(isStepFirstPartyTraceUrl("https://api.stepfun.com.evil/v1")).toBe(false);
+		expect(isStepFirstPartyTraceUrl("https://api.stepfun.com@evil.example/v1")).toBe(false);
+		expect(isStepFirstPartyTraceUrl("https://other.stepfun.com/v1")).toBe(false);
+		expect(isStepFirstPartyTraceUrl(undefined)).toBe(false);
+	});
+
+	it("does not duplicate the session id when the first-party host is also allowlisted", () => {
+		const headers: Record<string, string | null> = {};
+		applyStepTraceHeaders(headers, trace, {
+			requestUrl: "https://api.stepfun.com/step_plan/v1",
+			allowedBaseUrls: ["https://api.stepfun.com/step_plan/v1"],
+			highSensitivityFields: ["session-id", "workspace-id"],
+		});
+		expect(headers["x-step-client"]).toBe("stepcode-cli");
+		expect(headers["x-step-client-version"]).toBe(STEPCODE_VERSION.value);
+		// One name for the session id on every path: the first-party rule and the
+		// allowlist both naming it must not emit a second header.
+		expect(headers["x-session-id"]).toBe("session-1");
+		expect(Object.keys(headers).filter((name) => name.includes("session"))).toEqual(["x-session-id"]);
+		expect(decode(headers["x-step-workspace-id"] as string)).toBe("/tmp/工作区");
 	});
 
 	it("treats an explicitly empty allowlist as untrusted", () => {
