@@ -31,7 +31,7 @@ import type {
 import { ProviderStreamError } from "../utils/error-kind.ts";
 import type { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { shortHash } from "../utils/hash.ts";
-import { parseStreamingJson } from "../utils/json-parse.ts";
+import { parseFinalToolArguments, parseStreamingJson } from "../utils/json-parse.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 import {
 	appendGrammarToolInputJsonDelta,
@@ -711,7 +711,9 @@ export async function processResponsesStream<TApi extends Api>(
 				slot?.type === "toolCall" &&
 				slot.block.partialJson !== undefined
 			) {
-				slot.block.arguments = parseStreamingJson(item.arguments || slot.block.partialJson || "{}");
+				const parsed = parseFinalToolArguments(item.arguments || slot.block.partialJson || "{}");
+				slot.block.arguments = parsed.arguments;
+				if (parsed.error !== undefined) slot.block.argumentsError = parsed.error;
 				if (item.namespace !== undefined) slot.block.namespace = item.namespace;
 				// Finalize in-place and strip the scratch buffer so replay only
 				// carries parsed arguments.
@@ -724,6 +726,9 @@ export async function processResponsesStream<TApi extends Api>(
 				});
 				outputSlots.delete(event.output_index);
 			} else if (item.type === "custom_tool_call" && slot?.type === "toolCall" && slot.block.customInput) {
+				// Free-form input has no JSON structure to close, so a cut-off stream is
+				// indistinguishable from a short one here. The tool that consumes it owns
+				// any completeness check.
 				pushToolCallDelta(
 					slot,
 					appendCustomToolCallInput(slot.block, item.input ?? getCustomToolCallInput(slot.block), true),

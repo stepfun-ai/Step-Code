@@ -33,6 +33,7 @@ import {
 	INCOMPLETE_TURN_MESSAGES,
 	type IncompleteTurnReason,
 	isIncompleteAssistantTurn,
+	isTruncatedWithoutOutput,
 } from "@step-harness/providers";
 import type {
 	AssistantMessage,
@@ -76,10 +77,12 @@ import { normalizeToolResultImages } from "../utils/tool-result-images.ts";
 import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth-guidance.ts";
 import { type BashResult, executeBashWithOperations } from "./bash-executor.ts";
 import {
+	assistantTextCapFor,
 	type CompactionPreparation,
 	type CompactionResult,
 	type CompactionSettings,
 	calculateContextTokens,
+	capOversizedAssistantText,
 	collectEntriesForBranchSummary,
 	compact,
 	estimateContextTokens,
@@ -992,15 +995,26 @@ export class AgentSession {
 	/**
 	 * Wrap the agent's `convertToLlm` with request-time lightweight context
 	 * projection. Runs right before each model request, after the base
-	 * AgentMessage -> Message conversion. Controlled by
-	 * `step.compaction.contextProjection = "lightweight-v1"`; the session
-	 * transcript is never modified, only the outgoing request messages.
+	 * AgentMessage -> Message conversion. The transcript is never modified, only
+	 * the outgoing request messages.
+	 *
+	 * Two things happen here, and they differ in when they apply:
+	 * - Oversized historical assistant replies are capped unconditionally. A reply
+	 *   that filled its output budget with a loop is unsafe to replay at any
+	 *   context size, so this is not subject to the projection setting.
+	 * - Everything else is controlled by
+	 *   `step.compaction.contextProjection = "lightweight-v1"`.
 	 */
 	private _installContextProjection(): void {
 		const baseConvertToLlm = this.agent.convertToLlm;
 		this.agent.convertToLlm = async (agentMessages: AgentMessage[]): Promise<Message[]> => {
 			const llmMessages = await baseConvertToLlm(agentMessages);
-			return this._projectLlmContext(agentMessages, llmMessages);
+			// The cap follows the active model: a reply the model could legitimately
+			// have produced is never shortened.
+			const capped = capOversizedAssistantText(llmMessages, {
+				maxChars: assistantTextCapFor(this.model?.maxTokens),
+			});
+			return this._projectLlmContext(agentMessages, capped);
 		};
 	}
 
@@ -1636,9 +1650,24 @@ export class AgentSession {
 	 */
 	private _classifyAssistantTurn(message: AssistantMessage): void {
 		const reason = classifyIncompleteAssistantTurn(message);
+		// A turn that hit the output limit with nothing actionable is terminal: no
+		// recovery prompt can help, and replaying it would resend whatever filled
+		// the budget. Classify it so the persisted message says what happened.
+		const truncated = reason === undefined && isTruncatedWithoutOutput(message);
 		// Always describe the message that is persisted, even when this host owns
 		// completion: `incomplete` is a property of the turn, not of our policy.
-		message.incomplete = reason;
+		message.incomplete = reason ?? (truncated ? "truncated_without_output" : undefined);
+		if (truncated) {
+			recordIncompleteTurn(message, "truncated_without_output", {
+				streak: this._incompleteTurnStreak + 1,
+				maxAttempts: INCOMPLETE_TURN_RECOVERY_ATTEMPTS,
+			});
+			this._recordIncompleteRunFailure(
+				"truncated_without_output",
+				`${INCOMPLETE_TURN_MESSAGES.truncated_without_output} Raise the model's max output, or ask for the work in smaller pieces.`,
+			);
+			return;
+		}
 		if (!reason) {
 			// Only real progress refills the budget and resolves the run. An error, an
 			// abort, or a truncated turn also fails to classify as incomplete, but

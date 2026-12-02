@@ -323,6 +323,16 @@ export function validateToolCall(tools: Tool[], toolCall: ToolCall): any {
  * @throws Error with formatted message if validation fails
  */
 export function validateToolArguments(tool: Tool, toolCall: ToolCall): any {
+	// A call whose arguments did not arrive whole must never run: its `arguments`
+	// is empty by construction, so schema validation below would happily accept
+	// the wrong shape and execute a call the model never finished.
+	if (toolCall.argumentsError !== undefined) {
+		throw new Error(
+			`Arguments for tool "${toolCall.name}" did not arrive whole (${toolCall.argumentsError}). ` +
+				"The call was not executed. Re-issue it with complete arguments; if the content is large, write it in smaller pieces.",
+		);
+	}
+
 	const args = structuredClone(toolCall.arguments);
 	normalizeOptionalNulls(args, tool.parameters as JsonSchemaObject);
 	Value.Convert(tool.parameters, args);

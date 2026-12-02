@@ -256,6 +256,12 @@ preset = "approve-for-me"
 |---------|------|---------|-------------|
 | `feedbackEnabled` | boolean | `true` | Allow the feedback submission flow. `[feedback] enabled` is the older spelling |
 
+### Repeated tool calls
+
+| Setting | Type | Default | Description |
+|---------|------|---------|-------------|
+| `repeatToolCallGuard` | boolean | `true` | Notice and stop a run that keeps issuing the same tool calls and getting identical output. `[tools] repeat_call_guard` is the same setting; see [repeated tool calls](../../../docs/step-configuration.md#repeated-tool-calls) |
+
 ### Search
 
 | Setting | Type | Default | Description |

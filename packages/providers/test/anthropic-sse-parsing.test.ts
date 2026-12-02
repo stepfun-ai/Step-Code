@@ -472,4 +472,176 @@ describe("Anthropic raw SSE parsing", () => {
 		expect(result.errorMessage).toBeUndefined();
 		expect(result.content).toEqual([{ type: "text", text: "Hello" }]);
 	});
+
+	/**
+	 * A gateway may stop after `message_delta` without closing the tool block.
+	 * The call then still carries its last streamed preview, which is not what
+	 * the model finished writing.
+	 */
+	it("refuses a tool call whose block never closed", async () => {
+		const response = createSseResponse([
+			{
+				event: "message_start",
+				data: JSON.stringify({
+					type: "message_start",
+					message: {
+						id: "msg_cut",
+						usage: {
+							input_tokens: 12,
+							output_tokens: 0,
+							cache_read_input_tokens: 0,
+							cache_creation_input_tokens: 0,
+						},
+					},
+				}),
+			},
+			{
+				event: "content_block_start",
+				data: JSON.stringify({
+					type: "content_block_start",
+					index: 0,
+					content_block: { type: "tool_use", id: "toolu_cut", name: "write_file", input: {} },
+				}),
+			},
+			{
+				event: "content_block_delta",
+				data: JSON.stringify({
+					type: "content_block_delta",
+					index: 0,
+					delta: { type: "input_json_delta", partial_json: '{"path":"a.md","content":"half' },
+				}),
+			},
+			{
+				event: "message_delta",
+				data: JSON.stringify({
+					type: "message_delta",
+					delta: { stop_reason: "tool_use" },
+					usage: { input_tokens: 12, output_tokens: 20 },
+				}),
+			},
+			{ event: "message_stop", data: JSON.stringify({ type: "message_stop" }) },
+		]);
+
+		const result = await streamAnthropic(
+			anthropicModel(),
+			{ messages: [{ role: "user", content: "Write it", timestamp: Date.now() }] },
+			{ client: createFakeAnthropicClient(response) },
+		).result();
+
+		const call = result.content.find((block) => block.type === "toolCall");
+		if (call?.type !== "toolCall") throw new Error("expected a tool call");
+		expect(call.argumentsError).toBeDefined();
+		expect(call.arguments).toEqual({});
+	});
+
+	it("keeps the input a gateway sent on content_block_start without deltas", async () => {
+		const response = createSseResponse([
+			{
+				event: "message_start",
+				data: JSON.stringify({
+					type: "message_start",
+					message: {
+						id: "msg_eager",
+						usage: {
+							input_tokens: 12,
+							output_tokens: 0,
+							cache_read_input_tokens: 0,
+							cache_creation_input_tokens: 0,
+						},
+					},
+				}),
+			},
+			{
+				event: "content_block_start",
+				data: JSON.stringify({
+					type: "content_block_start",
+					index: 0,
+					content_block: {
+						type: "tool_use",
+						id: "toolu_eager",
+						name: "write_file",
+						input: { path: "a.md", content: "whole" },
+					},
+				}),
+			},
+			{ event: "content_block_stop", data: JSON.stringify({ type: "content_block_stop", index: 0 }) },
+			{
+				event: "message_delta",
+				data: JSON.stringify({
+					type: "message_delta",
+					delta: { stop_reason: "tool_use" },
+					usage: { input_tokens: 12, output_tokens: 20 },
+				}),
+			},
+			{ event: "message_stop", data: JSON.stringify({ type: "message_stop" }) },
+		]);
+
+		const result = await streamAnthropic(
+			anthropicModel(),
+			{ messages: [{ role: "user", content: "Write it", timestamp: Date.now() }] },
+			{ client: createFakeAnthropicClient(response) },
+		).result();
+
+		const call = result.content.find((block) => block.type === "toolCall");
+		if (call?.type !== "toolCall") throw new Error("expected a tool call");
+		expect(call.argumentsError).toBeUndefined();
+		expect(call.arguments).toEqual({ path: "a.md", content: "whole" });
+	});
+
+	it("keeps a tool call whose block closed", async () => {
+		const response = createSseResponse([
+			{
+				event: "message_start",
+				data: JSON.stringify({
+					type: "message_start",
+					message: {
+						id: "msg_ok",
+						usage: {
+							input_tokens: 12,
+							output_tokens: 0,
+							cache_read_input_tokens: 0,
+							cache_creation_input_tokens: 0,
+						},
+					},
+				}),
+			},
+			{
+				event: "content_block_start",
+				data: JSON.stringify({
+					type: "content_block_start",
+					index: 0,
+					content_block: { type: "tool_use", id: "toolu_ok", name: "write_file", input: {} },
+				}),
+			},
+			{
+				event: "content_block_delta",
+				data: JSON.stringify({
+					type: "content_block_delta",
+					index: 0,
+					delta: { type: "input_json_delta", partial_json: '{"path":"a.md"}' },
+				}),
+			},
+			{ event: "content_block_stop", data: JSON.stringify({ type: "content_block_stop", index: 0 }) },
+			{
+				event: "message_delta",
+				data: JSON.stringify({
+					type: "message_delta",
+					delta: { stop_reason: "tool_use" },
+					usage: { input_tokens: 12, output_tokens: 20 },
+				}),
+			},
+			{ event: "message_stop", data: JSON.stringify({ type: "message_stop" }) },
+		]);
+
+		const result = await streamAnthropic(
+			anthropicModel(),
+			{ messages: [{ role: "user", content: "Write it", timestamp: Date.now() }] },
+			{ client: createFakeAnthropicClient(response) },
+		).result();
+
+		const call = result.content.find((block) => block.type === "toolCall");
+		if (call?.type !== "toolCall") throw new Error("expected a tool call");
+		expect(call.argumentsError).toBeUndefined();
+		expect(call.arguments).toEqual({ path: "a.md" });
+	});
 });

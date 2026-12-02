@@ -211,6 +211,29 @@ describe("tool execution lifecycle", () => {
 		expect(truncated.started).toHaveLength(0);
 	});
 
+	it("refuses a call whose finished arguments never arrived whole", async () => {
+		// A provider stream that ends inside the arguments of a large write leaves a
+		// call whose `arguments` cannot be trusted. It must not reach the tool, even
+		// though the type of every field it looks like it has is valid.
+		const unfinished = await runBatch(
+			[
+				{
+					type: "toolCall",
+					id: "u",
+					name: "write",
+					arguments: {},
+					argumentsError: "could not be read as JSON (114082 characters)",
+				},
+			],
+			[tool("write")],
+		);
+
+		const end = ends(unfinished.events)[0];
+		expect(end?.notExecuted).toEqual({ kind: "not_run", reason: "invalid_arguments" });
+		expect(unfinished.started).toHaveLength(0);
+		expect(JSON.stringify(end?.result.content)).toContain("did not arrive whole");
+	});
+
 	it("marks calls after a sequential turn barrier as skipped", async () => {
 		const barrier: AgentTool = {
 			...tool("barrier"),

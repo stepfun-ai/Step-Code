@@ -2343,10 +2343,13 @@ test("the plan pre-check sees a plan extension loaded through a different API ob
 
 	let result: unknown;
 	for (const handler of stepHandlers.get("tool_call") ?? []) {
-		result = await handler(
+		const outcome = await handler(
 			{ type: "tool_call", toolName: "write_file", toolCallId: "split", input: { path: "src/app.ts" } } as never,
 			context,
 		);
+		// Mirror the runner: a block short-circuits, and a handler that returns
+		// nothing leaves the decision it did not make alone.
+		if (outcome !== undefined && outcome !== null) result = outcome;
 	}
 	expect(result).toMatchObject({ block: true });
 	expect(confirm).not.toHaveBeenCalled();

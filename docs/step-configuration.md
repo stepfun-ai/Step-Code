@@ -162,6 +162,45 @@ Step screens pass the Step agent directory; generic TUI callers default to the
 system temporary directory. Rendering equivalence tests select the uncached
 renderer through a test-process argument.
 
+### Repeated tool calls
+
+A run that keeps issuing the same tool calls and getting the same answers is
+noticed, then stopped:
+
+```toml
+[tools]
+repeat_call_guard = true   # default; false turns both the notice and the stop off
+```
+
+The guard compares two facts the client observes directly: the calls of one
+assistant turn (tool name and complete arguments; order ignored, any number of
+calls), and exactly what every one of those calls returned — including the error
+of a call that never ran. A retention path the product generated for oversized
+output differs on every run and is left out of that comparison.
+
+- Same calls with **different** output are new information — a log that grew, a
+  test rerun after an edit — and never count. Any call that returns something
+  new drops every count.
+- A call's third consecutive identical output carries a notice at the start of
+  its result, where it stays in the transcript beside the repetition.
+- After three identical runs of a batch, the next issue of it is refused without
+  running, and the model gets another turn; the refusal tells it to wait inside
+  one command if it is waiting for something to change. Issuing the same batch
+  again after that refusal is refused and ends the run.
+
+A message the user wrote drops the counts as well, since the user may ask for
+the same check on purpose; a model that resumes the same loop afterwards is
+refused again after two more identical runs. Compaction and switching sessions
+reset everything, because the earlier output is no longer in view.
+
+Only byte-identical repetition is recognised: a loop that changes an argument,
+or adds a call whose output changes every turn, is bounded only by the step
+limit.
+
+The setting is read on every turn, so a config reload takes effect without a
+restart. With a StepCode JSON config the same switch lives under
+`tools.repeatCallGuard`.
+
 ### Subagents
 
 The `[subagent]` table controls subagent concurrency and background lanes:

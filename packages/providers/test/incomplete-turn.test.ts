@@ -105,4 +105,26 @@ describe("assistantTerminalFailure", () => {
 	it("reports nothing for a completed turn", () => {
 		expect(assistantTerminalFailure(assistant([{ type: "text" as const, text: "done" }], "stop"))).toBeUndefined();
 	});
+
+	it("reports a turn that hit the output limit with nothing to act on", () => {
+		const message = assistant([{ type: "thinking" as const, thinking: "reasoning" }], "length");
+		expect(assistantTerminalFailure(message)).toEqual({
+			kind: "incomplete",
+			message: INCOMPLETE_TURN_MESSAGES.truncated_without_output,
+			incompleteReason: "truncated_without_output",
+		});
+		// The provider's own stop reason is a fact and is left alone.
+		expect(message.stopReason).toBe("length");
+	});
+
+	it("does not report a truncated turn that produced something", () => {
+		expect(
+			assistantTerminalFailure(assistant([{ type: "text" as const, text: "partial answer" }], "length")),
+		).toBeUndefined();
+		expect(
+			assistantTerminalFailure(
+				assistant([{ type: "toolCall" as const, id: "c1", name: "read", arguments: {} }], "length"),
+			),
+		).toBeUndefined();
+	});
 });

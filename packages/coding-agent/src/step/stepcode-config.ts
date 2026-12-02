@@ -365,6 +365,7 @@ function readStepCodeSettings(root: JsonObject, report?: (error: Error) => void)
 	const fullAccessAcknowledged = readBoolean(approval?.fullAccessAcknowledged);
 	const feedback = asObject(root.feedback);
 	const feedbackEnabled = readBoolean(feedback?.enabled);
+	const repeatToolCallGuard = readBoolean(asObject(root.tools)?.repeatCallGuard);
 	const subagent = asObject(root.subagent);
 	const subagentBackground = readBoolean(subagent?.background);
 	const subagentTimeout = subagent?.backgroundTimeoutSeconds;
@@ -384,6 +385,7 @@ function readStepCodeSettings(root: JsonObject, report?: (error: Error) => void)
 		...(autoResume !== undefined ? { autoResume } : {}),
 		...(fullAccessAcknowledged !== undefined ? { fullAccessAcknowledged } : {}),
 		...(feedbackEnabled !== undefined ? { feedbackEnabled } : {}),
+		...(repeatToolCallGuard !== undefined ? { repeatToolCallGuard } : {}),
 		...(subagentBackground !== undefined ? { subagentBackground } : {}),
 		...(isValidSubagentBackgroundTimeout(subagentTimeout)
 			? { subagentBackgroundTimeoutSeconds: subagentTimeout }
@@ -403,6 +405,7 @@ function writeStepCodeSettings(root: Record<string, unknown>, patch: Partial<Ste
 	writeOptionalField(approval, "autoResume", patch, "autoResume");
 	writeOptionalField(approval, "fullAccessAcknowledged", patch, "fullAccessAcknowledged");
 	tools.approval = approval;
+	writeOptionalField(tools, "repeatCallGuard", patch, "repeatToolCallGuard");
 	root.tools = tools;
 	if (Object.hasOwn(patch, "feedbackEnabled")) {
 		const feedback = asMutableObject(root.feedback) ?? {};

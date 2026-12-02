@@ -11,7 +11,10 @@
  */
 
 export {
+	ASSISTANT_TEXT_CAP_FLOOR_CHARS,
+	assistantTextCapFor,
 	type ContextProjectionMode,
+	capOversizedAssistantText,
 	cutTextWithSalientLines,
 	estimateProjectionTokens,
 	PROJECTION_CUT_MARKER_PREFIX,

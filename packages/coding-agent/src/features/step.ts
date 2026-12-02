@@ -39,6 +39,7 @@ import { type StepTelemetryReporter, trackStepTelemetry } from "../step/telemetr
 import type { TraceHeaderPolicy } from "../step/telemetry-contract.ts";
 import { getThenRunCommand } from "../step/then-run.ts";
 import { applyStepTraceHeaders } from "../step/trace-headers.ts";
+import { createRepeatToolCallGuard } from "./repeat-tool-call.ts";
 import { isPlanExtensionMounted, planModeToolCallDecision } from "./step-plan.ts";
 import {
 	fetchStepModelEfforts,
@@ -300,9 +301,16 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
 			},
 		});
 
+		const repeatGuard = createRepeatToolCallGuard(pi, {
+			enabled: () => options.stepSettings?.()?.getStepSettings().repeatToolCallGuard ?? true,
+		});
+
 		pi.on("session_start", (_event, ctx) => {
 			const generation = ++permissionSessionGeneration;
 			fullAccessAcknowledged = false;
+			// A repeat is judged against output the model can still see; a new or
+			// switched session cannot see the previous one's.
+			repeatGuard.reset();
 			// The status line reports this session's background commands. Re-subscribe on every
 			// start because a replaced session gets a new id; the previous subscription is dropped in
 			// `session_shutdown`.
@@ -393,6 +401,10 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
 		});
 
 		pi.on("tool_call", async (event, ctx) => {
+			// A call refused as a repeat is decided before plan mode and approval, so
+			// the user is never asked to approve work that will not run.
+			const repeatDecision = repeatGuard.decide(event.toolCallId);
+			if (repeatDecision) return repeatDecision;
 			if (
 				getThenRunCommand(event.toolName, event.input) !== undefined &&
 				!pi.getActiveTools().includes("run_command")
