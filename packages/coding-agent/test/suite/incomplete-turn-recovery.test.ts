@@ -29,6 +29,37 @@ describe("incomplete assistant turn recovery", () => {
 		while (harnesses.length > 0) harnesses.pop()?.cleanup();
 	});
 
+	it("ends the run when the output limit was reached with nothing to act on", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		harness.setResponses([
+			() => {
+				// The incident's shape: the whole output budget was spent, so this is
+				// a max-output stop rather than the context-pressure kind compaction owns.
+				const message = fauxAssistantMessage(
+					[fauxThinking("A very long chain of reasoning that never reaches an answer.")],
+					{ stopReason: "length" },
+				);
+				message.usage.output = harness.models[0].maxTokens;
+				message.usage.totalTokens = message.usage.output;
+				return message;
+			},
+		]);
+
+		await harness.session.prompt("Do the work.");
+
+		// No recovery prompt: replaying the turn would resend what filled the budget.
+		expect(recoveryEntries(harness)).toHaveLength(0);
+		expect(settledFailures(harness)).toMatchObject([{ kind: "incomplete_turn", reason: "truncated_without_output" }]);
+		// The classification lands on the message that gets persisted, even though
+		// overflow recovery may later drop it from the working context.
+		const persisted = harness
+			.eventsOfType("message_end")
+			.map((event) => event.message)
+			.filter((message): message is AssistantMessage => message.role === "assistant");
+		expect(persisted[0]?.incomplete).toBe("truncated_without_output");
+	});
+
 	it("preserves a thinking-only turn and retries with a recovery message", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);

@@ -34,6 +34,10 @@ const RECOVERY_PROMPTS: Record<IncompleteTurnReason, string> = {
 		"If work remains, call the appropriate tool now; otherwise finish with a clear answer for me.",
 		"Do not put tool calls or commands inside reasoning only.",
 	].join("\n"),
+	// Terminal, so this prompt is never sent; every reason carries one so the map
+	// stays exhaustive.
+	truncated_without_output:
+		"[Step runtime recovery] The last turn reached its output limit before producing an answer or a tool call.",
 };
 
 export interface IncompleteTurnRecoveryOptions {

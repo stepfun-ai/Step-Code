@@ -7,12 +7,14 @@ import type { AssistantMessage } from "../types.ts";
  * a normal stop while offering neither will end a run with nothing visible and
  * no work done, which reads as the task stopping early.
  */
-export type IncompleteTurnReason = "missing_tool_call" | "no_visible_output";
+export type IncompleteTurnReason = "missing_tool_call" | "no_visible_output" | "truncated_without_output";
 
 /** Neutral, user-facing description of each reason. */
 export const INCOMPLETE_TURN_MESSAGES: Record<IncompleteTurnReason, string> = {
 	no_visible_output: "The model returned no visible answer or executable tool call.",
 	missing_tool_call: "The model ended a tool-use turn without an executable tool call.",
+	truncated_without_output:
+		"The model reached its output token limit before producing an answer or a tool call. The work was not done.",
 };
 
 type ContentBlocks = AssistantMessage["content"];
@@ -65,6 +67,20 @@ export function isIncompleteAssistantTurn(message: AssistantMessage): boolean {
 	return classifyIncompleteAssistantTurn(message) !== undefined;
 }
 
+/**
+ * Whether a turn hit the output limit without producing anything actionable.
+ *
+ * Compaction cannot repair this: the model spent its whole output budget, so
+ * there is no text or tool call to act on and no context pressure to relieve.
+ * Replaying the turn would resend whatever filled that budget — which is how a
+ * degenerate reply becomes the input that produces the next one.
+ */
+export function isTruncatedWithoutOutput(message: AssistantMessage): boolean {
+	if (message.stopReason !== "length") return false;
+	const content = contentBlocks(message);
+	return !hasVisibleText(content) && !content.some((block) => block.type === "toolCall");
+}
+
 /** Why a run may treat this assistant message as its terminal failure. */
 export interface AssistantTerminalFailure {
 	kind: "error" | "aborted" | "incomplete";
@@ -86,6 +102,13 @@ export function assistantTerminalFailure(message: AssistantMessage): AssistantTe
 	}
 	if (message.stopReason === "aborted") {
 		return { kind: "aborted", message: message.errorMessage || "The model request was cancelled." };
+	}
+	if (isTruncatedWithoutOutput(message)) {
+		return {
+			kind: "incomplete",
+			message: INCOMPLETE_TURN_MESSAGES.truncated_without_output,
+			incompleteReason: "truncated_without_output",
+		};
 	}
 	const reason = classifyIncompleteAssistantTurn(message);
 	if (reason) return { kind: "incomplete", message: INCOMPLETE_TURN_MESSAGES[reason], incompleteReason: reason };

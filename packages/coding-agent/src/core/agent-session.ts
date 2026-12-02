@@ -33,6 +33,7 @@ import {
 	INCOMPLETE_TURN_MESSAGES,
 	type IncompleteTurnReason,
 	isIncompleteAssistantTurn,
+	isTruncatedWithoutOutput,
 } from "@step-harness/providers";
 import type {
 	AssistantMessage,
@@ -1636,9 +1637,24 @@ export class AgentSession {
 	 */
 	private _classifyAssistantTurn(message: AssistantMessage): void {
 		const reason = classifyIncompleteAssistantTurn(message);
+		// A turn that hit the output limit with nothing actionable is terminal: no
+		// recovery prompt can help, and replaying it would resend whatever filled
+		// the budget. Classify it so the persisted message says what happened.
+		const truncated = reason === undefined && isTruncatedWithoutOutput(message);
 		// Always describe the message that is persisted, even when this host owns
 		// completion: `incomplete` is a property of the turn, not of our policy.
-		message.incomplete = reason;
+		message.incomplete = reason ?? (truncated ? "truncated_without_output" : undefined);
+		if (truncated) {
+			recordIncompleteTurn(message, "truncated_without_output", {
+				streak: this._incompleteTurnStreak + 1,
+				maxAttempts: INCOMPLETE_TURN_RECOVERY_ATTEMPTS,
+			});
+			this._recordIncompleteRunFailure(
+				"truncated_without_output",
+				`${INCOMPLETE_TURN_MESSAGES.truncated_without_output} Raise the model's max output, or ask for the work in smaller pieces.`,
+			);
+			return;
+		}
 		if (!reason) {
 			// Only real progress refills the budget and resolves the run. An error, an
 			// abort, or a truncated turn also fails to classify as incomplete, but
