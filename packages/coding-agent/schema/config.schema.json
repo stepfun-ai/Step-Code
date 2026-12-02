@@ -1119,6 +1119,10 @@
 			"type": "boolean",
 			"description": "Allow the feedback submission flow (default true)."
 		},
+		"repeatToolCallGuard": {
+			"type": "boolean",
+			"description": "Notice and stop repeated identical tool calls (default true)."
+		},
 		"subagentBackground": {
 			"type": "boolean",
 			"description": "Flat form of `[subagent] background`."
@@ -1478,6 +1482,10 @@
 					},
 					"additionalProperties": false,
 					"description": "Approval tier overrides."
+				},
+				"repeat_call_guard": {
+					"type": "boolean",
+					"description": "Notice and stop repeated identical tool calls (default true)."
 				}
 			},
 			"additionalProperties": false,

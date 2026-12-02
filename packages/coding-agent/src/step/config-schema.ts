@@ -258,6 +258,9 @@ const StepProductProperties = {
 	autopilot: Type.Optional(Type.Boolean({ description: "Accepted for older files; prefer `autoResume`." })),
 	fullAccessAcknowledged: Type.Optional(Type.Boolean({ description: "Recorded Full Access risk acknowledgment." })),
 	feedbackEnabled: Type.Optional(Type.Boolean({ description: "Allow the feedback submission flow (default true)." })),
+	repeatToolCallGuard: Type.Optional(
+		Type.Boolean({ description: "Notice and stop repeated identical tool calls (default true)." }),
+	),
 	subagentBackground: Type.Optional(Type.Boolean({ description: "Flat form of `[subagent] background`." })),
 	subagentBackgroundTimeoutSeconds: Type.Optional(
 		Type.Integer({
@@ -272,7 +275,12 @@ const StepProductProperties = {
 	approval: Type.Optional(ApprovalTableSchema),
 	tools: Type.Optional(
 		Type.Object(
-			{ approval: Type.Optional(ApprovalTableSchema) },
+			{
+				approval: Type.Optional(ApprovalTableSchema),
+				repeat_call_guard: Type.Optional(
+					Type.Boolean({ description: "Notice and stop repeated identical tool calls (default true)." }),
+				),
+			},
 			{ additionalProperties: false, description: "Tool policy tables." },
 		),
 	),

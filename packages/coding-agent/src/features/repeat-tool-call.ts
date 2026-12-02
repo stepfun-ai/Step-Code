@@ -24,8 +24,29 @@ const MUTATING_TOOL_NAMES = new Set(["write", "edit", "write_file", "edit_file"]
 export const REPEAT_REMINDER_LIMIT = 3;
 export const REPEAT_STOP_LIMIT = 10;
 
+/**
+ * Period detection for a loop that alternates instead of repeating one call.
+ *
+ * `ABAB` and `ABCABC` never extend a same-call streak, so the limit above cannot
+ * see them. They are still a loop: the same few calls, in the same order, with
+ * identical arguments each time.
+ *
+ * The shorter period bound is what separates a loop from ordinary work. An
+ * `edit` that changes something and a `test` that checks it is `ABCB` — keyed by
+ * arguments, the second edit differs from the first — so a real edit/test cycle
+ * does not match. Only a cycle reissuing the exact same calls does, and even then
+ * it is reported rather than stopped: a repeat cycle can be a legitimate retry
+ * loop over external state, and a notice is cheap where a stop is not.
+ */
+export const CYCLE_MIN_PERIOD = 2;
+export const CYCLE_MAX_PERIOD = 4;
+/** Full periods that must repeat before the cycle is reported. */
+export const CYCLE_REPEATS = 3;
+
 /** Unfinished calls kept for pairing; a run that never settles one must not grow the map. */
 export const MAX_TRACKED_CALLS = 64;
+/** Successful calls kept for cycle detection: enough for the longest reported period. */
+const CYCLE_HISTORY_SIZE = CYCLE_MAX_PERIOD * CYCLE_REPEATS + CYCLE_MAX_PERIOD;
 
 /**
  * Canonical JSON, so key order cannot make one call look different from itself.
@@ -81,15 +102,68 @@ function stopReason(toolName: string, count: number): string {
 }
 
 /**
+ * The shortest period that repeats at the end of `history`, if any.
+ *
+ * "Repeats" means the last `period * CYCLE_REPEATS` entries are the same
+ * `period` entries over and over, compared by call identity. A tail of one
+ * distinct call is left to the same-call streak, which owns that case and has a
+ * stronger response, so `AAAAAA` is never reported as an `ABAB`-shaped cycle.
+ */
+export function detectCycle(history: readonly string[]): { period: number } | undefined {
+	for (let period = CYCLE_MIN_PERIOD; period <= CYCLE_MAX_PERIOD; period++) {
+		const span = period * CYCLE_REPEATS;
+		if (history.length < span) continue;
+		const tail = history.slice(history.length - span);
+		// One distinct call repeating is a streak, not a cycle; the streak path
+		// reports it with wording and a stop limit that fit it.
+		if (new Set(tail).size < 2) continue;
+		let repeats = true;
+		for (let index = period; index < span; index++) {
+			if (tail[index] !== tail[index - period]) {
+				repeats = false;
+				break;
+			}
+		}
+		if (repeats) return { period };
+	}
+	return undefined;
+}
+
+function cycleNoticeContent(period: number, toolNames: readonly string[]): string {
+	const sequence = toolNames.join(" -> ");
+	return (
+		`[Step runtime notice] The last ${period * CYCLE_REPEATS} calls were the same ${period} calls repeating in the same order ` +
+		`with exactly the same arguments: ${sequence}. Repeating the cycle cannot produce new information. ` +
+		"Change what you pass to at least one of them, or stop and report what is blocking you."
+	);
+}
+
+/**
  * Notice a model that keeps issuing the same call, and stop an unrecoverable loop.
  *
- * The signal is deliberately exact: tool name plus canonical arguments. That is
- * a fact about the request the client sent, not a guess about how repetitive the
- * wording looks, so no ordinary answer can trip it. The notice joins at most one
+ * Two shapes are recognised, and the response differs by how unusual each is:
+ * - One call repeating (`AAAA`) is almost certainly stuck, so it is reported at
+ *   three and stopped at ten.
+ * - A short cycle of distinct calls (`ABAB`, `ABCABC`) can be legitimate work, so
+ *   it is only reported — never stopped — once it has repeated three times.
+ *
+ * Both signals are exact: tool name plus canonical arguments. That is a fact
+ * about the request the client sent, not a guess about how repetitive the wording
+ * looks, so no ordinary answer can trip either. The notice joins at most one
  * request per turn — repeating it would cost prompt space without adding
- * information — and only a run that keeps going is stopped.
+ * information.
  */
-export function registerRepeatToolCallNotice(pi: ExtensionAPI): void {
+export interface RepeatToolCallOptions {
+	/**
+	 * Read once per call so a settings change takes effect without a new session.
+	 * Defaults to enabled.
+	 */
+	enabled?: () => boolean;
+}
+
+export function registerRepeatToolCallNotice(pi: ExtensionAPI, options: RepeatToolCallOptions = {}): void {
+	const enabled = (): boolean => options.enabled?.() ?? true;
+
 	/**
 	 * Every started call's arguments, keyed by id until its result lands. Started
 	 * calls include ones a policy later blocks, and the arguments here are the
@@ -98,6 +172,8 @@ export function registerRepeatToolCallNotice(pi: ExtensionAPI): void {
 	const issued = new Map<string, { toolName: string; key: string }>();
 	/** Consecutive identical *successful* calls. */
 	let streak: { key: string; count: number } = { key: "", count: 0 };
+	/** Recent successful calls, for spotting a cycle that a streak cannot see. */
+	let history: string[] = [];
 	/** A notice waiting for the next request; consumed once to keep prompts small. */
 	let pending: CustomMessage | undefined;
 	/** The current turn already spent its one notice. */
@@ -105,8 +181,15 @@ export function registerRepeatToolCallNotice(pi: ExtensionAPI): void {
 
 	const resetStreak = (): void => {
 		streak = { key: "", count: 0 };
+		history = [];
 		pending = undefined;
 		noticeSentThisTurn = false;
+	};
+
+	const queueNotice = (message: CustomMessage): void => {
+		if (noticeSentThisTurn) return;
+		noticeSentThisTurn = true;
+		pending = message;
 	};
 
 	const remember = (toolCallId: string, toolName: string, args: unknown): void => {
@@ -120,10 +203,12 @@ export function registerRepeatToolCallNotice(pi: ExtensionAPI): void {
 	};
 
 	pi.on("tool_execution_start", (event) => {
+		if (!enabled()) return;
 		remember(event.toolCallId, event.toolName, event.args);
 	});
 
 	pi.on("tool_call", (event) => {
+		if (!enabled()) return;
 		// The start event normally arrived first; a host that dispatches the policy
 		// hook first still gets a decision from the arguments themselves.
 		const call = issued.get(event.toolCallId) ?? {
@@ -136,26 +221,48 @@ export function registerRepeatToolCallNotice(pi: ExtensionAPI): void {
 	});
 
 	pi.on("tool_execution_end", (event) => {
+		if (!enabled()) return;
 		const call = issued.get(event.toolCallId);
 		issued.delete(event.toolCallId);
 		if (!call) return;
 		// A call that never ran, or that failed, cannot be repeated work: the next
-		// identical call is the model trying again after an error.
+		// identical call is the model trying again after an error. A failure also
+		// breaks any cycle: the same calls returning different results is progress.
 		if (event.executed === false || event.isError) {
 			streak = { key: "", count: 0 };
+			history = [];
 			return;
 		}
+
 		streak = call.key === streak.key ? { key: call.key, count: streak.count + 1 } : { key: call.key, count: 1 };
-		if (streak.count !== REPEAT_REMINDER_LIMIT || noticeSentThisTurn) return;
-		noticeSentThisTurn = true;
-		pending = {
+		// Every successful call joins the cycle history before either check runs, so
+		// an entry that also spends the streak's notice is not a gap in the sequence.
+		history.push(call.key);
+		if (history.length > CYCLE_HISTORY_SIZE) history = history.slice(history.length - CYCLE_HISTORY_SIZE);
+
+		if (streak.count === REPEAT_REMINDER_LIMIT) {
+			queueNotice({
+				role: "custom",
+				customType: REPEAT_TOOL_CALL_NOTICE,
+				content: noticeContent(call.toolName, streak.count),
+				display: false,
+				details: { toolName: call.toolName, count: streak.count },
+				timestamp: Date.now(),
+			});
+			return;
+		}
+
+		const cycle = detectCycle(history);
+		if (!cycle) return;
+		const toolNames = history.slice(history.length - cycle.period).map((key) => key.slice(0, key.indexOf("\u0000")));
+		queueNotice({
 			role: "custom",
 			customType: REPEAT_TOOL_CALL_NOTICE,
-			content: noticeContent(call.toolName, streak.count),
+			content: cycleNoticeContent(cycle.period, toolNames),
 			display: false,
-			details: { toolName: call.toolName, count: streak.count },
+			details: { period: cycle.period, toolNames },
 			timestamp: Date.now(),
-		};
+		});
 	});
 
 	pi.on("context", (event) => {

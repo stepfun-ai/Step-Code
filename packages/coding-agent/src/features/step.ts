@@ -554,7 +554,9 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
 		});
 
 		// Observe settled calls; blocking stays with the policies registered above.
-		registerRepeatToolCallNotice(pi);
+		registerRepeatToolCallNotice(pi, {
+			enabled: () => options.stepSettings?.()?.getStepSettings().repeatToolCallGuard ?? true,
+		});
 	};
 }
 

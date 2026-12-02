@@ -162,6 +162,37 @@ Step screens pass the Step agent directory; generic TUI callers default to the
 system temporary directory. Rendering equivalence tests select the uncached
 renderer through a test-process argument.
 
+### Repeated tool calls
+
+A run that keeps issuing the same tool call is noticed, and a run that keeps
+going is stopped:
+
+```toml
+[tools]
+repeat_call_guard = true   # default; false turns both the notice and the stop off
+```
+
+Two shapes are recognised, and both compare the **tool name and the complete
+arguments** — two calls with different arguments are never treated as a repeat,
+so ordinary work is not interrupted:
+
+- One call repeating (`read a.ts` four times in a row) is reported at the third
+  consecutive success and stopped at the tenth.
+- A short cycle of distinct calls repeating in the same order (`ABAB`,
+  `ABCABC`) is reported once it has repeated three times. It is never stopped: a
+  cycle can be a legitimate retry loop over external state, and an `edit` that
+  changes something followed by a `test` keyed by different arguments does not
+  match.
+
+At most one notice joins a request, so a stuck run cannot spend prompt space
+repeating it. A call that failed or never ran resets the count — a retry after an
+error is not a repetition — and a new user message starts a new count. The
+notice is a hidden request-only message and never enters the transcript.
+
+The setting is read on every call, so a config reload takes effect without a
+restart. With a StepCode JSON config the same switch lives under
+`tools.repeatCallGuard`.
+
 ### Subagents
 
 The `[subagent]` table controls subagent concurrency and background lanes:

@@ -49,6 +49,11 @@ export interface StepSettings {
 	fullAccessAcknowledged?: boolean;
 	/** Enables the user feedback submission flow. Defaults to enabled. */
 	feedbackEnabled?: boolean;
+	/**
+	 * `[tools] repeat_call_guard`: notice a run that keeps issuing the same tool
+	 * call, and stop it once the repeat is unrecoverable. Defaults to enabled.
+	 */
+	repeatToolCallGuard?: boolean;
 	/** `[subagent] background`: `false` runs `run_in_background` subagent calls in the foreground. */
 	subagentBackground?: boolean;
 	/** `[subagent] background_timeout_seconds`: default per-turn wall-clock limit of a background lane. */
@@ -260,6 +265,10 @@ function normalizeSettings(value: JsonObject, resetLegacy = true): StepSettings 
 			break;
 		}
 	}
+	const repeatToolCallGuard = [value.repeatToolCallGuard, asObject(value.tools)?.repeat_call_guard].find(
+		(candidate): candidate is boolean => typeof candidate === "boolean",
+	);
+	if (repeatToolCallGuard !== undefined) result.repeatToolCallGuard = repeatToolCallGuard;
 	const subagent = asObject(value.subagent);
 	const subagentBackground = [value.subagentBackground, subagent?.background].find(
 		(candidate): candidate is boolean => typeof candidate === "boolean",
@@ -310,6 +319,7 @@ export const STEP_SETTING_ALIASES: Record<keyof StepSettings, readonly string[]>
 	autoResume: ["autopilot"],
 	fullAccessAcknowledged: [],
 	feedbackEnabled: [],
+	repeatToolCallGuard: [],
 	subagentBackground: [],
 	subagentBackgroundTimeoutSeconds: [],
 	subagentMaxConcurrency: [],
@@ -342,6 +352,7 @@ export const STEP_SETTING_NESTED_ALIASES: Record<keyof StepSettings, readonly (r
 		["tools", "approval", "fullAccessAcknowledged"],
 	],
 	feedbackEnabled: [["feedback", "enabled"]],
+	repeatToolCallGuard: [["tools", "repeat_call_guard"]],
 	subagentBackground: [["subagent", "background"]],
 	subagentBackgroundTimeoutSeconds: [["subagent", "background_timeout_seconds"]],
 	subagentMaxConcurrency: [["subagent", "max_concurrency"]],
@@ -392,6 +403,9 @@ function validatePatch(settings: Partial<StepSettings>): Partial<StepSettings> {
 	}
 	if (settings.feedbackEnabled !== undefined && typeof settings.feedbackEnabled !== "boolean") {
 		throw new Error(`Invalid Step feedbackEnabled setting: ${String(settings.feedbackEnabled)}`);
+	}
+	if (settings.repeatToolCallGuard !== undefined && typeof settings.repeatToolCallGuard !== "boolean") {
+		throw new Error(`Invalid Step repeatToolCallGuard setting: ${String(settings.repeatToolCallGuard)}`);
 	}
 	if (settings.subagentBackground !== undefined && typeof settings.subagentBackground !== "boolean") {
 		throw new Error(`Invalid Step subagentBackground setting: ${String(settings.subagentBackground)}`);
