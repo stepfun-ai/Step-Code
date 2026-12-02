@@ -122,3 +122,49 @@ export function parseStreamingJson<T = Record<string, unknown>>(partialJson: str
 		}
 	}
 }
+
+/** The arguments of a finished tool call, or why they could not be read. */
+export interface FinalToolArguments {
+	/** Never a guess: empty when the arguments did not arrive whole. */
+	arguments: Record<string, unknown>;
+	/** Set when the finished arguments could not be read as a JSON object. */
+	error?: string;
+}
+
+/**
+ * Read the arguments of a finished tool call.
+ *
+ * `parseStreamingJson` exists for previews: it fills in whatever the model has
+ * written so far, so a UI can render a call before it is complete. That is the
+ * wrong input for execution. A finished call either delivered all of its
+ * arguments or the stream ended inside them, and a salvaged object turns the
+ * second case into a call the model never asked for — a truncated write of
+ * unknown length looks exactly like a deliberate one.
+ *
+ * `repairJson` still runs: escaping a raw control character or an invalid escape
+ * restores the encoding the model meant without inventing structure, so a call
+ * that only has that flaw still runs. Anything that needs structure filled in is
+ * reported instead.
+ */
+export function parseFinalToolArguments(raw: string | undefined): FinalToolArguments {
+	// A tool with no parameters legitimately sends nothing, and a stream that died
+	// before the first byte of a large argument looks the same here. Both settle to
+	// `{}`: the first is what the tool asked for, and the second cannot run because
+	// the required fields a real call would have are missing.
+	if (raw === undefined || raw.trim() === "") return { arguments: {} };
+
+	let parsed: unknown;
+	try {
+		parsed = parseJsonWithRepair<unknown>(raw);
+	} catch (error) {
+		const detail = error instanceof SyntaxError ? `: ${error.message}` : "";
+		return { arguments: {}, error: `could not be read as JSON (${raw.length} characters)${detail}` };
+	}
+
+	if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+		const received = parsed === null ? "null" : Array.isArray(parsed) ? "an array" : typeof parsed;
+		return { arguments: {}, error: `expected a JSON object, received ${received}` };
+	}
+
+	return { arguments: parsed as Record<string, unknown> };
+}

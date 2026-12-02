@@ -103,4 +103,39 @@ describe("openai responses partialJson cleanup", () => {
 		expect(toolCallEnd.toolCall).toBe(persistedToolCall);
 		expect("partialJson" in toolCallEnd.toolCall).toBe(false);
 	});
+
+	async function runResponses(
+		events: AsyncIterable<ResponseStreamEvent>,
+	): Promise<AssistantMessage["content"][number] | undefined> {
+		const model: Model<"openai-responses"> = {
+			id: "gpt-5-mini",
+			name: "GPT-5 Mini",
+			api: "openai-responses",
+			provider: "openai",
+			baseUrl: "https://api.openai.com/v1",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 400000,
+			maxTokens: 128000,
+		};
+		const output = createOutput(model);
+		await processResponsesStream(events, output, new AssistantMessageEventStream(), model);
+		return output.content.find((block) => block.type === "toolCall");
+	}
+
+	it("marks a tool call whose done arguments were cut off", async () => {
+		const truncated = `{"path":"report.md","content":"${"x".repeat(4000)}`;
+		const call = await runResponses(createFunctionCallEvents(truncated));
+		if (call?.type !== "toolCall") throw new Error("Expected toolCall block");
+		expect(call.argumentsError).toBeDefined();
+		expect(call.arguments).toEqual({});
+	});
+
+	it("keeps a tool call whose done arguments arrived whole", async () => {
+		const call = await runResponses(createFunctionCallEvents('{"path":"README.md","content":"updated"}'));
+		if (call?.type !== "toolCall") throw new Error("Expected toolCall block");
+		expect(call.argumentsError).toBeUndefined();
+		expect(call.arguments).toEqual({ path: "README.md", content: "updated" });
+	});
 });

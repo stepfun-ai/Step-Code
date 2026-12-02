@@ -40,7 +40,7 @@ import { classifyProviderError } from "../utils/error-kind.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { shortHash } from "../utils/hash.ts";
 import { headersToRecord } from "../utils/headers.ts";
-import { parseStreamingJson } from "../utils/json-parse.ts";
+import { parseFinalToolArguments, parseStreamingJson } from "../utils/json-parse.ts";
 import { getPiUserAgent } from "../utils/pi-user-agent.ts";
 import { providerRetryAfterMs, retryProviderRequest } from "../utils/provider-retry.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
@@ -432,6 +432,10 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 					});
 				} else if (block.type === "toolCall") {
 					if (block.customInput) {
+						// Grammar-constrained input is free text with no JSON structure to
+						// close, so a cut-off stream cannot be told from a short one here:
+						// a shell command cut at `ls -l` is still a valid command. The tool
+						// that consumes it owns any completeness check.
 						const delta = appendCustomToolCallInput(block, getCustomToolCallInput(block), true);
 						if (delta !== undefined) {
 							stream.push({
@@ -442,7 +446,9 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 							});
 						}
 					} else {
-						block.arguments = parseStreamingJson(block.partialArgs);
+						const parsed = parseFinalToolArguments(block.partialArgs);
+						block.arguments = parsed.arguments;
+						if (parsed.error !== undefined) block.argumentsError = parsed.error;
 					}
 					// Finalize in-place and strip the scratch buffers so replay only
 					// carries parsed arguments.

@@ -575,7 +575,8 @@ for await (const event of s) {
   }
 
   if (event.type === 'toolcall_end') {
-    // Here toolCall.arguments is complete (but not yet validated)
+    // Here toolCall.arguments is complete — or {} with `argumentsError` set
+    // when the provider never finished sending it. Validate before executing.
     const toolCall = event.toolCall;
     console.log(`Tool completed: ${toolCall.name}`, toolCall.arguments);
   }
@@ -590,6 +591,12 @@ for await (const event of s) {
 - Nested objects may be partially populated
 - At minimum, `arguments` will be an empty object `{}`, never `undefined`
 - The Google provider does not support function call streaming. Instead, you will receive a single `toolcall_delta` event with the full arguments.
+
+**Partial parsing is for previews, not for execution.** `toolcall_end` reports the
+arguments the provider finished sending. When the stream ended mid-argument, or a
+tool block never closed, `arguments` is `{}` and `argumentsError` says why. Execute
+a call only after `validateToolCall` / `validateToolArguments` accepts it: both
+refuse a call that carries `argumentsError`.
 
 ### Validating Tool Arguments
 
@@ -640,7 +647,7 @@ All streaming events emitted during assistant message generation:
 | `thinking_end` | Thinking block complete | `content`: Full thinking, `contentIndex`: Position |
 | `toolcall_start` | Tool call begins | `contentIndex`: Position in content array |
 | `toolcall_delta` | Tool arguments streaming | `delta`: JSON chunk, `partial.content[contentIndex].arguments`: Partial parsed args |
-| `toolcall_end` | Tool call complete | `toolCall`: Complete validated tool call with `id`, `name`, `arguments` |
+| `toolcall_end` | Tool call complete | `toolCall`: Tool call with `id`, `name`, `arguments` (empty with `argumentsError` when the provider did not finish sending them) |
 | `done` | Stream complete | `reason`: Stop reason ("stop", "length", "toolUse"), `message`: Final assistant message |
 | `error` | Error occurred | `reason`: Error type ("error" or "aborted"), `error`: AssistantMessage with partial content |
 

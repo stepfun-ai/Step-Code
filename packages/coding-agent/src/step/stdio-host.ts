@@ -1553,6 +1553,9 @@ function projectContent(content: unknown): unknown[] {
 	if (!Array.isArray(content)) return [{ type: "text", text: String(content ?? "") }];
 	return content.map((block) => {
 		const item = asRecord(block);
+		// The wire shape carries the model's call, not a verdict on it: a call whose
+		// arguments never arrived is already reported to the model as a tool error
+		// and is never handed to this host to execute, so `input` alone is enough.
 		if (item.type === "toolCall")
 			return { type: "tool_use", id: item.id, name: item.name, input: item.arguments ?? {} };
 		if (item.type === "thinking") return { type: "thinking", thinking: item.thinking ?? item.text ?? "" };

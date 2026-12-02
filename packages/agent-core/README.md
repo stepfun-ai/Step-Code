@@ -134,8 +134,7 @@ Tool timing and outcomes:
 
 - `tool_execution_start` and `tool_execution_end` carry `at`, the epoch milliseconds when the loop emitted them. `tool_execution_start` fires before approval and argument validation, so it marks when a call was queued, not when it ran.
 - `onToolExecutionStarted({ assistantMessage, toolCall, at })` (on `AgentOptions`, `AgentLoopConfig`, or the `Agent` instance) is called immediately before a tool's `execute`. It is not called for calls that never run. In parallel mode it fires per call when execution actually begins, after the whole batch was prepared. It is synchronous and best-effort; a throw is ignored.
-- `tool_execution_end.executed` is `false` when the call never ran, and `notExecuted` says why: `{ kind: "blocked", by }` when `beforeToolCall` returned `block: true` (`by` is the hook's optional `blockedBy` code) or threw (`by: "hook_error"`); `{ kind: "not_run", reason }` with `tool_not_found`, `invalid_arguments`, `output_truncated`, `skipped_after_stop`, or `aborted_before_start`.
-
+- `tool_execution_end.executed` is `false` when the call never ran, and `notExecuted` says why: `{ kind: "blocked", by }` when `beforeToolCall` returned `block: true` (`by` is the hook's optional `blockedBy` code) or threw (`by: "hook_error"`); `{ kind: "not_run", reason }` with `tool_not_found`, `invalid_arguments`, `output_truncated`, `skipped_after_stop`, or `aborted_before_start`. `invalid_arguments` covers both a schema mismatch and a call whose arguments the provider never finished sending (`ToolCall.argumentsError`); `output_truncated` is a different fact — the whole assistant message hit the output token limit, so its calls are failed as a batch even when each one parses.
 `transformToolResult` is an optional final content-only transform on `AgentOptions`
 and `AgentLoopConfig`. It runs before terminal tool events and result messages for
 all outcomes, including validation failures, denied calls and rejected truncated

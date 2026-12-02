@@ -490,10 +490,13 @@ function interruptedResponse(
 
 /**
  * Fail all tool calls from an assistant message that was truncated by the
- * output token limit. Streamed tool-call arguments are finalized with a
- * best-effort JSON salvage parser, so a truncated message can yield tool calls
- * whose arguments parse and validate but are silently incomplete. None of them
- * are safe to execute; report each as an error so the model can re-issue them.
+ * output token limit. A `length` stop says the model was cut off somewhere in
+ * this message, so a call can be complete while the reasoning that would have
+ * corrected it never arrived. A call whose arguments could not be parsed is
+ * refused separately, per call, by `validateToolArguments`.
+ *
+ * None of them are safe to execute; report each as an error so the model can
+ * re-issue them.
  */
 async function failToolCallsFromTruncatedMessage(
 	toolCalls: AgentToolCall[],

@@ -32,7 +32,7 @@ import { splitDeferredTools } from "../utils/deferred-tools.ts";
 import { classifyProviderError, ProviderStreamError } from "../utils/error-kind.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { headersToRecord } from "../utils/headers.ts";
-import { parseJsonWithRepair, parseStreamingJson } from "../utils/json-parse.ts";
+import { parseFinalToolArguments, parseJsonWithRepair, parseStreamingJson } from "../utils/json-parse.ts";
 import { getPiUserAgent } from "../utils/pi-user-agent.ts";
 import { providerRetryAfterMs, retryProviderRequest } from "../utils/provider-retry.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
@@ -667,7 +667,14 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 								partial: output,
 							});
 						} else if (block.type === "toolCall") {
-							block.arguments = parseStreamingJson(block.partialJson);
+							// Some gateways send the whole `input` on content_block_start and
+							// no deltas. `partialJson` is then empty, and the block already
+							// carries the complete value the provider sent.
+							if (block.partialJson !== "") {
+								const parsed = parseFinalToolArguments(block.partialJson);
+								block.arguments = parsed.arguments;
+								if (parsed.error !== undefined) block.argumentsError = parsed.error;
+							}
 							// Finalize in-place and strip the scratch buffer so replay only
 							// carries parsed arguments.
 							delete (block as { partialJson?: string }).partialJson;
@@ -728,6 +735,22 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 			}
 			if (output.stopReason === "aborted" || output.stopReason === "error") {
 				throw new Error(output.errorMessage || "An unknown error occurred");
+			}
+
+			// Finalizing a tool call drops its scratch buffer, so a surviving buffer
+			// means no `content_block_stop` arrived for it. Some gateways stop after
+			// `message_delta`, and then `arguments` still holds the last streamed
+			// preview: the call must not run on a value the model never finished.
+			for (const block of output.content) {
+				if (block.type !== "toolCall") continue;
+				const scratch = (block as { partialJson?: string }).partialJson;
+				if (scratch === undefined) continue;
+				delete (block as { partialJson?: string }).partialJson;
+				// No deltas at all means the block never received arguments in the
+				// stream, so whatever `content_block_start` supplied is what it has.
+				if (scratch === "") continue;
+				block.arguments = {};
+				block.argumentsError = `the stream ended before the arguments were complete (${scratch.length} characters)`;
 			}
 
 			stream.push({ type: "done", reason: output.stopReason, message: output });

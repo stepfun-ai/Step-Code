@@ -316,6 +316,15 @@ export interface ToolCall {
 	thoughtSignature?: string; // Google-specific: opaque signature for reusing thought context
 	/** OpenAI Responses namespace for calls to dynamically loaded or namespaced tools. */
 	namespace?: string;
+	/**
+	 * Why the provider's finished arguments could not be read as JSON.
+	 *
+	 * Streamed deltas are parsed speculatively so a UI can preview them, but a
+	 * finished call must carry what the model actually sent. When the stream ends
+	 * mid-argument the call is kept with empty `arguments` and this reason;
+	 * `validateToolArguments` refuses such a call instead of running it.
+	 */
+	argumentsError?: string;
 }
 
 export interface Usage {
