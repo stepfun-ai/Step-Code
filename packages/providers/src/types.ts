@@ -6,6 +6,7 @@ import type { AssistantMessageDiagnostic } from "./utils/diagnostics.ts";
 import type { ProviderErrorKind } from "./utils/error-kind.ts";
 import type { AssistantMessageEventStream } from "./utils/event-stream.ts";
 import type { IncompleteTurnReason } from "./utils/incomplete-turn.ts";
+import type { UserAgentClient } from "./utils/pi-user-agent.ts";
 
 export type { AssistantMessageEventStream } from "./utils/event-stream.ts";
 
@@ -114,6 +115,13 @@ export interface ProviderRequestOptions<TModel = Model<Api>> {
 	 * proxy variables.
 	 */
 	env?: ProviderEnv;
+	/**
+	 * Product identity appended to the provider `User-Agent` as `name/version`, so
+	 * the receiving side can attribute a request to the client that sent it.
+	 * A composition root sets it once for every request it dispatches; an invalid
+	 * half drops the client token instead of rewriting it.
+	 */
+	userAgent?: UserAgentClient;
 	/**
 	 * Optional callback for inspecting or replacing provider payloads before sending.
 	 * Return undefined to keep the payload unchanged.

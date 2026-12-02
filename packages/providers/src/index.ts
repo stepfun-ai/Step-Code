@@ -45,6 +45,7 @@ export * from "./utils/event-stream.ts";
 export * from "./utils/incomplete-turn.ts";
 export * from "./utils/json-parse.ts";
 export * from "./utils/overflow.ts";
+export { getPiUserAgent, type UserAgentClient } from "./utils/pi-user-agent.ts";
 export * from "./utils/retry.ts";
 export * from "./utils/stream-watchdog.ts";
 export { contentText } from "./utils/text.ts";

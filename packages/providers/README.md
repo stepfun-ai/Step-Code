@@ -333,6 +333,20 @@ Both overloads resolve credentials, refresh expired OAuth when necessary, and ma
 
 `getAuth()`, `checkAuth()`, `getAvailable()`, login, and logout accept optional caller cancellation through their existing options or interaction objects and remain unbounded when no signal is supplied. Provider `login`, `ApiKeyAuth.check`, `ApiKeyAuth.resolve`, and `OAuthAuth.refresh` implementations always receive a concrete signal and must honor it for blocking work.
 
+### Identifying the Client
+
+Every request sends the `stepcode (platform release; arch)` runtime token in `User-Agent`. A composition root also names the product that sends the request, so provider logs can attribute traffic to a client release instead of only a runtime:
+
+```typescript
+const models = createModels({
+  userAgent: { name: "stepcode-cli", version: "1.4.2" },
+});
+// User-Agent: stepcode (darwin 25.1.0; arm64) stepcode-cli/1.4.2
+models.streamSimple(model, context, { userAgent: { name: "my-host", version: "0.3.0" } });
+```
+
+`createModels({ userAgent })` covers every request the collection dispatches; a per-request `userAgent` overrides it. Each half must be an RFC 9110 product token; an invalid half drops the client token and leaves the runtime token untouched. `getPiUserAgent(client?)` renders the same value for callers that own the header themselves.
+
 ### Transforming Request Headers
 
 `Models.stream()`, `complete()`, `streamSimple()`, and `completeSimple()` accept a Models-only `transformHeaders` option. It runs once after provider auth, `model.headers`, and explicit `options.headers` have been merged, but before provider dispatch:

@@ -58,6 +58,18 @@ version embedded by the release build, or `STEPCODE_VERSION_OVERRIDE` when set.
 Source runs report the fallback development version. The server reads the two
 headers together, so each product's minimum version is configured separately.
 
+Every model request appends the same pair to the provider `User-Agent`:
+
+```text
+stepcode (darwin 25.1.0; arm64) stepcode-cli/1.4.2
+```
+
+The first token stays the runtime identity; `stepcode-cli/1.4.2` is the client
+product and release, so a provider-side log can tell a stale desktop build from
+a current CLI without reading Step's own headers. The model collection sets the
+identity once at construction, so every request path — session turns,
+compaction, and other `completeSimple()` callers — reports it.
+
 Set `STEP_PROVIDER`, `STEP_MODEL`, `STEP_API_KEY`, or the provider endpoint
 variables to override the defaults. The Step launcher also disables upstream
 release and install checks so the product does not contact those services.
