@@ -60,6 +60,7 @@ const LIVE_FRAME_INTERVAL_MS = 100;
 export interface StepSubagentTaskInput {
 	agent: string;
 	task: string;
+	description?: string;
 	cwd?: string;
 	/** Canonical `provider/model` the child must run on, or undefined to inherit. */
 	model?: string;
@@ -86,7 +87,9 @@ function resultRecord(
 	agent: string,
 	task: string,
 	result: StepSubagentRunResult,
-	extra: Partial<Pick<StepSubagentResultRecord, "agentSource" | "step" | "worktreePath" | "worktreeBranch">> = {},
+	extra: Partial<
+		Pick<StepSubagentResultRecord, "agentSource" | "step" | "worktreePath" | "worktreeBranch" | "description">
+	> = {},
 ): StepSubagentResultRecord {
 	const status = statusForResult(result);
 	return {
@@ -101,11 +104,12 @@ function resultRecord(
 	};
 }
 
-function makeEmptyResult(agent: string, task: string): StepSubagentResultRecord {
+function makeEmptyResult(agent: string, task: string, description?: string): StepSubagentResultRecord {
 	return {
 		agent,
 		agentSource: "unknown",
 		task,
+		...(description === undefined ? {} : { description }),
 		status: "queued",
 		exitCode: -1,
 		messages: [],
@@ -195,6 +199,7 @@ function makeFailureResult(
 	task: string,
 	message: string,
 	source: StepAgentConfig["source"] | "unknown" = "unknown",
+	description?: string,
 ): StepSubagentResultRecord {
 	return resultRecord(
 		agent,
@@ -207,7 +212,7 @@ function makeFailureResult(
 			stopReason: "error",
 			errorMessage: message,
 		},
-		{ agentSource: source },
+		{ agentSource: source, description },
 	);
 }
 
@@ -222,6 +227,7 @@ function taskFromParams(params: SubagentParams): StepSubagentTaskInput | undefin
 	return {
 		agent,
 		task,
+		description: params.description?.trim() || undefined,
 		cwd: params.cwd,
 		// A route named on the call rides with its task, so single and batch modes
 		// carry it the same way and one code path reads it back.
@@ -236,6 +242,7 @@ function normalizeTaskInput(task: StepDelegatedTaskItem): StepSubagentTaskInput 
 	return {
 		agent: task.agent,
 		task: task.task,
+		description: task.description?.trim() || undefined,
 		cwd: task.cwd,
 		// Without this a route named inside `tasks`/`chain` never reaches the child,
 		// and the delegation silently falls back to the parent model.
@@ -464,7 +471,7 @@ export async function runPreparedSubagent(
 	const parallel = mode === "parallel" ? tasks : undefined;
 	const chain = mode === "chain" ? tasks : undefined;
 
-	const records = tasks.map((task) => makeEmptyResult(task.agent, task.task));
+	const records = tasks.map((task) => makeEmptyResult(task.agent, task.task, task.description));
 	let lastFrameAt = 0;
 	let pendingFrame: ReturnType<typeof setTimeout> | undefined;
 	const execution = laneRuntime ? "background" : "blocking";
@@ -545,6 +552,8 @@ export async function runPreparedSubagent(
 				task.agent,
 				task.task,
 				`Unknown agent: "${task.agent}". Available agents: ${formatStepAgentCatalog(discovery.agents)}`,
+				"unknown",
+				task.description,
 			);
 			records[index] = failed;
 			emit(mode);
@@ -577,7 +586,7 @@ export async function runPreparedSubagent(
 						stopReason: "aborted",
 						errorMessage: error instanceof Error ? error.message : String(error),
 					},
-					{ agentSource: agent.source },
+					{ agentSource: agent.source, description: task.description },
 				);
 				records[index] = aborted;
 				emit(mode);
@@ -643,6 +652,7 @@ export async function runPreparedSubagent(
 				retainCompletedResponses(partial);
 				records[index] = resultRecord(agent.name, task.task, withSession(partial), {
 					agentSource: agent.source,
+					description: task.description,
 					worktreePath: worktree?.path,
 					worktreeBranch: worktree?.branch,
 				});
@@ -681,6 +691,7 @@ export async function runPreparedSubagent(
 			retainCompletedResponses(child);
 			const completed = resultRecord(agent.name, task.task, withSession(child), {
 				agentSource: agent.source,
+				description: task.description,
 				worktreePath: worktree?.path,
 				worktreeBranch: worktree?.branch,
 			});
@@ -695,7 +706,7 @@ export async function runPreparedSubagent(
 			if (worktree && task.retainWorktree === false) await worktree.cleanup().catch(() => undefined);
 			const message = error instanceof Error ? error.message : String(error);
 			const failed = {
-				...makeFailureResult(agent.name, task.task, message, agent.source),
+				...makeFailureResult(agent.name, task.task, message, agent.source, task.description),
 				sessionId,
 			};
 			records[index] = failed;
