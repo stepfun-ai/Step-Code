@@ -22,6 +22,9 @@ export const ELECTRON_NODE_MODE_VARIABLE = "ELECTRON_RUN_AS_NODE";
 
 const SELECTOR = ELECTRON_NODE_MODE_VARIABLE.toUpperCase();
 
+/** Node's own option channel; Electron rejects most entries of it in a packaged application. */
+const NODE_OPTIONS_VARIABLE = "NODE_OPTIONS";
+
 /**
  * True when this process is running on Electron's runtime, so `process.execPath`
  * is an application binary that only understands a script when the selector is
@@ -53,9 +56,19 @@ export function childEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJ
 /**
  * `source` with the Node-mode selector set, for a child that must run as Node
  * rather than as an application: our own Electron binary running a script.
+ *
+ * `NODE_OPTIONS` is dropped as well. Electron documents that most of its options
+ * are unsupported in a packaged application, and it only filters them when the
+ * process is started by an unrelated application: our own binary starting our own
+ * binary inherits them. A stale `--require` or `--inspect` there then stops the
+ * child before it runs anything, which reads as a subagent that never starts.
  */
 export function nodeModeEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-	return { ...childEnvironment(source), [ELECTRON_NODE_MODE_VARIABLE]: "1" };
+	const environment: NodeJS.ProcessEnv = {};
+	for (const [name, value] of Object.entries(childEnvironment(source))) {
+		if (name.toUpperCase() !== NODE_OPTIONS_VARIABLE) environment[name] = value;
+	}
+	return { ...environment, [ELECTRON_NODE_MODE_VARIABLE]: "1" };
 }
 
 /**

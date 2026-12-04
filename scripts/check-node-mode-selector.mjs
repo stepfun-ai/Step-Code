@@ -19,11 +19,16 @@
 //      `rundll32`) must pass an explicit environment. The launcher forwards it to
 //      whatever it opens, which is where the editor bug came from.
 //
-// It is NOT a universal child-environment boundary: any other spawn still inherits
-// the parent environment, and a new one can leak a runtime variable this gate does
-// not know about. Closing that completely means every spawn taking an explicit
-// environment through one wrapper; that is a separate change. This file does not
-// claim to do it.
+// It reads source as text, so it is deliberately a gate and not a proof. It is NOT a
+// universal child-environment boundary: any other spawn still inherits the parent
+// environment, and a new one can leak a runtime variable this gate does not know about.
+//
+// Known holes, none of which can hide the regression this gate exists for (a launch
+// site naming the selector, or an obvious spawn of our binary / a launcher / a computed
+// command): a module reached through `import("node:child_process")` and called as
+// `mod.spawn(...)`, and any wrapper that takes the command and options from its caller
+// and spawns with no options. Closing them needs every spawn to take an explicit
+// environment through one wrapper — a separate change. This file does not claim to do it.
 //
 // A comment may mention the name to explain the rule; only code lines count.
 // Test files are out of scope: they assert on the name on purpose.
@@ -73,7 +78,8 @@ const LAUNCHERS = new Set(["open", "xdg-open", "explorer.exe", "rundll32", "cmd.
  */
 const DYNAMIC_COMMAND_ALLOWED = new Set(["packages/tui/src/autocomplete.ts"]);
 
-const SPAWN_CALL = /\b(?:spawn|spawnSync|execFile|execFileSync)\s*\(/g;
+// A method that shares a name (`repository.fork()`, `store.exec()`) is not a process spawn.
+const SPAWN_CALL = /(?<![.\w$])(?:spawn|spawnSync|execFile|execFileSync|execSync|fork)\s*\(/g;
 
 const SOURCE_ROOTS = ["packages", "apps", "scripts"];
 
@@ -113,6 +119,13 @@ export function maskNonCode(text) {
 	// `template` entries resume template-text scanning after their interpolation closes.
 	const stack = [{ kind: "code", brace: 0 }];
 	let index = 0;
+	/** Whether a `/` at this point starts a regex literal rather than a division. */
+	const startsRegex = (at) => {
+		let back = at - 1;
+		while (back >= 0 && /\s/.test(text[back])) back--;
+		if (back < 0) return true;
+		return /[({[,;:=!&|?+\-*%<>~^]/.test(text[back]);
+	};
 	while (index < text.length) {
 		const state = stack[stack.length - 1];
 		const char = text[index];
@@ -130,6 +143,24 @@ export function maskNonCode(text) {
 				const stop = end === -1 ? text.length : end + 2;
 				blank(index, stop);
 				index = stop;
+				continue;
+			}
+			if (char === "/" && startsRegex(index)) {
+				// A regex literal, not a comment: skip to its end so a `//` inside a character
+				// class cannot be mistaken for a line comment and mask real code after it.
+				let cursor = index + 1;
+				let inClass = false;
+				while (cursor < text.length) {
+					if (text[cursor] === "\\") {
+						cursor += 2;
+						continue;
+					}
+					if (text[cursor] === "[") inClass = true;
+					else if (text[cursor] === "]") inClass = false;
+					else if (text[cursor] === "/" && !inClass) break;
+					cursor++;
+				}
+				index = cursor + 1;
 				continue;
 			}
 			if (char === '"' || char === "'") {
@@ -200,9 +231,48 @@ function callArguments(masked, open) {
 	return null;
 }
 
-/** Whether the options object of a call names an environment, in either spelling (`env: x` or `{ env }`). */
+/**
+ * Whether the call's own options object supplies an environment.
+ *
+ * Only a property of the argument that directly carries the options counts, so a
+ * nested object (`spawn(c, a, { nested: { env } })`) and an explicit non-value
+ * (`env: undefined`) are not mistaken for one — both would leave the child with
+ * the inherited environment.
+ */
 function passesEnvironment(maskedCall) {
-	return /\benv\s*:/.test(maskedCall) || /\benv\s*[,}]/.test(maskedCall);
+	let depth = 0;
+	for (let i = 0; i < maskedCall.length; i++) {
+		const char = maskedCall[i];
+		if (char === "{" || char === "(" || char === "[") depth++;
+		else if (char === "}" || char === ")" || char === "]") depth--;
+		else if (depth === 1 && /[A-Za-z_$]/.test(char) && (i === 0 || !/[\w$.]/.test(maskedCall[i - 1]))) {
+			const rest = maskedCall.slice(i);
+			const named = /^env\s*:\s*/.exec(rest);
+			if (named) {
+				const value = rest.slice(named[0].length);
+				return !/^(?:undefined\b|void\s+0\b)/.test(value);
+			}
+			// `{ env }` shorthand.
+			if (/^env\s*[,}]/.test(rest)) return true;
+		}
+	}
+	return false;
+}
+
+// A spawn-family name used as a value instead of being called directly; that form hides the
+// call from the checks above (`const run = spawn; run(...)`, `execFile.call(...)`).
+const SPAWN_NAME = /(?<![.\w$])(?:spawn|spawnSync|execFile|execFileSync|execSync)(?![\w$])/g;
+
+/**
+ * Whether one non-call use of a spawn-family name is a declaration or a type reference
+ * rather than a value passed around (`const spawn = nodeSpawn`, `typeof spawn`,
+ * `spawn as nodeSpawn`).
+ */
+function isLocalDeclaration(line, nameStart) {
+	const before = line.slice(0, nameStart).trimEnd();
+	if (/\bas$/.test(before)) return true;
+	if (/\btypeof$/.test(before)) return true;
+	return /^(?:export\s+)?(?:const|let|var)$/.test(before);
 }
 
 /** The bare name of a first argument that is a string literal, or null. */
@@ -232,10 +302,29 @@ export function analyzeFile(repoRelPath, text) {
 	// 2/3/4. Spawns whose environment decides whether the child can start at all.
 	if (!isRuntimeSource(path)) return violations;
 	const masked = maskNonCode(text);
+
+	// 5. A spawn-family name carried around as a value (`const run = spawn`, `execFile.call`)
+	// hides the call from the checks below.
+	masked.split("\n").forEach((line, index) => {
+		for (const match of line.matchAll(SPAWN_NAME)) {
+			const start = match.index ?? 0;
+			const after = line.slice(start + match[0].length).trimStart();
+			// Called directly, an import/destructuring member, or an alias: none of these hide a call.
+			if (after === "" || /^[(,})]/.test(after) || after.startsWith("as ")) continue;
+			if (isLocalDeclaration(line, start)) continue;
+			violations.push(
+				`${path}:${index + 1}: uses '${match[0]}' as a value — call it directly so this gate can see the child's environment`,
+			);
+		}
+	});
 	for (const match of masked.matchAll(SPAWN_CALL)) {
 		const open = (match.index ?? 0) + match[0].length - 1;
 		const range = callArguments(masked, open);
 		if (!range) continue;
+		// A declaration or method definition (`async fork(...): Promise<…>`, `fork(...) {`),
+		// not a call.
+		const after = masked.slice(range.end + 1).trimStart();
+		if (after.startsWith(":") || after.startsWith("{")) continue;
 		const maskedCall = masked.slice(range.start, range.end);
 		const originalCall = text.slice(range.start, range.end);
 		if (passesEnvironment(maskedCall)) continue;
@@ -276,7 +365,7 @@ function collectSourceFiles(absoluteDir) {
 			const full = join(dir, entry.name);
 			if (entry.isDirectory()) {
 				if (entry.name !== "node_modules" && entry.name !== "dist" && entry.name !== "release") walk(full);
-			} else if (/\.[cm]?ts$|\.mjs$/.test(entry.name)) {
+			} else if (/\.[cm]?(?:ts|js)x?$/.test(entry.name) && !entry.name.endsWith(".d.ts")) {
 				files.push(full);
 			}
 		}
@@ -367,6 +456,20 @@ function runSelfTest() {
 	expectViolation("packages/coding-agent/src/features/subagent/rpc-adapter.ts", "spawn(process.execPath, args, { stdio: 'pipe' });");
 	// violation — a launcher without an environment forwards the parent's
 	expectViolation("apps/web/src/open-folder.ts", 'spawn("open", [file], { stdio: "ignore", detached: true });');
+	// violation — `env: undefined` leaves the child with the inherited environment
+	expectViolation("apps/cli/src/ui/external-editor.ts", 'const child = spawn(editor, args, { env: undefined, stdio: "inherit" });');
+	expectViolation("apps/cli/src/ui/external-editor.ts", 'const child = spawn(editor, args, { env: void 0, stdio: "inherit" });');
+	// violation — an environment nested inside another property is not the call's own
+	expectViolation("apps/cli/src/ui/external-editor.ts", 'const child = spawn(editor, args, { nested: { env: childEnvironment() } });');
+	// violation — our own binary behind execSync, and through fork
+	expectViolation("packages/coding-agent/src/core/exec.ts", "execSync(`'$NODE' -e x`);");
+	expectViolation("packages/coding-agent/src/core/exec.ts", "fork(modulePath);");
+	// clean — a typed declaration or method definition is not a call
+	expectClean("packages/agent-core/src/harness/session/types.ts", "fork(source: TMetadata, options: ForkOptions): Promise<Session<TMetadata>>;");
+	expectClean("packages/agent-core/src/harness/session/jsonl/repo.ts", "async fork(source, options) {");
+	// clean — a `/` regex literal containing `//` must not mask the code after it
+	expectClean("apps/web/src/open-folder.ts", 'const r = /[//]/; run("open", [file], { env: childEnvironment() });');
+	expectViolation("apps/web/src/open-folder.ts", 'const r = /[//]/; spawn("open", [file], { stdio: "ignore" });');
 	// violation — the two reported leaks: a computed command with no environment
 	expectViolation("apps/cli/src/ui/external-editor.ts", 'const child = spawn(editor, [...editorArgs, filePath], { stdio: "inherit" });');
 	expectViolation("packages/coding-agent/src/core/exec.ts", 'const proc = spawn(command, args, { cwd, shell: false });');

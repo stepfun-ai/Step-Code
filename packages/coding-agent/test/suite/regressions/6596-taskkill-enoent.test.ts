@@ -45,7 +45,12 @@ describe("issue #6596 taskkill spawn failures", () => {
 		expect(spawnMock).toHaveBeenCalledWith(
 			join("C:\\CustomWindows", "System32", "taskkill.exe"),
 			["/F", "/T", "/PID", "1234"],
-			{ detached: true, stdio: "ignore", windowsHide: true },
+			// The environment is spelled out so the child never inherits the host's launch mode.
+			{ env: expect.any(Object), detached: true, stdio: "ignore", windowsHide: true },
+		);
+		const options = spawnMock.mock.calls[0]?.[2] as { env?: NodeJS.ProcessEnv } | undefined;
+		expect(Object.keys(options?.env ?? {}).filter((name) => name.toUpperCase() === "ELECTRON_RUN_AS_NODE")).toEqual(
+			[],
 		);
 		expect(() => child.emit("error", new Error("spawn taskkill ENOENT"))).not.toThrow();
 	});

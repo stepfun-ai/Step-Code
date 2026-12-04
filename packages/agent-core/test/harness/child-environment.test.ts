@@ -31,6 +31,17 @@ describe("child-environment", () => {
 		expect(nodeModeEnvironment({ PATH: "/bin" })).toEqual({ PATH: "/bin", [ELECTRON_NODE_MODE_VARIABLE]: "1" });
 	});
 
+	it("drops NODE_OPTIONS for an Electron-mode child", () => {
+		// Electron rejects most NODE_OPTIONS in a packaged app, but only filters them when an
+		// unrelated process started it; our own binary starting our own binary inherits them and
+		// a stale --require stops the child before it runs.
+		expect(nodeModeEnvironment({ PATH: "/bin", NODE_OPTIONS: "--require=/gone.cjs" })).toEqual({
+			PATH: "/bin",
+			[ELECTRON_NODE_MODE_VARIABLE]: "1",
+		});
+		expect(nodeModeEnvironment({ node_options: "--inspect" })).toEqual({ [ELECTRON_NODE_MODE_VARIABLE]: "1" });
+	});
+
 	it("drops a stale spelling instead of keeping both", () => {
 		expect(nodeModeEnvironment({ electron_run_as_node: "1" })).toEqual({ [ELECTRON_NODE_MODE_VARIABLE]: "1" });
 	});

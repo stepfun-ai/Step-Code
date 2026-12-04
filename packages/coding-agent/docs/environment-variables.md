@@ -23,8 +23,12 @@ For headless plan storage outside a Git worktree, path resolution, and saved
 session behavior, see [plan file storage](../../../docs/step-configuration.md#plan-file-storage).
 
 The CLI sets `AI_AGENT=step`. Child processes inherit this process marker and the
-ordinary shell environment. Shell tools do not inject session IDs, transcript
-paths, model IDs, or reasoning levels into command environments.
+ordinary shell environment, except for the host's own launch mode: a process started
+as Electron's Node (`ELECTRON_RUN_AS_NODE`) never passes that selector on. A child
+starts from `childEnvironment()`, and only the ones that are our own Electron binary
+running a script ask for Node mode with `nodeModeEnvironment()`. Shell tools do not
+inject session IDs, transcript paths, model IDs, or reasoning levels into command
+environments.
 
 Custom shell tools can adjust the environment through `spawnHook`:
 
