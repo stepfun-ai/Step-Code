@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { childEnvironment } from "@step-harness/agent-core";
 
 /**
  * Open a URL or file in the platform browser/default handler.
@@ -17,7 +18,9 @@ export function openBrowser(target: string): void {
 
 	// Browser launch is best-effort; callers still display the URL.
 	try {
-		spawn(cmd, args, { stdio: "ignore", detached: true })
+		// The launcher hands its environment to the browser it starts, which may itself be an
+		// Electron application: our own launch mode must not turn it into a Node process.
+		spawn(cmd, args, { stdio: "ignore", detached: true, env: childEnvironment() })
 			.on("error", () => {})
 			.unref();
 	} catch {

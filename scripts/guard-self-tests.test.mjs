@@ -24,6 +24,7 @@ const guardsWithSelfTest = [
 	"check-metadata-not-in-dispatch.mjs",
 	"check-no-secret-leak.mjs",
 	"check-legacy-scope-prefix.mjs",
+	"check-node-mode-selector.mjs",
 	"check-no-observability.mjs",
 	"check-public-boundary.mjs",
 ];

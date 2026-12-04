@@ -1,0 +1,51 @@
+import { describe, expect, it } from "vitest";
+import {
+	childEnvironment,
+	ELECTRON_NODE_MODE_VARIABLE,
+	isElectronNodeHost,
+	nodeModeEnvironment,
+	stripNodeModeSelector,
+} from "../../src/harness/env/child-environment.ts";
+
+const versions = (electron?: string): NodeJS.ProcessVersions =>
+	({ ...process.versions, ...(electron === undefined ? {} : { electron }) }) as NodeJS.ProcessVersions;
+
+describe("child-environment", () => {
+	it("removes the host's Node-mode selector, keeping every other entry", () => {
+		const source = { PATH: "/bin", HOME: "/home/me", ELECTRON_RUN_AS_NODE: "1" };
+		expect(childEnvironment(source)).toEqual({ PATH: "/bin", HOME: "/home/me" });
+	});
+
+	it("matches the selector case-insensitively, as Windows does", () => {
+		// A lower-case spelling would survive a plain `delete env.ELECTRON_RUN_AS_NODE`.
+		expect(childEnvironment({ electron_run_as_node: "1", PATH: "/bin" })).toEqual({ PATH: "/bin" });
+	});
+
+	it("never mutates its input", () => {
+		const source = { ELECTRON_RUN_AS_NODE: "1" };
+		childEnvironment(source);
+		expect(source.ELECTRON_RUN_AS_NODE).toBe("1");
+	});
+
+	it("adds exactly the selector for a child that must run as Node", () => {
+		expect(nodeModeEnvironment({ PATH: "/bin" })).toEqual({ PATH: "/bin", [ELECTRON_NODE_MODE_VARIABLE]: "1" });
+	});
+
+	it("drops a stale spelling instead of keeping both", () => {
+		expect(nodeModeEnvironment({ electron_run_as_node: "1" })).toEqual({ [ELECTRON_NODE_MODE_VARIABLE]: "1" });
+	});
+
+	it("strips in place and is safe to repeat", () => {
+		const env: NodeJS.ProcessEnv = { PATH: "/bin", ELECTRON_RUN_AS_NODE: "1", electron_run_as_node: "1" };
+		stripNodeModeSelector(env);
+		stripNodeModeSelector(env);
+		expect(env).toEqual({ PATH: "/bin" });
+	});
+
+	it("recognises Electron from the version entry or the inherited flag", () => {
+		expect(isElectronNodeHost(versions("44.7.0"), {})).toBe(true);
+		expect(isElectronNodeHost(versions(), { ELECTRON_RUN_AS_NODE: "1" })).toBe(true);
+		expect(isElectronNodeHost(versions(), { ELECTRON_RUN_AS_NODE: "0" })).toBe(false);
+		expect(isElectronNodeHost(versions(), {})).toBe(false);
+	});
+});

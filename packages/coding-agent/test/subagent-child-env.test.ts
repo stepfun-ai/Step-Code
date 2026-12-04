@@ -265,3 +265,30 @@ test("the wall-clock limit ends a turn even while the child keeps streaming", as
 		process.argv[1] = originalArgv1;
 	}
 }, 20_000);
+
+// A child must not inherit the host's own launch mode. Desktop runs the host as
+// Electron's Node, and that flag then reaches everything the child spawns — a
+// shell, an editor — where it is wrong. The one exception is the child that *is*
+// our Electron binary running a script, which only starts at all with the flag.
+test("a child starts from a clean environment, and only our own binary asks for Node mode", () => {
+	const stubElectron = (version: string | undefined): void => {
+		const versions = process.versions as unknown as Record<string, string | undefined>;
+		if (version === undefined) delete versions.electron;
+		else versions.electron = version;
+	};
+	const original = process.versions.electron;
+	vi.stubEnv("ELECTRON_RUN_AS_NODE", "1");
+	try {
+		stubElectron(undefined);
+		// A host that inherited the flag cleans it out: a plain Node child never gets it.
+		expect(buildSubagentChildEnv(runInput()).ELECTRON_RUN_AS_NODE).toBeUndefined();
+
+		stubElectron("44.7.0");
+		// The `step` binary case: someone else's executable, so no flag either.
+		expect(buildSubagentChildEnv(runInput(), { command: "step" }).ELECTRON_RUN_AS_NODE).toBeUndefined();
+		// The Electron case: our own executable needs it, or it starts as an application.
+		expect(buildSubagentChildEnv(runInput(), { command: process.execPath }).ELECTRON_RUN_AS_NODE).toBe("1");
+	} finally {
+		stubElectron(original);
+	}
+});

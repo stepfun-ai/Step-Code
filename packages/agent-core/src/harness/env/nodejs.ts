@@ -30,6 +30,7 @@ import {
 	type ShellExecOptions,
 	toError,
 } from "../types.ts";
+import { childEnvironment } from "./child-environment.ts";
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const MAX_TIMEOUT_SECONDS = MAX_TIMEOUT_MS / 1000;
@@ -244,7 +245,8 @@ function getShellEnv(
 ): NodeJS.ProcessEnv {
 	if (!inheritEnv) return { ...extraEnv };
 	return {
-		...process.env,
+		// A model tool runs the user's commands, not ours: the host's launch mode is not its business.
+		...childEnvironment(),
 		...baseEnv,
 		...extraEnv,
 	};
