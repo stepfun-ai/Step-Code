@@ -4,6 +4,7 @@ import { access, cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, wr
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
+import { childEnvironment } from "@step-harness/agent-core";
 import lockfile from "proper-lockfile";
 import type { ExtensionUIContext } from "../core/extensions/types.ts";
 import { spawnProcess, waitForChildProcess } from "../utils/child-process.ts";
@@ -566,7 +567,12 @@ async function findFile(root: string, fileName: string): Promise<string | undefi
 
 async function verifyBinary(binaryPath: string, expectedVersion: string): Promise<{ ok: boolean; message: string }> {
 	const result = await new Promise<{ code: number | null; stderr: string; stdout: string }>((resolve, reject) => {
-		const child = spawn(binaryPath, ["--version"], { stdio: ["ignore", "pipe", "pipe"] });
+		// Our own binary: a replaced install must be probed as an application, never as Node mode
+		// inherited from whoever started this process.
+		const child = spawn(binaryPath, ["--version"], {
+			stdio: ["ignore", "pipe", "pipe"],
+			env: childEnvironment(),
+		});
 		let stdout = "";
 		let stderr = "";
 		child.stdout?.on("data", (chunk) => {

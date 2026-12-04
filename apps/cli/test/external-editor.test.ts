@@ -12,6 +12,7 @@ interface EditorCapture {
 	content: string;
 	entries: string[];
 	directoryMode: number;
+	nodeModeSelector: string | null;
 }
 
 async function runExternalEditor(fixtureFlag?: "--fail" | "--empty"): Promise<{
@@ -51,6 +52,20 @@ describe("editInExternalEditor", () => {
 			expect(capture.directoryMode & 0o077).toBe(0);
 		}
 		expect(existsSync(directory)).toBe(false);
+	});
+
+	it("starts the editor without the host's Electron Node mode", async () => {
+		// The editor may itself be an Electron application (VS Code and friends). Inheriting the
+		// selector makes it start as Node, find no script and exit, so the file never opens.
+		const previous = process.env.ELECTRON_RUN_AS_NODE;
+		process.env.ELECTRON_RUN_AS_NODE = "1";
+		try {
+			const { capture } = await runExternalEditor();
+			expect(capture.nodeModeSelector).toBeNull();
+		} finally {
+			if (previous === undefined) delete process.env.ELECTRON_RUN_AS_NODE;
+			else process.env.ELECTRON_RUN_AS_NODE = previous;
+		}
 	});
 
 	it("keeps the original content when the editor exits unsuccessfully", async () => {

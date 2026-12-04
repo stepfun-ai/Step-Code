@@ -23,18 +23,22 @@ export const ELECTRON_NODE_MODE_VARIABLE = "ELECTRON_RUN_AS_NODE";
 const SELECTOR = ELECTRON_NODE_MODE_VARIABLE.toUpperCase();
 
 /**
- * True when this process is Electron running as Node, so `process.execPath` is
- * an application binary that only understands a script when the selector is set.
+ * True when this process is running on Electron's runtime, so `process.execPath`
+ * is an application binary that only understands a script when the selector is
+ * set.
  *
- * The inherited flag is checked as well as `process.versions`: a host already
- * started in Node mode keeps the version entry, but a launcher that re-execs our
- * own binary before that entry is readable (and tests) still needs the answer.
+ * Only the runtime identity counts. A stray `ELECTRON_RUN_AS_NODE=1` in the
+ * environment is not evidence: an ordinary `node`/`step` host that inherited one
+ * (from a hook, an extension, or an outer Electron app) would otherwise be
+ * mistaken for Electron, and its children would be handed a flag that turns a
+ * plain Node process into "an Electron app that starts as Node". That is the very
+ * bug this module removes, so the check must not reintroduce it.
+ *
+ * Electron in Node mode still reports `process.versions.electron`, which is why
+ * this is sufficient as well as necessary.
  */
-export function isElectronNodeHost(
-	versions: NodeJS.ProcessVersions = process.versions,
-	env: NodeJS.ProcessEnv = process.env,
-): boolean {
-	return versions.electron !== undefined || env[ELECTRON_NODE_MODE_VARIABLE] === "1";
+export function isElectronNodeHost(versions: NodeJS.ProcessVersions = process.versions): boolean {
+	return versions.electron !== undefined;
 }
 
 /** `source` without the Node-mode selector, for a child that must not inherit this process's launch mode. */

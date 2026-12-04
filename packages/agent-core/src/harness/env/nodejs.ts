@@ -144,6 +144,7 @@ async function runCommand(
 		let child: ReturnType<typeof spawn>;
 		try {
 			child = spawn(command, args, {
+				env: childEnvironment(),
 				stdio: ["ignore", "pipe", "ignore"],
 				windowsHide: true,
 			});
@@ -259,6 +260,9 @@ function killProcessTree(pid: number): void {
 				join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"),
 				["/F", "/T", "/PID", String(pid)],
 				{
+					// A system tool: the explicit environment keeps this spawn's correctness from
+					// depending on whatever the host happened to inherit.
+					env: childEnvironment(),
 					stdio: "ignore",
 					detached: true,
 					windowsHide: true,

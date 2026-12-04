@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { APP_NAME, stripBom } from "@step-harness/coding-agent";
+import { APP_NAME, childEnvironment, stripBom } from "@step-harness/coding-agent";
 
 export interface ExternalEditorOptions {
 	command: string;
@@ -29,6 +29,10 @@ export async function editInExternalEditor(options: ExternalEditorOptions): Prom
 			const child = spawn(editor, [...editorArgs, filePath], {
 				stdio: "inherit",
 				shell: process.platform === "win32",
+				// The editor is the user's program. Without this, an editor that is itself an Electron
+				// application (VS Code, and every other one) inherits the host's Node mode and starts
+				// as Node instead of as an application, then exits without showing the file.
+				env: childEnvironment(),
 			});
 			child.on("error", () => resolve(null));
 			child.on("close", (code) => resolve(code));

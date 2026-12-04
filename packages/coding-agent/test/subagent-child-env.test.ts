@@ -292,3 +292,20 @@ test("a child starts from a clean environment, and only our own binary asks for 
 		stubElectron(original);
 	}
 });
+
+// The reviewer's probe: a plain Node/step host that merely *inherited* a stray
+// ELECTRON_RUN_AS_NODE must not be mistaken for Electron. If it were, the child it
+// spawns would be handed the flag, and the CLI's own basename check makes this path
+// real (a standalone `step` is not named node/bun, so the invocation is execPath).
+test("a stray inherited selector does not make a plain host add the flag back", () => {
+	const versions = process.versions as unknown as Record<string, string | undefined>;
+	const original = versions.electron;
+	vi.stubEnv("ELECTRON_RUN_AS_NODE", "1");
+	try {
+		delete versions.electron;
+		expect(buildSubagentChildEnv(runInput(), { command: process.execPath }).ELECTRON_RUN_AS_NODE).toBeUndefined();
+	} finally {
+		if (original === undefined) delete versions.electron;
+		else versions.electron = original;
+	}
+});

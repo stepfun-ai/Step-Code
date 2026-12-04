@@ -3,6 +3,7 @@
  */
 
 import { spawn } from "node:child_process";
+import { childEnvironment } from "@step-harness/agent-core";
 import { waitForChildProcess } from "../utils/child-process.ts";
 
 /**
@@ -42,6 +43,10 @@ export async function execCommand(
 			cwd,
 			shell: false,
 			stdio: ["ignore", "pipe", "pipe"],
+			// An extension runs a user's tool here (an editor, an Electron app, a test runner). The
+			// host's own launch mode is not part of that program's contract: inheriting it starts an
+			// Electron tool as Node, which exits before doing anything.
+			env: childEnvironment(),
 		});
 
 		let stdout = "";

@@ -42,10 +42,18 @@ describe("child-environment", () => {
 		expect(env).toEqual({ PATH: "/bin" });
 	});
 
-	it("recognises Electron from the version entry or the inherited flag", () => {
-		expect(isElectronNodeHost(versions("44.7.0"), {})).toBe(true);
-		expect(isElectronNodeHost(versions(), { ELECTRON_RUN_AS_NODE: "1" })).toBe(true);
-		expect(isElectronNodeHost(versions(), { ELECTRON_RUN_AS_NODE: "0" })).toBe(false);
-		expect(isElectronNodeHost(versions(), {})).toBe(false);
+	it("recognises Electron from the runtime, never from a stray inherited flag", () => {
+		expect(isElectronNodeHost(versions("44.7.0"))).toBe(true);
+		// A plain Node/step host that inherited the selector is still plain Node. Treating it as
+		// Electron would hand its children a flag that is wrong for them, which is the bug itself.
+		expect(isElectronNodeHost(versions())).toBe(false);
+		const previous = process.env.ELECTRON_RUN_AS_NODE;
+		process.env.ELECTRON_RUN_AS_NODE = "1";
+		try {
+			expect(isElectronNodeHost()).toBe(false);
+		} finally {
+			if (previous === undefined) delete process.env.ELECTRON_RUN_AS_NODE;
+			else process.env.ELECTRON_RUN_AS_NODE = previous;
+		}
 	});
 });

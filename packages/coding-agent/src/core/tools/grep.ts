@@ -1,6 +1,7 @@
 import { readFile as fsReadFile, stat as fsStat } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import type { AgentTool } from "@step-harness/agent-core";
+import { childEnvironment } from "@step-harness/agent-core";
 import { Text } from "@step-harness/pi-tui";
 import { spawn, spawnSync } from "child_process";
 import { minimatch } from "minimatch";
@@ -236,7 +237,7 @@ function createRipgrepBackend(rgPath: string): SearchBackend {
 				if (params.glob) args.push("--glob", params.glob);
 				args.push("--", params.pattern, params.searchPath);
 
-				const child = spawn(rgPath, args, { stdio: ["ignore", "pipe", "pipe"] });
+				const child = spawn(rgPath, args, { env: childEnvironment(), stdio: ["ignore", "pipe", "pipe"] });
 				const rl = createInterface({ input: child.stdout });
 				let stderr = "";
 				const matches: GrepMatch[] = [];
@@ -382,6 +383,7 @@ function runLinePrefixedSearch(
 		}
 		const child = spawn(command, args, {
 			cwd: options.cwd,
+			env: childEnvironment(),
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 		const rl = createInterface({ input: child.stdout });
