@@ -135,7 +135,11 @@ const CompactionSettingsSchema = Type.Object(
 			}),
 		),
 		keepRecentTokens: Type.Optional(
-			Type.Number({ minimum: 0, description: "Recent tokens kept verbatim by the summary (default 20000)." }),
+			Type.Number({
+				minimum: 0,
+				description:
+					"Recent tokens kept verbatim after compaction (default 20000; when unset, scales up to 12% of context window capped at 80000).",
+			}),
 		),
 		triggerPolicy: Type.Optional(
 			Type.Union([Type.Literal("v2"), Type.Literal("legacy")], {

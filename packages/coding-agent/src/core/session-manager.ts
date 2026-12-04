@@ -20,6 +20,7 @@ import { StringDecoder } from "string_decoder";
 import { APP_NAME, getAgentDir as getDefaultAgentDir, getSessionsDir } from "../config.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
 import { CHILD_SESSION_ORIGIN } from "./child-session.ts";
+import { readSavedRetainedUserMessages } from "./compaction/retained-evidence.ts";
 import {
 	type BashExecutionMessage,
 	type CustomMessage,
@@ -429,7 +430,15 @@ export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage
 		return [createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp)];
 	}
 	if (entry.type === "compaction") {
-		return [createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp)];
+		const retainedUserMessages = entry.fromHook ? undefined : readSavedRetainedUserMessages(entry.details);
+		return [
+			createCompactionSummaryMessage(
+				entry.summary,
+				entry.tokensBefore,
+				entry.timestamp,
+				retainedUserMessages && retainedUserMessages.length > 0 ? retainedUserMessages : undefined,
+			),
+		];
 	}
 	return [];
 }

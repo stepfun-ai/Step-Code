@@ -21,6 +21,41 @@ export const DEFAULT_COMPACTION_SUMMARY_TARGET_TOKENS = 16_000;
 /** Default ceiling for summarization requests. */
 export const DEFAULT_COMPACTION_THINKING_LEVEL: CompactionThinkingLevelSetting = "low";
 
+/** Schema default / floor for `compaction.keepRecentTokens`. */
+export const DEFAULT_COMPACTION_KEEP_RECENT_TOKENS = 20_000;
+
+/**
+ * Share of the context window retained verbatim after compaction when
+ * `compaction.keepRecentTokens` is not explicitly configured.
+ */
+export const DEFAULT_COMPACTION_KEEP_RECENT_RATIO = 0.12;
+
+/** Upper bound for window-scaled automatic `keepRecentTokens`. */
+export const MAX_AUTO_COMPACTION_KEEP_RECENT_TOKENS = 80_000;
+
+/**
+ * Resolve the effective `keepRecentTokens` budget for a compaction.
+ *
+ * Explicit settings are always respected verbatim. When unset, larger context
+ * windows scale retained tail history up to 12% of the window (floored at the
+ * configured default and capped at 80k) so recent tool evidence survives
+ * compaction without being re-read or re-run.
+ */
+export function resolveEffectiveKeepRecentTokens(
+	configured: number,
+	contextWindow: number | undefined,
+	isExplicit: boolean,
+): number {
+	if (isExplicit || !contextWindow || !Number.isFinite(contextWindow) || contextWindow <= 0) {
+		return configured;
+	}
+	const scaled = Math.min(
+		MAX_AUTO_COMPACTION_KEEP_RECENT_TOKENS,
+		Math.floor(contextWindow * DEFAULT_COMPACTION_KEEP_RECENT_RATIO),
+	);
+	return Math.max(configured, scaled);
+}
+
 /**
  * Share of the output cap a summary targets. Reasoning must fit in the rest, so a
  * target above half the cap truncates whenever the model thinks at its default

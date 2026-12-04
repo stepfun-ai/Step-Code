@@ -14,6 +14,12 @@ export interface FileOperations {
 	written: Set<string>;
 	/** Files modified by edit operations. */
 	edited: Set<string>;
+	/**
+	 * Observed read line ranges per file (`"full"` supersedes partial ranges).
+	 * Optional for compatibility with callers that build plain literals instead
+	 * of calling {@link createFileOps}.
+	 */
+	readRanges?: Map<string, Set<string>>;
 }
 
 /** Create an empty file-operation accumulator. */
@@ -22,7 +28,50 @@ export function createFileOps(): FileOperations {
 		read: new Set(),
 		written: new Set(),
 		edited: new Set(),
+		readRanges: new Map(),
 	};
+}
+
+function positiveLineNumber(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value >= 1 ? Math.floor(value) : undefined;
+}
+
+function parseReadRangeLabel(args: Record<string, unknown>): string {
+	const offset = positiveLineNumber(args.offset);
+	const limit = positiveLineNumber(args.limit);
+	const startLine = positiveLineNumber(args.start_line);
+	const endLine = positiveLineNumber(args.end_line);
+
+	if (offset === undefined && limit === undefined && startLine === undefined && endLine === undefined) {
+		return "full";
+	}
+	if (startLine !== undefined || endLine !== undefined) {
+		const start = startLine ?? 1;
+		if (endLine !== undefined) return `lines ${start}-${Math.max(start, endLine)}`;
+		return start <= 1 ? "full" : `lines ${start}+`;
+	}
+	const start = offset ?? 1;
+	if (limit !== undefined) return `lines ${start}-${start + limit - 1}`;
+	return start <= 1 ? "full" : `lines ${start}+`;
+}
+
+function recordReadRange(fileOps: FileOperations, path: string, label: string): void {
+	let rangesMap = fileOps.readRanges;
+	if (!rangesMap) {
+		rangesMap = new Map();
+		fileOps.readRanges = rangesMap;
+	}
+	if (label === "full") {
+		rangesMap.set(path, new Set(["full"]));
+		return;
+	}
+	const existing = rangesMap.get(path);
+	if (existing?.has("full")) return;
+	if (existing) {
+		existing.add(label);
+	} else {
+		rangesMap.set(path, new Set([label]));
+	}
 }
 
 /** Add file operations from assistant tool calls to an accumulator. */
@@ -45,6 +94,7 @@ export function extractFileOpsFromMessage(message: AgentMessage, fileOps: FileOp
 			case "read":
 			case "read_file":
 				fileOps.read.add(path);
+				recordReadRange(fileOps, path, parseReadRangeLabel(args));
 				break;
 			case "write":
 			case "write_file":
@@ -66,11 +116,72 @@ export function computeFileLists(fileOps: FileOperations): { readFiles: string[]
 	return { readFiles: readOnly, modifiedFiles };
 }
 
-/** Format file lists as summary metadata tags. */
-export function formatFileOperations(readFiles: string[], modifiedFiles: string[]): string {
+function compareReadRangeLabels(a: string, b: string): number {
+	const aMatch = /^lines (\d+)/.exec(a);
+	const bMatch = /^lines (\d+)/.exec(b);
+	if (aMatch?.[1] && bMatch?.[1]) {
+		const diff = Number.parseInt(aMatch[1], 10) - Number.parseInt(bMatch[1], 10);
+		if (diff !== 0) return diff;
+	}
+	return a.localeCompare(b);
+}
+
+/**
+ * Compute deterministic partial read-range annotations for read-only files.
+ * Files read in full (or with no tracked range) are omitted so they render bare.
+ */
+export function computeReadFileRanges(fileOps: FileOperations, readFiles: readonly string[]): Record<string, string[]> {
+	const result: Record<string, string[]> = {};
+	const rangesMap = fileOps.readRanges;
+	if (!rangesMap) return result;
+
+	for (const path of readFiles) {
+		const ranges = rangesMap.get(path);
+		if (!ranges || ranges.size === 0 || ranges.has("full")) continue;
+		const partial = [...ranges].filter((label) => label !== "full").sort(compareReadRangeLabels);
+		if (partial.length > 0) {
+			result[path] = partial;
+		}
+	}
+	return result;
+}
+
+/** Read persisted `readFileRanges` from `CompactionEntry.details` safely. */
+export function readSavedReadFileRanges(details: unknown): Record<string, string[]> {
+	if (
+		!details ||
+		typeof details !== "object" ||
+		!("readFileRanges" in details) ||
+		!details.readFileRanges ||
+		typeof details.readFileRanges !== "object" ||
+		Array.isArray(details.readFileRanges)
+	) {
+		return {};
+	}
+	const result: Record<string, string[]> = {};
+	for (const [path, value] of Object.entries(details.readFileRanges as Record<string, unknown>)) {
+		if (!Array.isArray(value)) continue;
+		const ranges = value.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+		if (ranges.length > 0) {
+			result[path] = ranges;
+		}
+	}
+	return result;
+}
+
+/** Format file lists as summary metadata tags, annotating partial read ranges when present. */
+export function formatFileOperations(
+	readFiles: string[],
+	modifiedFiles: string[],
+	readRanges?: Readonly<Record<string, readonly string[]>>,
+): string {
 	const sections: string[] = [];
 	if (readFiles.length > 0) {
-		sections.push(`<read-files>\n${readFiles.join("\n")}\n</read-files>`);
+		const formattedReadFiles = readFiles.map((file) => {
+			const ranges = readRanges?.[file];
+			return ranges && ranges.length > 0 ? `${file} (${ranges.join(", ")})` : file;
+		});
+		sections.push(`<read-files>\n${formattedReadFiles.join("\n")}\n</read-files>`);
 	}
 	if (modifiedFiles.length > 0) {
 		sections.push(`<modified-files>\n${modifiedFiles.join("\n")}\n</modified-files>`);

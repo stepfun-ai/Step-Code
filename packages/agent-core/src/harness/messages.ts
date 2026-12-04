@@ -55,6 +55,8 @@ export interface CompactionSummaryMessage {
 	summary: string;
 	tokensBefore: number;
 	timestamp: number;
+	/** Verbatim recent user messages preserved from compacted history, oldest to newest. */
+	retainedUserMessages?: string[];
 }
 
 declare module "../types.ts" {
@@ -115,12 +117,14 @@ export function createCompactionSummaryMessage(
 	summary: string,
 	tokensBefore: number,
 	timestamp: string | number,
+	retainedUserMessages?: string[],
 ): CompactionSummaryMessage {
 	return {
 		role: "compactionSummary",
 		summary,
 		tokensBefore,
 		timestamp: typeof timestamp === "number" ? timestamp : new Date(timestamp).getTime(),
+		...(retainedUserMessages && retainedUserMessages.length > 0 ? { retainedUserMessages } : {}),
 	};
 }
 

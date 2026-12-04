@@ -127,7 +127,7 @@ anthropicExtraUsage = false
 | `compaction.tokenLimit` | number | - | Absolute trigger ceiling; can only trigger earlier |
 | `compaction.triggerPolicy` | string | `"v2"` | `"legacy"` restores the previous `contextWindow - reserveTokens` trigger and checkpoints |
 | `compaction.reserveTokens` | number | `16384` | Legacy trigger headroom; under v2 an explicit value also caps the trigger at `contextWindow - reserveTokens` |
-| `compaction.keepRecentTokens` | number | `20000` | Recent tokens to keep (not summarized) |
+| `compaction.keepRecentTokens` | number | `20000` | Recent tokens to keep verbatim (floor; when unset, scales up to 12% of the context window, capped at 80k) |
 | `compaction.thinkingLevel` | string | `"low"` | Thinking-level ceiling for summarization requests (never climbs above the ceiling); `"inherit"` keeps the session level |
 | `compaction.summaryTargetTokens` | number | `16000` | Prompt-level token target for the summary (capped at half the model's output limit; not an HTTP `max_tokens` cap) |
 | `compaction.contextProjection` | string | `"off"` | `off` selects native compaction, `lightweight-v1` selects deterministic projection, `clm-v1` opts into CLM |

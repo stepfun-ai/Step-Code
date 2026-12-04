@@ -175,7 +175,7 @@
 				"keepRecentTokens": {
 					"type": "number",
 					"minimum": 0,
-					"description": "Recent tokens kept verbatim by the summary (default 20000)."
+					"description": "Recent tokens kept verbatim after compaction (default 20000; when unset, scales up to 12% of context window capped at 80000)."
 				},
 				"triggerPolicy": {
 					"anyOf": [

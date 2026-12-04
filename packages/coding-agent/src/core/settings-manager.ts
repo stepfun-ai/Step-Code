@@ -811,6 +811,11 @@ export class SettingsManager {
 		return this.settings.compaction?.keepRecentTokens ?? 20000;
 	}
 
+	/** Whether `compaction.keepRecentTokens` was explicitly configured rather than defaulted. */
+	hasExplicitCompactionKeepRecentTokens(): boolean {
+		return typeof this.settings.compaction?.keepRecentTokens === "number";
+	}
+
 	/**
 	 * Selected context projection mode (`step.compaction.contextProjection`).
 	 * Defaults to native compaction (`off`). CLM is opt-in: near a full window its

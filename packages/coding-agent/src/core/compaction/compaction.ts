@@ -27,6 +27,16 @@ import {
 	sessionEntryToContextMessages,
 } from "../session-manager.ts";
 import {
+	collectRetainedUserMessages,
+	type ExecutedCommandRecord,
+	extractExecutedCommands,
+	formatExecutedCommands,
+	formatRetainedUserMessages,
+	readSavedExecutedCommands,
+	readSavedRetainedUserMessages,
+	stripExecutedCommands,
+} from "./retained-evidence.ts";
+import {
 	collectSkillInstructions,
 	formatSkillInstructions,
 	readSavedSkillInstructions,
@@ -52,10 +62,12 @@ import {
 } from "./summary-policy.ts";
 import {
 	computeFileLists,
+	computeReadFileRanges,
 	createFileOps,
 	extractFileOpsFromMessage,
 	type FileOperations,
 	formatFileOperations,
+	readSavedReadFileRanges,
 	SUMMARIZATION_SYSTEM_PROMPT,
 	safeJsonStringify,
 	serializeConversation,
@@ -78,13 +90,19 @@ export interface CompactionStageDegradations {
 	turnPrefix?: string[];
 }
 
-/** Details stored in CompactionEntry.details for file tracking and summary-size telemetry. */
+/** Details stored in CompactionEntry.details for file tracking, retained evidence, and summary-size telemetry. */
 export interface CompactionDetails {
 	readFiles: string[];
 	modifiedFiles: string[];
+	/** Partial read line ranges for read-only files (omitted when read in full). */
+	readFileRanges?: Record<string, string[]>;
+	/** Deterministic ledger of shell commands executed across compacted turns. */
+	executedCommands?: ExecutedCommandRecord[];
+	/** Verbatim recent user messages preserved from compacted history, oldest to newest. */
+	retainedUserMessages?: string[];
 	/** Loaded skill instructions carried across successive compactions. */
 	activeSkills?: SkillInstruction[];
-	/** Estimated token length of the accepted summary text (excluding injected skills). */
+	/** Estimated token length of the accepted summary text (excluding injected skills and command ledger). */
 	summaryTokens?: number;
 	/** Estimated token length of the previous summary folded into this compaction, if any. */
 	previousSummaryTokens?: number;
@@ -118,8 +136,13 @@ function extractFileOperations(
 		if (!prevCompaction.fromHook && prevCompaction.details) {
 			// fromHook field kept for session file compatibility
 			const details = prevCompaction.details as CompactionDetails;
+			const savedRanges = readSavedReadFileRanges(details);
 			if (Array.isArray(details.readFiles)) {
-				for (const f of details.readFiles) fileOps.read.add(f);
+				for (const f of details.readFiles) {
+					fileOps.read.add(f);
+					const ranges = savedRanges[f];
+					fileOps.readRanges?.set(f, new Set(ranges && ranges.length > 0 ? ranges : ["full"]));
+				}
 			}
 			if (Array.isArray(details.modifiedFiles)) {
 				for (const f of details.modifiedFiles) fileOps.edited.add(f);
@@ -364,9 +387,14 @@ export function estimateTokens(message: AgentMessage): number {
 		case "bashExecution": {
 			return estimateTextTokens(message.command) + estimateTextTokens(message.output);
 		}
-		case "branchSummary":
-		case "compactionSummary": {
+		case "branchSummary": {
 			return estimateTextTokens(message.summary);
+		}
+		case "compactionSummary": {
+			return (
+				estimateTextTokens(message.summary) +
+				estimateTextTokens(formatRetainedUserMessages(message.retainedUserMessages))
+			);
 		}
 	}
 
@@ -551,10 +579,10 @@ const SUMMARY_FORMAT = `## User Goal
 - [Blocked item — with the precise blocker; or "(none)"]
 
 ## Files & Artifacts
-- [\`path/to/file\` — created/modified/deleted/reverted; key functions/classes touched and why this file matters to the goal]
+- [\`path/to/file\` — read (with key findings/line ranges) or created/modified/deleted/reverted; key functions/classes touched and why this file matters to the goal]
 
 ## Verification
-- [Command or test that was run → PASS/FAIL/BLOCKED, exit code, and the most diagnostic output or error lines verbatim; or "(none run)"]
+- [Command or test that was run → PASS/FAIL/BLOCKED, exit code, and the most diagnostic output or error lines verbatim (plus whether code changed after the run); or "(none run)"]
 
 ## Decisions & Constraints
 - [User preference / technical decision / environment constraint — with brief rationale. Mark user-stated requirements vs your own inference (e.g. "(inferred)").]
@@ -575,7 +603,8 @@ const SUMMARY_DETAIL_RULES = `Detail requirements:
 3. Keep negative information: failures, dead ends, and disproven hypotheses are as important as successes — they stop the next model from repeating them.
 4. Separate facts from inference: if something was not directly observed in the conversation, label it as inferred or unverified.
 5. No empty statements: "fixed the bug" or "made progress" is useless — every item must say what changed, where, and what evidence supports it.
-6. If you must shorten, first cut repetition, rhetoric, and background that is closed or superseded; cut the active User Goal, Verification results, and Next Actions last.`;
+6. If you must shorten, first cut repetition, rhetoric, and background that is closed or superseded; cut the active User Goal, Verification results, and Next Actions last.
+7. State completed reads and command runs as concrete, verifiable evidence (file path + key findings/lines read, exact command + exit code + diagnostic output). Avoid bare negative warnings such as "Do not rerun ..." or "Do not re-read ..."; instead record the observed state so the next model has what it needs without guessing.`;
 
 const SUMMARIZATION_PROMPT_HEAD = `The messages above are a conversation to summarize. Produce a structured handoff summary that the next model instance will use to continue the work. The summarized messages will be discarded: your summary replaces them entirely.
 
@@ -586,7 +615,7 @@ const UPDATE_SUMMARIZATION_PROMPT_HEAD = `The messages above are NEW conversatio
 Update the summary so it remains a complete handoff for the next model instance. RULES:
 - PRESERVE the User Goal, Verification results and Next Actions that are still active.
 - Move items from "In Progress" to "Done" ONLY when the new messages provide concrete evidence of completion; otherwise update where they stand.
-- CONSOLIDATE the previous summary instead of copying it forward: a Done item whose result is no longer referenced by any active goal or Next Action collapses to one line (path or identifier plus outcome), and duplicates merge.
+- CONSOLIDATE the previous summary instead of copying it forward: a Done item whose result is no longer referenced by any active goal or Next Action collapses to one line (path or identifier plus outcome), duplicates merge, and still-active file findings and verification outcomes stay intact.
 - Drop facts, references and failed approaches that newer messages have superseded.
 - Do NOT repeat or re-expand Failed Approaches already recorded; keep each recorded once and add newly failed approaches.
 - ADD new files, verification results, decisions, and constraints from the new messages.
@@ -1103,16 +1132,27 @@ export interface CompactionPreparation {
 	previousSummary?: string;
 	/** File operations extracted from messagesToSummarize */
 	fileOps: FileOperations;
+	/** Deterministic ledger of shell commands executed across compacted turns. */
+	executedCommands?: ExecutedCommandRecord[];
+	/** Verbatim recent user messages preserved from compacted history, oldest to newest. */
+	retainedUserMessages?: string[];
 	/** Loaded instructions that must survive model-generated summaries. */
 	activeSkills?: SkillInstruction[];
 	/** Compaction settings from settings.jsonl. */
 	settings: CompactionSettings;
 }
 
+/** Optional runtime sizing context passed to {@link prepareCompaction}. */
+export interface PrepareCompactionOptions {
+	/** Active model context window used to budget verbatim user-message retention. */
+	contextWindow?: number;
+}
+
 export function prepareCompaction(
 	pathEntries: SessionEntry[],
 	settings: CompactionSettings,
 	skillContext?: SkillInstructionContext,
+	options?: PrepareCompactionOptions,
 ): CompactionPreparation | undefined {
 	if (pathEntries.length > 0 && pathEntries[pathEntries.length - 1].type === "compaction") {
 		return undefined;
@@ -1128,11 +1168,20 @@ export function prepareCompaction(
 
 	let previousSummary: string | undefined;
 	let previousSkills: SkillInstruction[] = [];
+	let previousCommands: ExecutedCommandRecord[] = [];
+	let previousRetainedUserMessages: string[] = [];
 	let boundaryStart = 0;
 	if (prevCompactionIndex >= 0) {
 		const prevCompaction = pathEntries[prevCompactionIndex] as CompactionEntry;
 		previousSkills = prevCompaction.fromHook ? [] : readSavedSkillInstructions(prevCompaction.details);
-		previousSummary = stripSkillInstructions(prevCompaction.summary, previousSkills);
+		previousCommands = prevCompaction.fromHook ? [] : readSavedExecutedCommands(prevCompaction.details);
+		previousRetainedUserMessages = prevCompaction.fromHook
+			? []
+			: readSavedRetainedUserMessages(prevCompaction.details);
+		previousSummary = stripExecutedCommands(
+			stripSkillInstructions(prevCompaction.summary, previousSkills),
+			previousCommands,
+		);
 		const firstKeptEntryIndex = pathEntries.findIndex((entry) => entry.id === prevCompaction.firstKeptEntryId);
 		boundaryStart = firstKeptEntryIndex >= 0 ? firstKeptEntryIndex : prevCompactionIndex + 1;
 	}
@@ -1181,11 +1230,14 @@ export function prepareCompaction(
 		}
 	}
 
-	const activeSkills = collectSkillInstructions(
-		convertToLlm([...messagesToSummarize, ...turnPrefixMessages]),
-		previousSkills,
-		skillContext,
+	const compactedMessages = [...messagesToSummarize, ...turnPrefixMessages];
+	const executedCommands = extractExecutedCommands(compactedMessages, previousCommands);
+	const retainedUserMessages = collectRetainedUserMessages(
+		compactedMessages,
+		previousRetainedUserMessages,
+		options?.contextWindow,
 	);
+	const activeSkills = collectSkillInstructions(convertToLlm(compactedMessages), previousSkills, skillContext);
 
 	return {
 		firstKeptEntryId,
@@ -1195,6 +1247,8 @@ export function prepareCompaction(
 		tokensBefore,
 		previousSummary,
 		fileOps,
+		...(executedCommands.length > 0 ? { executedCommands } : {}),
+		...(retainedUserMessages.length > 0 ? { retainedUserMessages } : {}),
 		...(activeSkills.length > 0 ? { activeSkills } : {}),
 		settings,
 	};
@@ -1234,6 +1288,8 @@ export async function compact(
 		tokensBefore,
 		previousSummary,
 		fileOps,
+		executedCommands = [],
+		retainedUserMessages = [],
 		activeSkills = [],
 		settings,
 	} = preparation;
@@ -1325,13 +1381,16 @@ export async function compact(
 
 	// Compute file lists and append to summary
 	const { readFiles, modifiedFiles } = computeFileLists(fileOps);
-	summary += formatFileOperations(readFiles, modifiedFiles);
-	// Measure the persisted checkpoint body before skill instructions so successive
-	// compactions compare apples-to-apples against `previousSummary`.
+	const readFileRanges = computeReadFileRanges(fileOps, readFiles);
+	const hasReadFileRanges = Object.keys(readFileRanges).length > 0;
+	summary += formatFileOperations(readFiles, modifiedFiles, hasReadFileRanges ? readFileRanges : undefined);
+	// Measure the persisted checkpoint body before deterministic command and skill
+	// appendices so successive compactions compare apples-to-apples against `previousSummary`.
 	const summaryTokens = estimateTextTokens(summary);
 	const previousSummaryTokens = previousSummary !== undefined ? estimateTextTokens(previousSummary) : undefined;
 	const summaryOverBudget = summaryTokens > budget.promptCeilingTokens;
 	const hasDegradations = Boolean(stageDegradations.history?.length || stageDegradations.turnPrefix?.length);
+	summary += formatExecutedCommands(executedCommands);
 	summary += formatSkillInstructions(activeSkills);
 
 	if (!firstKeptEntryId) {
@@ -1346,6 +1405,9 @@ export async function compact(
 		details: {
 			readFiles,
 			modifiedFiles,
+			...(hasReadFileRanges ? { readFileRanges } : {}),
+			...(executedCommands.length > 0 ? { executedCommands } : {}),
+			...(retainedUserMessages.length > 0 ? { retainedUserMessages } : {}),
 			...(activeSkills.length > 0 ? { activeSkills } : {}),
 			summaryTokens,
 			...(previousSummaryTokens !== undefined ? { previousSummaryTokens } : {}),

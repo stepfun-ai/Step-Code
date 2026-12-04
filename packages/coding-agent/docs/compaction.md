@@ -83,11 +83,11 @@ You can also trigger manually with `/compact [instructions]`, where optional ins
 
 ### How It Works
 
-1. **Find cut point**: Walk backwards from newest message, accumulating token estimates until `keepRecentTokens` (default 20k, configurable in `~/.stepcode/config.toml` or trusted `<project-dir>/.stepcode/config.toml`) is reached
-2. **Extract messages**: Collect messages from the previous kept boundary (or session start) up to the cut point
+1. **Find cut point**: Walk backwards from newest message, accumulating token estimates until `keepRecentTokens` (default 20k floor; when unset, scales up to 12% of the model's context window capped at 80k; configurable in `~/.stepcode/config.toml` or trusted `<project-dir>/.stepcode/config.toml`) is reached
+2. **Extract messages & deterministic evidence**: Collect messages from the previous kept boundary (or session start) up to the cut point, along with cumulative file paths + partial read line ranges, a deterministic `<commands-run>` ledger (last 20 distinct shell commands with exit codes and redacted outcome summaries), and verbatim recent user messages (window-budgeted at 8%, capped at 20k tokens / 20 messages)
 3. **Generate summary**: Call LLM to summarize with structured format, passing the previous summary as iterative context when present
-4. **Append entry**: Save `CompactionEntry` with summary and `firstKeptEntryId`
-5. **Rebuilds context**: Session rebuilds the context for the next request, using summary + messages from `firstKeptEntryId` onwards
+4. **Append entry**: Save `CompactionEntry` with summary, `firstKeptEntryId`, and structured `details` (files, partial read ranges, executed commands, retained user messages, active skills, and summary-size telemetry)
+5. **Rebuilds context**: Session rebuilds the context for the next request, using the summary (with positive handoff framing and `<verbatim-user-messages>`) + messages from `firstKeptEntryId` onwards
 
 ```
 Before compaction:
@@ -276,10 +276,10 @@ Branch summarization keeps a compact 6-section checkpoint format. Compaction sum
 - [Blocked item with the precise blocker]
 
 ## Files & Artifacts
-- [`path` — created/modified/deleted/reverted; key functions/classes]
+- [`path` — read (with key findings/line ranges) or created/modified/deleted/reverted; key functions/classes]
 
 ## Verification
-- [Command/test → PASS/FAIL/BLOCKED, exit code, diagnostic error lines verbatim]
+- [Command/test → PASS/FAIL/BLOCKED, exit code, diagnostic error lines verbatim, and whether code changed after the run]
 
 ## Decisions & Constraints
 - [User preferences, technical decisions, environment limits; facts vs inference]
@@ -294,14 +294,20 @@ Branch summarization keeps a compact 6-section checkpoint format. Compaction sum
 - [Issue links, log/artifact paths, other resume pointers]
 
 <read-files>
-path/to/file1.ts
+path/to/file1.ts (lines 1-200)
 path/to/file2.ts
 </read-files>
 
 <modified-files>
 path/to/changed.ts
 </modified-files>
+
+<commands-run>
+- [ok (exit 0)] pnpm test — 42 passed
+</commands-run>
 ```
+
+When the rebuilt context is sent to the LLM, `convertToLlm()` frames the `<summary>` with positive handoff guidance (treating recorded reads, line ranges, and command results as already observed unless modified afterward) and appends `<verbatim-user-messages>` carrying the recent user messages from compacted turns (excluding `<skill>` instruction wrappers, which remain in `<active_skill_instructions>`).
 
 ### Message Serialization
 
@@ -468,7 +474,7 @@ summaryTargetTokens = 16000
 | `tokenLimit` | none | Absolute token ceiling; can only trigger earlier |
 | `triggerPolicy` | `"v2"` | `"legacy"` restores the previous threshold and checkpoints |
 | `reserveTokens` | `16384` | Legacy trigger headroom; when set explicitly, also caps the v2 trigger at `contextWindow - reserveTokens` |
-| `keepRecentTokens` | `20000` | Recent tokens to keep (not summarized) |
+| `keepRecentTokens` | `20000` | Recent tokens to keep verbatim (floor; when unset, scales up to 12% of context window, capped at 80k) |
 | `thinkingLevel` | `"low"` | Thinking-level ceiling for summarization requests (never climbs above the ceiling); `"inherit"` keeps the session level |
 | `summaryTargetTokens` | `16000` | Prompt-level token target for the summary (capped at half the model's output limit; not an HTTP `max_tokens` cap) |
 

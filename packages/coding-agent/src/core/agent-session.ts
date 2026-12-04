@@ -93,6 +93,7 @@ import {
 	projectContextForRequest,
 	resolveCompactionThinkingLevel,
 	resolveCompactionThreshold,
+	resolveEffectiveKeepRecentTokens,
 	shouldCompact,
 } from "./compaction/index.ts";
 import { AutoClmController, type AutoClmResult } from "./compaction/live-context/auto-compaction.ts";
@@ -1524,7 +1525,12 @@ export class AgentSession {
 				? { ...rawDiagnostics, fingerprint: context.fingerprint }
 				: rawDiagnostics;
 		const model = context?.model ?? this.model;
-		const configuration = `Compaction settings: reserveTokens=${settings.reserveTokens}, keepRecentTokens=${settings.keepRecentTokens}, thinkingLevel=${settings.thinkingLevel}, summaryTargetTokens=${settings.summaryTargetTokens}; ${formatRetryPolicy(retry)}; configurationSource=unknown.`;
+		const effectiveKeepRecentTokens = resolveEffectiveKeepRecentTokens(
+			settings.keepRecentTokens,
+			model?.contextWindow,
+			this.settingsManager.hasExplicitCompactionKeepRecentTokens(),
+		);
+		const configuration = `Compaction settings: reserveTokens=${settings.reserveTokens}, keepRecentTokens=${effectiveKeepRecentTokens}, thinkingLevel=${settings.thinkingLevel}, summaryTargetTokens=${settings.summaryTargetTokens}; ${formatRetryPolicy(retry)}; configurationSource=unknown.`;
 		const request = diagnostics
 			? formatSummaryDiagnostics(diagnostics)
 			: `Selected model (request not observed): provider=${model?.provider ?? "unknown"}, model=${model?.id ?? "unknown"}, contextWindow=${model?.contextWindow ?? "unknown"}, model.maxTokens=${model?.maxTokens ?? "unknown"}${context?.fingerprint ? `, fingerprint=${context.fingerprint}` : ""}.`;
@@ -1538,7 +1544,7 @@ export class AgentSession {
 				...(context?.fingerprint ? { fingerprint: context.fingerprint } : {}),
 				settings: {
 					reserveTokens: settings.reserveTokens,
-					keepRecentTokens: settings.keepRecentTokens,
+					keepRecentTokens: effectiveKeepRecentTokens,
 					thinkingLevel: settings.thinkingLevel,
 					summaryTargetTokens: settings.summaryTargetTokens,
 				},
@@ -3636,12 +3642,25 @@ export class AgentSession {
 			attemptModel = requestModel;
 
 			const pathEntries = this.sessionManager.getBranch();
-			const settings = this.settingsManager.getCompactionSettings();
+			const rawSettings = this.settingsManager.getCompactionSettings();
+			const settings = {
+				...rawSettings,
+				keepRecentTokens: resolveEffectiveKeepRecentTokens(
+					rawSettings.keepRecentTokens,
+					requestModel.contextWindow,
+					this.settingsManager.hasExplicitCompactionKeepRecentTokens(),
+				),
+			};
 
-			let preparation = prepareCompaction(pathEntries, settings, {
-				cwd: this._cwd,
-				skills: this._resourceLoader.getSkills().skills,
-			});
+			let preparation = prepareCompaction(
+				pathEntries,
+				settings,
+				{
+					cwd: this._cwd,
+					skills: this._resourceLoader.getSkills().skills,
+				},
+				{ contextWindow: requestModel.contextWindow },
+			);
 			const liveCompaction =
 				preparation && this._getLiveContext()?.prepareCompaction(preparation, this.agent.state.messages);
 			if (liveCompaction) preparation = liveCompaction.preparation;
@@ -4060,11 +4079,24 @@ export class AgentSession {
 			if (runSignal?.aborted) return false;
 
 			const pathEntries = this.sessionManager.getBranch();
+			const effectiveSettings = {
+				...settings,
+				keepRecentTokens: resolveEffectiveKeepRecentTokens(
+					settings.keepRecentTokens,
+					requestModel.contextWindow,
+					this.settingsManager.hasExplicitCompactionKeepRecentTokens(),
+				),
+			};
 
-			let preparation = prepareCompaction(pathEntries, settings, {
-				cwd: this._cwd,
-				skills: this._resourceLoader.getSkills().skills,
-			});
+			let preparation = prepareCompaction(
+				pathEntries,
+				effectiveSettings,
+				{
+					cwd: this._cwd,
+					skills: this._resourceLoader.getSkills().skills,
+				},
+				{ contextWindow: requestModel.contextWindow },
+			);
 			const liveCompaction =
 				preparation && this._getLiveContext()?.prepareCompaction(preparation, this.agent.state.messages);
 			if (liveCompaction) preparation = liveCompaction.preparation;
