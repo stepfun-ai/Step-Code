@@ -1,4 +1,4 @@
-import type { AgentMessage } from "@step-harness/agent-core";
+import { type AgentMessage, convertToLlm as agentCoreConvertToLlm } from "@step-harness/agent-core";
 import { estimateTextTokens, fauxAssistantMessage, fauxToolCall } from "@step-harness/providers";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -27,6 +27,7 @@ import {
 	computeReadFileRanges,
 	createFileOps,
 	extractFileOpsFromMessage,
+	extractFileOpsFromMessages,
 	formatFileOperations,
 } from "../src/core/compaction/utils.ts";
 import { COMPACTION_SUMMARY_PREFIX, convertToLlm } from "../src/core/messages.ts";
@@ -59,6 +60,11 @@ describe("window-scaled keepRecentTokens", () => {
 		// Unknown or non-positive context windows fall back to configured value.
 		expect(resolveEffectiveKeepRecentTokens(20_000, undefined, false)).toBe(20_000);
 		expect(resolveEffectiveKeepRecentTokens(20_000, 0, false)).toBe(20_000);
+
+		// Tighter trigger ceiling (e.g. tokenLimit=50k -> maxAutoTokens=12.5k) caps auto-scaling
+		// back down to the configured floor so compaction still finds history to summarize.
+		expect(resolveEffectiveKeepRecentTokens(20_000, 1_048_576, false, 12_500)).toBe(20_000);
+		expect(resolveEffectiveKeepRecentTokens(20_000, 1_048_576, false, 35_000)).toBe(35_000);
 	});
 
 	it("reports explicit keepRecentTokens presence accurately in SettingsManager", () => {
@@ -99,6 +105,33 @@ describe("window-scaled keepRecentTokens", () => {
 		// Kept tail should be roughly 60k tokens (more than 4 messages; a 20k cutoff would keep <= 2-3).
 		const keptAfterSummary = harness.session.messages.slice(1);
 		expect(keptAfterSummary.length).toBeGreaterThanOrEqual(4);
+	});
+
+	it("caps auto-scaled keepRecentTokens when tokenLimit is tighter than 12% of a large window", async () => {
+		const harness = await createHarness({
+			models: [{ id: "large-window-limited", contextWindow: 1_000_000, maxTokens: 64_000 }],
+			settings: { compaction: { tokenLimit: 50_000 } },
+		});
+		harnesses.push(harness);
+
+		// ~45k tokens across 9 turns (~5k tokens each): without capping auto-scaling against tokenLimit,
+		// 12% of 1M (80k) would exceed the entire conversation and fail with "Nothing to compact".
+		for (let i = 1; i <= 9; i++) {
+			harness.sessionManager.appendMessage({
+				role: "user",
+				content: `Turn ${i}: ${"u".repeat(10_000)}`,
+				timestamp: i * 10,
+			});
+			harness.sessionManager.appendMessage(fauxAssistantMessage(`Reply ${i}: ${"a".repeat(10_000)}`));
+		}
+		harness.session.agent.state.messages = harness.sessionManager.buildSessionContext().messages;
+		harness.setResponses([
+			fauxAssistantMessage("## User Goal\nCompact within tokenLimit.\n## Next Actions\nContinue."),
+			fauxAssistantMessage("## User Goal\nPrefix."),
+		]);
+
+		const result = await harness.session.compact();
+		expect(result.summary).toContain("Compact within tokenLimit.");
 	});
 });
 
@@ -143,6 +176,89 @@ describe("read-range tracking in file operations", () => {
 		);
 		const { readFiles } = computeFileLists(plainOps);
 		expect(computeReadFileRanges(plainOps, readFiles)).toEqual({ "x.ts": ["lines 10-29"] });
+	});
+
+	it("respects read truncation/errors and coalesces contiguous or overlapping read ranges", () => {
+		const fileOps = createFileOps();
+		const rBig = fauxToolCall("read", { path: "src/big.ts" }, { id: "r-big" });
+		const rMissing = fauxToolCall("read", { path: "src/missing.ts" }, { id: "r-miss" });
+		const rChunk1 = fauxToolCall("read", { path: "src/chunked.ts", offset: 1, limit: 100 }, { id: "r-c1" });
+		const rChunk2 = fauxToolCall("read", { path: "src/chunked.ts", offset: 101, limit: 100 }, { id: "r-c2" });
+		const rChunk3 = fauxToolCall("read", { path: "src/chunked.ts", start_line: 150, end_line: 250 }, { id: "r-c3" });
+		const rFullByParts1 = fauxToolCall("read", { path: "src/covered.ts", offset: 1, limit: 200 }, { id: "r-p1" });
+		const rFullByParts2 = fauxToolCall("read", { path: "src/covered.ts", offset: 201 }, { id: "r-p2" });
+
+		extractFileOpsFromMessages(
+			[
+				fauxAssistantMessage([rBig, rMissing, rChunk1, rChunk2, rChunk3, rFullByParts1, rFullByParts2]),
+				{
+					role: "toolResult",
+					toolCallId: "r-big",
+					toolName: "read",
+					isError: false,
+					content: [{ type: "text", text: "truncated..." }],
+					details: { truncation: { truncated: true, outputLines: 2000, firstLineExceedsLimit: false } },
+					timestamp: 1,
+				},
+				{
+					role: "toolResult",
+					toolCallId: "r-miss",
+					toolName: "read",
+					isError: true,
+					content: [{ type: "text", text: "ENOENT" }],
+					timestamp: 2,
+				},
+				{
+					role: "toolResult",
+					toolCallId: "r-c1",
+					toolName: "read",
+					isError: false,
+					content: [{ type: "text", text: "1-100" }],
+					timestamp: 3,
+				},
+				{
+					role: "toolResult",
+					toolCallId: "r-c2",
+					toolName: "read",
+					isError: false,
+					content: [{ type: "text", text: "101-200" }],
+					timestamp: 4,
+				},
+				{
+					role: "toolResult",
+					toolCallId: "r-c3",
+					toolName: "read",
+					isError: false,
+					content: [{ type: "text", text: "150-250" }],
+					timestamp: 5,
+				},
+				{
+					role: "toolResult",
+					toolCallId: "r-p1",
+					toolName: "read",
+					isError: false,
+					content: [{ type: "text", text: "1-200" }],
+					timestamp: 6,
+				},
+				{
+					role: "toolResult",
+					toolCallId: "r-p2",
+					toolName: "read",
+					isError: false,
+					content: [{ type: "text", text: "201+" }],
+					timestamp: 7,
+				},
+			],
+			fileOps,
+		);
+
+		const { readFiles } = computeFileLists(fileOps);
+		expect(readFiles).toEqual(["src/big.ts", "src/chunked.ts", "src/covered.ts"]);
+		expect(readFiles).not.toContain("src/missing.ts");
+		expect(computeReadFileRanges(fileOps, readFiles)).toEqual({
+			"src/big.ts": ["lines 1-2000"],
+			"src/chunked.ts": ["lines 1-250"],
+		});
 	});
 });
 
@@ -257,6 +373,38 @@ describe("deterministic command execution ledger", () => {
 		expect(capped[0]?.command).toBe("cmd-5");
 		expect(capped[capped.length - 1]?.command).toBe(`cmd-${MAX_EXECUTED_COMMANDS + 4}`);
 	});
+
+	it("does not misclassify passing stdout mentioning 'Command aborted' or 'exited with code 1' when execution metadata is absent", () => {
+		const cGrep = fauxToolCall("bash", { command: 'rg "Command aborted" src/' }, { id: "g1" });
+		const cTimeout = fauxToolCall("bash", { command: "pnpm run slow-test" }, { id: "t1" });
+		const extracted = extractExecutedCommands([
+			fauxAssistantMessage([cGrep, cTimeout]),
+			{
+				role: "toolResult",
+				toolCallId: "g1",
+				toolName: "bash",
+				isError: false,
+				content: [
+					{
+						type: "text",
+						text: 'src/a.ts:10: return "Command aborted";\nsrc/a.ts:12: Command exited with code 1',
+					},
+				],
+				timestamp: 1,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "t1",
+				toolName: "bash",
+				isError: true,
+				content: [{ type: "text", text: "running slow suite...\n\nCommand timed out after 30 seconds" }],
+				timestamp: 2,
+			},
+		]);
+		expect(extracted[0]).toMatchObject({ command: 'rg "Command aborted" src/', status: "ok" });
+		expect(extracted[0]?.exitCode).toBeUndefined();
+		expect(extracted[1]).toMatchObject({ command: "pnpm run slow-test", status: "timed_out" });
+	});
 });
 
 describe("verbatim recent user message retention", () => {
@@ -303,6 +451,23 @@ describe("verbatim recent user message retention", () => {
 		expect(estimateTextTokens(truncated[0]!)).toBeLessThanOrEqual(80);
 		expect(truncated[0]).toContain("HEAD_MARKER");
 		expect(truncated[0]).toContain("TAIL_MARKER");
+
+		// Short newest message + oversized preceding message keeps both by truncating the preceding
+		// message into the remaining budget instead of discarding the remaining budget.
+		const bigPrev = `PREV_HEAD ${"y".repeat(40_000)} PREV_TAIL`;
+		const keptBoth = collectRetainedUserMessages(
+			[
+				{ role: "user", content: bigPrev, timestamp: 1 },
+				{ role: "user", content: "fix that error", timestamp: 2 },
+			],
+			[],
+			10_000, // 8% = 800-token budget
+		);
+		expect(keptBoth).toHaveLength(2);
+		expect(keptBoth[0]).toContain("PREV_HEAD");
+		expect(keptBoth[0]).toContain("PREV_TAIL");
+		expect(keptBoth[1]).toBe("fix that error");
+		expect(estimateTextTokens(keptBoth[0]!) + estimateTextTokens(keptBoth[1]!)).toBeLessThanOrEqual(800);
 	});
 });
 
@@ -392,6 +557,15 @@ describe("end-to-end compaction retention, ledger, and positive framing", () => 
 		);
 		expect(llmText).toContain("<verbatim-user-messages>");
 		expect(llmText).toContain("Requirement A: do not break legacy JSONL loading.");
+
+		// agent-core convertToLlm also renders retainedUserMessages consistently.
+		const coreLlmMessages = agentCoreConvertToLlm([summaryMsg]);
+		const coreLlmText =
+			typeof coreLlmMessages[0]?.content === "string"
+				? coreLlmMessages[0].content
+				: coreLlmMessages[0]?.content.map((b) => (b.type === "text" ? b.text : "")).join("");
+		expect(coreLlmText).toContain("<verbatim-user-messages>");
+		expect(coreLlmText).toContain("Requirement A: do not break legacy JSONL loading.");
 
 		const clmDoc = renderLiveContext([summaryMsg], 0, "seed");
 		expect(clmDoc.text).toContain("Requirement A: do not break legacy JSONL loading.");

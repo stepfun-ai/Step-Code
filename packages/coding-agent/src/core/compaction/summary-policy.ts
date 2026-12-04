@@ -38,21 +38,24 @@ export const MAX_AUTO_COMPACTION_KEEP_RECENT_TOKENS = 80_000;
  *
  * Explicit settings are always respected verbatim. When unset, larger context
  * windows scale retained tail history up to 12% of the window (floored at the
- * configured default and capped at 80k) so recent tool evidence survives
- * compaction without being re-read or re-run.
+ * configured default and capped at `min(80k, maxAutoTokens)`) so recent tool
+ * evidence survives compaction without ever growing past a tighter configured
+ * trigger ceiling such as `tokenLimit`.
  */
 export function resolveEffectiveKeepRecentTokens(
 	configured: number,
 	contextWindow: number | undefined,
 	isExplicit: boolean,
+	maxAutoTokens?: number,
 ): number {
 	if (isExplicit || !contextWindow || !Number.isFinite(contextWindow) || contextWindow <= 0) {
 		return configured;
 	}
-	const scaled = Math.min(
-		MAX_AUTO_COMPACTION_KEEP_RECENT_TOKENS,
-		Math.floor(contextWindow * DEFAULT_COMPACTION_KEEP_RECENT_RATIO),
-	);
+	const ceiling =
+		maxAutoTokens !== undefined && Number.isFinite(maxAutoTokens) && maxAutoTokens >= 0
+			? Math.min(MAX_AUTO_COMPACTION_KEEP_RECENT_TOKENS, Math.floor(maxAutoTokens))
+			: MAX_AUTO_COMPACTION_KEEP_RECENT_TOKENS;
+	const scaled = Math.min(ceiling, Math.floor(contextWindow * DEFAULT_COMPACTION_KEEP_RECENT_RATIO));
 	return Math.max(configured, scaled);
 }
 

@@ -64,7 +64,7 @@ import {
 	computeFileLists,
 	computeReadFileRanges,
 	createFileOps,
-	extractFileOpsFromMessage,
+	extractFileOpsFromMessages,
 	type FileOperations,
 	formatFileOperations,
 	readSavedReadFileRanges,
@@ -150,10 +150,8 @@ function extractFileOperations(
 		}
 	}
 
-	// Extract from tool calls in messages
-	for (const msg of messages) {
-		extractFileOpsFromMessage(msg, fileOps);
-	}
+	// Extract from tool calls and paired tool results in messages
+	extractFileOpsFromMessages(messages, fileOps);
 
 	return fileOps;
 }
@@ -1220,17 +1218,11 @@ export function prepareCompaction(
 		return undefined;
 	}
 
-	// Extract file operations from messages and previous compaction
-	const fileOps = extractFileOperations(messagesToSummarize, pathEntries, prevCompactionIndex);
-
-	// Also extract file ops from turn prefix if splitting
-	if (cutPoint.isSplitTurn) {
-		for (const msg of turnPrefixMessages) {
-			extractFileOpsFromMessage(msg, fileOps);
-		}
-	}
-
 	const compactedMessages = [...messagesToSummarize, ...turnPrefixMessages];
+
+	// Extract file operations from compacted messages and previous compaction
+	const fileOps = extractFileOperations(compactedMessages, pathEntries, prevCompactionIndex);
+
 	const executedCommands = extractExecutedCommands(compactedMessages, previousCommands);
 	const retainedUserMessages = collectRetainedUserMessages(
 		compactedMessages,

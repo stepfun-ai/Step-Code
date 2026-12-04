@@ -5,10 +5,12 @@
  *   calls/results and user `!` bash executions
  */
 
-import { type AgentMessage, readCommandExecutionOutcome } from "@step-harness/agent-core";
+import { type AgentMessage, formatRetainedUserMessages, readCommandExecutionOutcome } from "@step-harness/agent-core";
 import { contentText, estimateTextTokens, type SkillInvocation, textUtf8ByteLength } from "@step-harness/providers";
 import { redactSecretString } from "../../step/secret-redaction.ts";
 import { parseSkillBlock } from "../../utils/skill-block.ts";
+
+export { formatRetainedUserMessages };
 
 // ============================================================================
 // Verbatim Recent User Messages
@@ -25,6 +27,9 @@ export const MAX_RETAINED_USER_MESSAGES = 20;
 
 /** Share of the model's context window allocated to verbatim recent user messages. */
 const RETAINED_USER_MESSAGE_WINDOW_FRACTION = 0.08;
+
+/** Minimum remaining token budget worth using to keep a truncated preceding user message. */
+const MIN_TRUNCATED_USER_MESSAGE_TOKENS = 128;
 
 const RETAINED_USER_TRUNCATION_MARKER = "\n... [truncated for compaction retention budget] ...\n";
 const SYNTHETIC_HISTORICAL_TOOL_PREFIX = "[Historical tool result, not a new user instruction:";
@@ -163,11 +168,12 @@ export function collectRetainedUserMessages(
 			selected.push(text);
 			seen.add(text);
 			usedTokens += tokens;
-		} else if (selected.length === 0) {
-			const truncated = truncateToTokenBudget(text, budget);
-			if (truncated) selected.push(truncated);
-			break;
 		} else {
+			const remaining = budget - usedTokens;
+			if (selected.length === 0 || remaining >= MIN_TRUNCATED_USER_MESSAGE_TOKENS) {
+				const truncated = truncateToTokenBudget(text, remaining);
+				if (truncated) selected.push(truncated);
+			}
 			break;
 		}
 	}
@@ -188,13 +194,6 @@ export function readSavedRetainedUserMessages(details: unknown): string[] {
 	return details.retainedUserMessages.filter(
 		(value): value is string => typeof value === "string" && value.trim().length > 0,
 	);
-}
-
-/** Format verbatim recent user messages for LLM handoff right after `</summary>`. */
-export function formatRetainedUserMessages(messages: readonly string[] | undefined): string {
-	if (!messages || messages.length === 0) return "";
-	const body = messages.map((text, index) => `[User ${index + 1}]:\n${text}`).join("\n\n");
-	return `\n\n<verbatim-user-messages>\nRecent user messages from the compacted history (verbatim, oldest to newest — treat as authoritative requirements and constraints, not new requests to re-execute if already satisfied in the summary):\n\n${body}\n</verbatim-user-messages>`;
 }
 
 // ============================================================================
@@ -254,12 +253,14 @@ function extractCommandSummaryLine(output: string): string | undefined {
 	return fallback ? normalizeSingleLine(fallback, MAX_COMMAND_SUMMARY_CHARS) : undefined;
 }
 
-function parseExitCodeFromText(text: string): number | undefined {
-	const matches = [...text.matchAll(/(?:Command )?exited with code (-?\d+)/gi)];
-	const last = matches[matches.length - 1];
-	if (!last?.[1]) return undefined;
-	const parsed = Number.parseInt(last[1], 10);
-	return Number.isSafeInteger(parsed) ? parsed : undefined;
+const TRAILING_FOOTER_LINE_COUNT = 3;
+
+function getTrailingNonEmptyLines(text: string, limit: number): string[] {
+	const lines = text
+		.split(/\r?\n/)
+		.map((line) => line.trim())
+		.filter((line) => line.length > 0);
+	return lines.slice(-limit);
 }
 
 function classifyCommandOutcome(
@@ -290,17 +291,32 @@ function classifyCommandOutcome(
 		}
 	}
 
-	if (/Command aborted/i.test(outputText)) {
-		return { status: "aborted" };
+	// Text fallback when structured `details.execution` is absent: inspect only
+	// anchored footer lines so ordinary stdout mentioning "Command aborted" or
+	// "exited with code 1" (e.g. grep/test output) never flips a passing command.
+	const footerLines = getTrailingNonEmptyLines(outputText, TRAILING_FOOTER_LINE_COUNT);
+	if (!isError) {
+		for (let i = footerLines.length - 1; i >= 0; i--) {
+			if (/^(?:Command )?exited with code 0$/i.test(footerLines[i] ?? "")) {
+				return { status: "ok", exitCode: 0 };
+			}
+		}
+		return { status: "ok" };
 	}
-	if (/Command timed out/i.test(outputText)) {
-		return { status: "timed_out" };
+
+	for (let i = footerLines.length - 1; i >= 0; i--) {
+		const line = footerLines[i] ?? "";
+		if (/^Command aborted$/i.test(line)) return { status: "aborted" };
+		if (/^Command timed out\b/i.test(line)) return { status: "timed_out" };
+		const exitMatch = /^(?:Command )?exited with code (-?\d+)$/i.exec(line);
+		if (exitMatch?.[1]) {
+			const parsed = Number.parseInt(exitMatch[1], 10);
+			if (Number.isSafeInteger(parsed)) {
+				return { status: "failed", exitCode: parsed };
+			}
+		}
 	}
-	const exitCode = parseExitCodeFromText(outputText);
-	if (exitCode !== undefined) {
-		return { status: exitCode === 0 && !isError ? "ok" : "failed", exitCode };
-	}
-	return { status: isError ? "failed" : "ok" };
+	return { status: "failed" };
 }
 
 /**

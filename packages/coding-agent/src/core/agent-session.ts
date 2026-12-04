@@ -970,6 +970,30 @@ export class AgentSession {
 		return { ...settings, reserveTokens: model.contextWindow - threshold };
 	}
 
+	/**
+	 * Resolve effective `keepRecentTokens` for a model, capping window-based
+	 * auto-scaling to 25% of the resolved compaction trigger threshold so tighter
+	 * ceilings such as `tokenLimit` or high `reserveTokens` never prevent
+	 * compaction from finding older history to summarize.
+	 */
+	private _resolveEffectiveKeepRecentTokens(model: Model<any> | undefined, configured: number): number {
+		if (!model) return configured;
+		const trigger = this.settingsManager.getCompactionTriggerSettings();
+		const threshold =
+			trigger.policy === "v2"
+				? resolveCompactionThreshold(model, trigger)
+				: model.contextWindow > 0
+					? Math.max(0, model.contextWindow - this.settingsManager.getCompactionReserveTokens())
+					: undefined;
+		const maxAutoTokens = threshold !== undefined && threshold > 0 ? Math.floor(threshold * 0.25) : undefined;
+		return resolveEffectiveKeepRecentTokens(
+			configured,
+			model.contextWindow,
+			this.settingsManager.hasExplicitCompactionKeepRecentTokens(),
+			maxAutoTokens,
+		);
+	}
+
 	/** Automatic threshold maintenance pauses after repeated failures until a compaction succeeds. */
 	private _thresholdCompactionPaused(fingerprint?: string): boolean {
 		if (!this._usesTriggerPolicyV2()) return false;
@@ -1525,11 +1549,7 @@ export class AgentSession {
 				? { ...rawDiagnostics, fingerprint: context.fingerprint }
 				: rawDiagnostics;
 		const model = context?.model ?? this.model;
-		const effectiveKeepRecentTokens = resolveEffectiveKeepRecentTokens(
-			settings.keepRecentTokens,
-			model?.contextWindow,
-			this.settingsManager.hasExplicitCompactionKeepRecentTokens(),
-		);
+		const effectiveKeepRecentTokens = this._resolveEffectiveKeepRecentTokens(model, settings.keepRecentTokens);
 		const configuration = `Compaction settings: reserveTokens=${settings.reserveTokens}, keepRecentTokens=${effectiveKeepRecentTokens}, thinkingLevel=${settings.thinkingLevel}, summaryTargetTokens=${settings.summaryTargetTokens}; ${formatRetryPolicy(retry)}; configurationSource=unknown.`;
 		const request = diagnostics
 			? formatSummaryDiagnostics(diagnostics)
@@ -3645,11 +3665,7 @@ export class AgentSession {
 			const rawSettings = this.settingsManager.getCompactionSettings();
 			const settings = {
 				...rawSettings,
-				keepRecentTokens: resolveEffectiveKeepRecentTokens(
-					rawSettings.keepRecentTokens,
-					requestModel.contextWindow,
-					this.settingsManager.hasExplicitCompactionKeepRecentTokens(),
-				),
+				keepRecentTokens: this._resolveEffectiveKeepRecentTokens(requestModel, rawSettings.keepRecentTokens),
 			};
 
 			let preparation = prepareCompaction(
@@ -4081,11 +4097,7 @@ export class AgentSession {
 			const pathEntries = this.sessionManager.getBranch();
 			const effectiveSettings = {
 				...settings,
-				keepRecentTokens: resolveEffectiveKeepRecentTokens(
-					settings.keepRecentTokens,
-					requestModel.contextWindow,
-					this.settingsManager.hasExplicitCompactionKeepRecentTokens(),
-				),
+				keepRecentTokens: this._resolveEffectiveKeepRecentTokens(requestModel, settings.keepRecentTokens),
 			};
 
 			let preparation = prepareCompaction(
