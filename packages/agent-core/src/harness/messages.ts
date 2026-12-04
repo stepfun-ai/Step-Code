@@ -55,6 +55,8 @@ export interface CompactionSummaryMessage {
 	summary: string;
 	tokensBefore: number;
 	timestamp: number;
+	/** Verbatim recent user messages preserved from compacted history, oldest to newest. */
+	retainedUserMessages?: string[];
 }
 
 declare module "../types.ts" {
@@ -115,12 +117,14 @@ export function createCompactionSummaryMessage(
 	summary: string,
 	tokensBefore: number,
 	timestamp: string | number,
+	retainedUserMessages?: string[],
 ): CompactionSummaryMessage {
 	return {
 		role: "compactionSummary",
 		summary,
 		tokensBefore,
 		timestamp: typeof timestamp === "number" ? timestamp : new Date(timestamp).getTime(),
+		...(retainedUserMessages && retainedUserMessages.length > 0 ? { retainedUserMessages } : {}),
 	};
 }
 
@@ -139,6 +143,13 @@ export function createCustomMessage(
 		details,
 		timestamp: typeof timestamp === "number" ? timestamp : new Date(timestamp).getTime(),
 	};
+}
+
+/** Format verbatim recent user messages for LLM handoff right after `</summary>`. */
+export function formatRetainedUserMessages(messages: readonly string[] | undefined): string {
+	if (!messages || messages.length === 0) return "";
+	const body = messages.map((text, index) => `[User ${index + 1}]:\n${text}`).join("\n\n");
+	return `\n\n<verbatim-user-messages>\nRecent user messages from the compacted history (verbatim, oldest to newest — treat as authoritative requirements and constraints, not new requests to re-execute if already satisfied in the summary):\n\n${body}\n</verbatim-user-messages>`;
 }
 
 export function convertToLlm(messages: AgentMessage[]): Message[] {
@@ -172,7 +183,14 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 					return {
 						role: "user",
 						content: [
-							{ type: "text" as const, text: COMPACTION_SUMMARY_PREFIX + m.summary + COMPACTION_SUMMARY_SUFFIX },
+							{
+								type: "text" as const,
+								text:
+									COMPACTION_SUMMARY_PREFIX +
+									m.summary +
+									COMPACTION_SUMMARY_SUFFIX +
+									formatRetainedUserMessages(m.retainedUserMessages),
+							},
 						],
 						timestamp: m.timestamp,
 					};

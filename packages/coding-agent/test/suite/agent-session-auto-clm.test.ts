@@ -145,11 +145,14 @@ describe("automatic CLM maintenance", () => {
 	it("treats an accepted automatic CLM edit as a success that ends a native failure streak", async () => {
 		const h = await setup({ alignNativeThreshold: true });
 		seed(h, "old completed observation\n".repeat(8800));
-		(h.session as unknown as { _thresholdCompactionFailures: number })._thresholdCompactionFailures = 2;
+		const internals = h.session as unknown as {
+			_thresholdCompactionFailures: Map<string, number>;
+		};
+		internals._thresholdCompactionFailures.set("seeded", 2);
 		h.setResponses([(context) => automaticEdit(context), fauxAssistantMessage("done")]);
 		await h.session.prompt("NEW REQUIREMENT: preserve output order");
 		expect(h.session.getLiveContextStatus()!.revision).toBe(1);
-		expect((h.session as unknown as { _thresholdCompactionFailures: number })._thresholdCompactionFailures).toBe(0);
+		expect(internals._thresholdCompactionFailures.size).toBe(0);
 	});
 	it("uses the same native threshold after a complete parallel tool turn", async () => {
 		let completed = 0;

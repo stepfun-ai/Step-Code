@@ -2,6 +2,20 @@ import type { AssistantMessage, Context, Model, RetryPolicy, SimpleStreamOptions
 import { estimateTextTokens } from "@step-harness/providers";
 import { redactSecretString } from "../../step/secret-redaction.ts";
 
+/** Per-attempt numeric and status telemetry recorded across retries and degradations. */
+export interface SummaryAttemptDiagnostics {
+	attempt: number;
+	reasoning: string;
+	degradation?: string;
+	inputTokensEstimated: number;
+	observedMaxTokens?: number;
+	stopReason?: string;
+	errorKind?: string;
+	rawStopReason?: string;
+	durationMs: number;
+	usage?: AssistantMessage["usage"];
+}
+
 export interface SummaryRequestDiagnostics {
 	stage?: string;
 	provider: string;
@@ -19,6 +33,12 @@ export interface SummaryRequestDiagnostics {
 	errorKind?: string;
 	rawStopReason?: string;
 	usage?: AssistantMessage["usage"];
+	/** Output-truncation recovery steps already applied, oldest first. */
+	degradations?: string[];
+	/** Per-attempt diagnostics across truncation degradations and overflow reductions. */
+	attemptDetails?: SummaryAttemptDiagnostics[];
+	/** Threshold-compaction attempt fingerprint captured before starting the request. */
+	fingerprint?: string;
 }
 
 const responses = new WeakMap<AssistantMessage, SummaryRequestDiagnostics>();
@@ -76,8 +96,22 @@ export function summaryFailure(message: string, response: AssistantMessage): Err
 	return diagnostics ? new SummaryFailure(message, diagnostics) : new Error(redactSecretString(message));
 }
 
+/**
+ * Whether a summary failure is deterministic rather than transient.
+ *
+ * A length stop whose recovery ladder already ran out cannot succeed on an
+ * identical retry, so the caller can stop repeating it. The check is on the
+ * recorded stop reason, never on the message text.
+ */
+export function isTruncatedSummaryFailure(error: unknown): boolean {
+	if (!(error instanceof SummaryFailure)) return false;
+	return error.diagnostics.stopReason === "length";
+}
+
 export function formatSummaryDiagnostics(d: SummaryRequestDiagnostics): string {
-	return `Summary request: stage=${d.stage ?? "unknown"}, provider=${d.provider}, model=${d.model}, api=${d.api}; contextWindow=${d.contextWindow}, model.maxTokens=${d.modelMaxTokens}, selectedMaxTokens=${d.selectedMaxTokens ?? "unknown"}, observedPayloadMaxTokens=${d.observedMaxTokens ?? "unknown"}, inputTokensEstimated=${d.inputTokensEstimated}, reasoning=${d.reasoning}; attempts=${d.attempts}, durationMs=${d.durationMs}, stopReason=${d.stopReason ?? "unknown"}, errorKind=${d.errorKind ?? "unknown"}.`;
+	const degradations = d.degradations?.length ? d.degradations.join(">") : "none";
+	const fingerprint = d.fingerprint ? `, fingerprint=${d.fingerprint}` : "";
+	return `Summary request: stage=${d.stage ?? "unknown"}, provider=${d.provider}, model=${d.model}, api=${d.api}; contextWindow=${d.contextWindow}, model.maxTokens=${d.modelMaxTokens}, selectedMaxTokens=${d.selectedMaxTokens ?? "unknown"}, observedPayloadMaxTokens=${d.observedMaxTokens ?? "unknown"}, inputTokensEstimated=${d.inputTokensEstimated}, reasoning=${d.reasoning}, degradations=${degradations}${fingerprint}; attempts=${d.attempts}, durationMs=${d.durationMs}, stopReason=${d.stopReason ?? "unknown"}, errorKind=${d.errorKind ?? "unknown"}.`;
 }
 
 export function formatRetryPolicy(retry: RetryPolicy): string {

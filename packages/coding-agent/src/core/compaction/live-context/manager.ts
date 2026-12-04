@@ -126,7 +126,13 @@ function validMessage(value: unknown): value is AgentMessage {
 				typeof value.display === "boolean"
 			);
 		case "compactionSummary":
-			return typeof value.summary === "string" && finiteNumber(value.tokensBefore);
+			return (
+				typeof value.summary === "string" &&
+				finiteNumber(value.tokensBefore) &&
+				(value.retainedUserMessages === undefined ||
+					(Array.isArray(value.retainedUserMessages) &&
+						value.retainedUserMessages.every((item) => typeof item === "string")))
+			);
 		case "branchSummary":
 			return typeof value.summary === "string" && typeof value.fromId === "string";
 		case "bashExecution":

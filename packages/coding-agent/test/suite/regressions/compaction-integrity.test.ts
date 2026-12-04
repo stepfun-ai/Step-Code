@@ -173,7 +173,13 @@ describe("compaction integrity", () => {
 			`${PREVIOUS_SUMMARY}\n\n---\n\n**Turn Context (split turn):**\n\n${PREFIX_SUMMARY}`,
 		);
 		expect(result.firstKeptEntryId).toBe(firstKeptEntryId);
-		expect(result.details).toEqual({ readFiles: ["src/old.ts", "src/retained.ts"], modifiedFiles: ["src/fix.ts"] });
+		expect(result.details).toMatchObject({
+			readFiles: ["src/old.ts", "src/retained.ts"],
+			modifiedFiles: ["src/fix.ts"],
+			summaryTokens: expect.any(Number),
+			previousSummaryTokens: expect.any(Number),
+			stageUsage: { turnPrefix: expect.objectContaining({ totalTokens: expect.any(Number) }) },
+		});
 		expect(harness.session.messages[0]).toMatchObject({ role: "compactionSummary", summary: result.summary });
 		expect(JSON.stringify(harness.session.messages)).toContain(HISTORY_MARKER);
 		expect(harness.session.messages).toEqual(harness.sessionManager.buildSessionContext().messages);
@@ -298,12 +304,14 @@ describe("compaction integrity", () => {
 		])("preserves $name and the original context", async ({ response, error }) => {
 			const harness = await seedSession(layout);
 			const before = captureSession(harness);
-			harness.setResponses([response]);
+			// A length stop runs the applicable truncation ladder before it is reported.
+			// On a non-reasoning model, thinking-off is skipped so only tight-target runs (2 calls).
+			harness.setResponses(Array.from({ length: 4 }, () => response));
 
 			await expect(harness.session.compact()).rejects.toThrow(error);
 
 			expectOnlyFailureDiagnosticAdded(harness, before);
-			expect(harness.faux.state.callCount).toBe(1);
+			expect(harness.faux.state.callCount).toBe(response.stopReason === "length" ? 2 : 1);
 			expect(harness.eventsOfType("compaction_end").at(-1)).toMatchObject({
 				result: undefined,
 				aborted: false,

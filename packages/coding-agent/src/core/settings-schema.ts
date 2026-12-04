@@ -135,7 +135,11 @@ const CompactionSettingsSchema = Type.Object(
 			}),
 		),
 		keepRecentTokens: Type.Optional(
-			Type.Number({ minimum: 0, description: "Recent tokens kept verbatim by the summary (default 20000)." }),
+			Type.Number({
+				minimum: 0,
+				description:
+					"Recent tokens kept verbatim after compaction (default 20000; when unset, scales up to 12% of context window capped at 80000).",
+			}),
 		),
 		triggerPolicy: Type.Optional(
 			Type.Union([Type.Literal("v2"), Type.Literal("legacy")], {
@@ -168,6 +172,31 @@ const CompactionSettingsSchema = Type.Object(
 		contextProjection: Type.Optional(
 			Type.Union([Type.Literal("off"), Type.Literal("lightweight-v1"), Type.Literal("clm-v1")], {
 				description: "Context projection mode: `off` (default, native compaction), `lightweight-v1`, or `clm-v1`.",
+			}),
+		),
+		thinkingLevel: Type.Optional(
+			Type.Union(
+				[
+					Type.Literal("inherit"),
+					Type.Literal("off"),
+					Type.Literal("minimal"),
+					Type.Literal("low"),
+					Type.Literal("medium"),
+					Type.Literal("high"),
+					Type.Literal("xhigh"),
+					Type.Literal("max"),
+				],
+				{
+					description:
+						"Thinking level ceiling for summarization requests (default `low`). The session level is an upper bound; `inherit` keeps it. Only supported levels at or below the ceiling are chosen (falling back to `off` when none fits).",
+				},
+			),
+		),
+		summaryTargetTokens: Type.Optional(
+			Type.Integer({
+				minimum: 1,
+				description:
+					"Prompt-level token target for the generated summary (default 16000, capped at half the model's output limit; not an HTTP max_tokens cap). An invalid value is ignored.",
 			}),
 		),
 		autoClm: Type.Optional(AutoClmSettingsSchema),

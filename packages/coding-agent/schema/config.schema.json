@@ -175,7 +175,7 @@
 				"keepRecentTokens": {
 					"type": "number",
 					"minimum": 0,
-					"description": "Recent tokens kept verbatim by the summary (default 20000)."
+					"description": "Recent tokens kept verbatim after compaction (default 20000; when unset, scales up to 12% of context window capped at 80000)."
 				},
 				"triggerPolicy": {
 					"anyOf": [
@@ -228,6 +228,48 @@
 						}
 					],
 					"description": "Context projection mode: `off` (default, native compaction), `lightweight-v1`, or `clm-v1`."
+				},
+				"thinkingLevel": {
+					"anyOf": [
+						{
+							"type": "string",
+							"const": "inherit"
+						},
+						{
+							"type": "string",
+							"const": "off"
+						},
+						{
+							"type": "string",
+							"const": "minimal"
+						},
+						{
+							"type": "string",
+							"const": "low"
+						},
+						{
+							"type": "string",
+							"const": "medium"
+						},
+						{
+							"type": "string",
+							"const": "high"
+						},
+						{
+							"type": "string",
+							"const": "xhigh"
+						},
+						{
+							"type": "string",
+							"const": "max"
+						}
+					],
+					"description": "Thinking level ceiling for summarization requests (default `low`). The session level is an upper bound; `inherit` keeps it. Only supported levels at or below the ceiling are chosen (falling back to `off` when none fits)."
+				},
+				"summaryTargetTokens": {
+					"type": "integer",
+					"minimum": 1,
+					"description": "Prompt-level token target for the generated summary (default 16000, capped at half the model's output limit; not an HTTP max_tokens cap). An invalid value is ignored."
 				},
 				"autoClm": {
 					"type": "object",

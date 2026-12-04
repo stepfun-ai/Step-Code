@@ -17,6 +17,7 @@ import {
 } from "../messages.ts";
 import type { ReadonlySessionManager, SessionEntry } from "../session-manager.ts";
 import { completeSummarization, estimateTokens, getSummarizationFailure } from "./compaction.ts";
+import { readSavedRetainedUserMessages } from "./retained-evidence.ts";
 import {
 	computeFileLists,
 	createFileOps,
@@ -166,8 +167,15 @@ function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
 		case "branch_summary":
 			return createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp);
 
-		case "compaction":
-			return createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp);
+		case "compaction": {
+			const retainedUserMessages = entry.fromHook ? undefined : readSavedRetainedUserMessages(entry.details);
+			return createCompactionSummaryMessage(
+				entry.summary,
+				entry.tokensBefore,
+				entry.timestamp,
+				retainedUserMessages && retainedUserMessages.length > 0 ? retainedUserMessages : undefined,
+			);
+		}
 
 		// These don't contribute to conversation content
 		case "thinking_level_change":

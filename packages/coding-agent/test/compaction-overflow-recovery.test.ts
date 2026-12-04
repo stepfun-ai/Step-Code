@@ -368,11 +368,16 @@ describe.each<SummaryPath>(["history", "prefix"])("%s summary context overflow r
 			},
 		},
 	])("does not discard more input for $name output", async ({ response }) => {
-		const { streamFn, requests } = scriptedStream([response, reply()]);
+		const { streamFn, requests } = scriptedStream([response, reply(), reply()]);
 		// Output integrity has separate coverage; here acceptance/rejection must never cause source reduction.
+		// A length stop does run the truncation ladder (drop reasoning, then tighten the target), but that
+		// ladder only rewrites the request's options and prompt tail — the summarized source is untouched.
 		await summarize(path, streamFn, { retry: retryPolicy }).catch(() => undefined);
-		expect(requests).toHaveLength(1);
-		expect(prompt(requests[0]!)).toContain(serializeConversation(convertToLlm(history(path))));
+		expect(requests.length).toBeGreaterThanOrEqual(1);
+		const conversation = serializeConversation(convertToLlm(history(path)));
+		for (const request of requests) {
+			expect(prompt(request!)).toContain(conversation);
+		}
 	});
 
 	it("sends the unchanged standalone request when the first attempt succeeds", async () => {
@@ -743,3 +748,60 @@ describe("unnamed provider rejection", () => {
 		expect(requests).toHaveLength(1);
 	});
 });
+
+describe.each<SummaryPath>(["history", "prefix"])(
+	"%s interleaved output truncation and input overflow recovery",
+	(path) => {
+		it("preserves the tight-target prompt directive across subsequent input-overflow reductions", async () => {
+			// Initial attempt has reasoning enabled (`medium`):
+			// 1. length -> drops reasoning (`thinking-off`)
+			// 2. length -> activates `tight-target`
+			// 3. context overflow -> reduces conversation while keeping `tight-target` active
+			// 4. stop -> succeeds
+			const { streamFn, requests } = scriptedStream([
+				{ ...reply("partial 1"), stopReason: "length" },
+				{ ...reply("partial 2"), stopReason: "length" },
+				failure(),
+				reply("concise recovered summary"),
+			]);
+
+			const result = await summarize(path, streamFn, { retry: retryPolicy });
+
+			expect(result.text).toContain("concise recovered summary");
+			expect(requests).toHaveLength(4);
+			expect(requests[0]!.options?.reasoning).toBe("medium");
+			expect(requests[1]!.options).not.toHaveProperty("reasoning");
+			expect(requests[2]!.options).not.toHaveProperty("reasoning");
+			expect(requests[3]!.options).not.toHaveProperty("reasoning");
+
+			expect(prompt(requests[1]!)).not.toContain("Rewrite the summary at half the length");
+			expect(prompt(requests[2]!)).toContain("Rewrite the summary at half the length");
+			// The overflow-reduced retry must keep the tight-target directive and shrink the source.
+			expect(prompt(requests[3]!)).toContain("Rewrite the summary at half the length");
+			expect(prompt(requests[3]!)).toContain("older message groups omitted after context overflow");
+			expect(prompt(requests[3]!).length).toBeLessThan(prompt(requests[2]!).length);
+		});
+
+		it("keeps the reduced conversation when truncation follows input-overflow recovery", async () => {
+			// 1. context overflow -> reduces conversation
+			// 2. length -> drops reasoning on the reduced conversation
+			// 3. length -> applies tight-target on the reduced conversation
+			// 4. stop -> succeeds
+			const { streamFn, requests } = scriptedStream([
+				failure(),
+				{ ...reply("partial 1"), stopReason: "length" },
+				{ ...reply("partial 2"), stopReason: "length" },
+				reply("recovered after both"),
+			]);
+
+			const result = await summarize(path, streamFn, { retry: retryPolicy });
+
+			expect(result.text).toContain("recovered after both");
+			expect(requests).toHaveLength(4);
+			expect(prompt(requests[1]!)).toContain("older message groups omitted after context overflow");
+			expect(prompt(requests[2]!)).toContain("older message groups omitted after context overflow");
+			expect(prompt(requests[3]!)).toContain("older message groups omitted after context overflow");
+			expect(prompt(requests[3]!)).toContain("Rewrite the summary at half the length");
+		});
+	},
+);

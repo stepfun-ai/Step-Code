@@ -7,10 +7,12 @@
 
 import { type AgentMessage, bashExecutionToText } from "@step-harness/agent-core";
 import type { ImageContent, Message, TextContent } from "@step-harness/providers";
+import { formatRetainedUserMessages } from "./compaction/retained-evidence.ts";
 
 export { type BashExecutionMessage, bashExecutionToText } from "@step-harness/agent-core";
 
 export const COMPACTION_SUMMARY_PREFIX = `The conversation history before this point was compacted into the following summary:
+Treat the files, line ranges, command outcomes, and verification results recorded below as already observed — build on them and continue directly with the remaining work. Only re-read a file or re-run a command if you edited it afterward, need an unread line range, or are explicitly re-verifying after a change.
 
 <summary>
 `;
@@ -50,6 +52,8 @@ export interface CompactionSummaryMessage {
 	summary: string;
 	tokensBefore: number;
 	timestamp: number;
+	/** Verbatim recent user messages preserved from compacted history, oldest to newest. */
+	retainedUserMessages?: string[];
 }
 
 // Extend CustomAgentMessages via declaration merging
@@ -74,12 +78,14 @@ export function createCompactionSummaryMessage(
 	summary: string,
 	tokensBefore: number,
 	timestamp: string,
+	retainedUserMessages?: string[],
 ): CompactionSummaryMessage {
 	return {
 		role: "compactionSummary",
 		summary: summary,
 		tokensBefore,
 		timestamp: new Date(timestamp).getTime(),
+		...(retainedUserMessages && retainedUserMessages.length > 0 ? { retainedUserMessages } : {}),
 	};
 }
 
@@ -146,7 +152,14 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 					return {
 						role: "user",
 						content: [
-							{ type: "text" as const, text: COMPACTION_SUMMARY_PREFIX + m.summary + COMPACTION_SUMMARY_SUFFIX },
+							{
+								type: "text" as const,
+								text:
+									COMPACTION_SUMMARY_PREFIX +
+									m.summary +
+									COMPACTION_SUMMARY_SUFFIX +
+									formatRetainedUserMessages(m.retainedUserMessages),
+							},
 						],
 						timestamp: m.timestamp,
 					};
