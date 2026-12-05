@@ -3,6 +3,7 @@
  * Used by auth-storage.ts and model-registry.ts.
  */
 
+import { childEnvironment } from "@step-harness/agent-core";
 import { execSync, spawnSync } from "child_process";
 import { getShellConfig, withGitBashPath } from "../utils/shell.ts";
 
@@ -157,7 +158,9 @@ function executeWithConfiguredShell(command: string): { executed: boolean; value
 		const result = spawnSync(shell, commandFromStdin ? args : [...args, command], {
 			encoding: "utf-8",
 			input: commandFromStdin ? command : undefined,
-			env: withGitBashPath(shell, process.env),
+			// A configured value command runs the user's shell, not ours: the host's launch mode is
+			// not part of its environment.
+			env: withGitBashPath(shell, childEnvironment()),
 			timeout: 10000,
 			stdio: [commandFromStdin ? "pipe" : "ignore", "pipe", "ignore"],
 			shell: false,
@@ -189,6 +192,8 @@ function executeWithDefaultShell(command: string): string | undefined {
 			encoding: "utf-8",
 			timeout: 10000,
 			stdio: ["ignore", "pipe", "ignore"],
+			// Same rule as the configured-shell branch: the command is the user's.
+			env: childEnvironment(),
 		});
 		return output.trim() || undefined;
 	} catch {

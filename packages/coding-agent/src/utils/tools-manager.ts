@@ -1,3 +1,4 @@
+import { childEnvironment } from "@step-harness/agent-core";
 import { type SpawnSyncReturns, spawnSync } from "child_process";
 import { chmodSync, createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync } from "fs";
 import { arch, platform } from "os";
@@ -77,7 +78,7 @@ const TOOLS: Record<string, ToolConfig> = {
 // same spawn-and-swallow-ENOENT dance.
 export function commandExists(cmd: string): boolean {
 	try {
-		const result = spawnSync(cmd, ["--version"], { stdio: "pipe" });
+		const result = spawnSync(cmd, ["--version"], { env: childEnvironment(), stdio: "pipe" });
 		// Check for ENOENT error (command not found)
 		return result.error === undefined || result.error === null;
 	} catch {
@@ -179,7 +180,7 @@ function formatSpawnFailure(result: SpawnSyncReturns<Buffer>): string {
 }
 
 function runExtractionCommand(command: string, args: string[]): string | null {
-	const result = spawnSync(command, args, { stdio: "pipe" });
+	const result = spawnSync(command, args, { env: childEnvironment(), stdio: "pipe" });
 	if (!result.error && result.status === 0) {
 		return null;
 	}

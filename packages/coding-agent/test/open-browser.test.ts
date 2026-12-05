@@ -24,4 +24,20 @@ describe("best-effort browser launch", () => {
 		});
 		expect(() => openBrowser("https://example.test")).not.toThrow();
 	});
+	it("starts the browser from a clean environment, not the host's launch mode", () => {
+		// A launcher hands its environment to the browser: the host's own Node-mode flag
+		// would start an Electron-based browser as Node instead of as an application.
+		const child = Object.assign(new EventEmitter(), { unref: vi.fn() });
+		spawn.mockReturnValue(child);
+		const previous = process.env.ELECTRON_RUN_AS_NODE;
+		process.env.ELECTRON_RUN_AS_NODE = "1";
+		try {
+			openBrowser("https://example.test");
+		} finally {
+			if (previous === undefined) delete process.env.ELECTRON_RUN_AS_NODE;
+			else process.env.ELECTRON_RUN_AS_NODE = previous;
+		}
+		const env = spawn.mock.calls[0]?.[2]?.env as NodeJS.ProcessEnv;
+		expect(Object.keys(env).filter((name) => name.toUpperCase() === "ELECTRON_RUN_AS_NODE")).toEqual([]);
+	});
 });

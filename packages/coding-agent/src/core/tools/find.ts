@@ -1,6 +1,7 @@
 import { stat as fsStat } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import type { AgentTool } from "@step-harness/agent-core";
+import { childEnvironment } from "@step-harness/agent-core";
 import { Text } from "@step-harness/pi-tui";
 import { spawn, spawnSync } from "child_process";
 import { minimatch } from "minimatch";
@@ -208,7 +209,7 @@ function createFdBackend(fdPath: string): FileListBackend {
 				}
 				args.push("--", effectivePattern, params.searchPath);
 
-				const child = spawn(fdPath, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+				const child = spawn(fdPath, args, { cwd, env: childEnvironment(), stdio: ["ignore", "pipe", "pipe"] });
 				const rl = createInterface({ input: child.stdout });
 				let stderr = "";
 				const lines: string[] = [];
@@ -281,6 +282,7 @@ function runNullSeparatedListing(
 		}
 		const child = spawn(command, args, {
 			cwd: options.cwd,
+			env: childEnvironment(),
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 		let buffer = Buffer.alloc(0);
