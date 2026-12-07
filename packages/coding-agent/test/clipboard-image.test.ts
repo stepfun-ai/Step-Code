@@ -1,6 +1,6 @@
 import type { SpawnSyncReturns } from "child_process";
 import { writeFileSync } from "fs";
-import { beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 const mocks = vi.hoisted(() => {
 	return {
@@ -75,7 +75,13 @@ describe("readClipboardImage", () => {
 		mocks.clipboard.getImageBinary.mockReset();
 	});
 
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
 	test("Wayland: uses wl-paste and never calls clipboard", async () => {
+		vi.stubEnv("ELECTRON_RUN_AS_NODE", "1");
+		vi.stubEnv("CLIPBOARD_ENV_KEEP", "kept");
 		mocks.clipboard.hasImage.mockImplementation(() => {
 			throw new Error("clipboard.hasImage should not be called on Wayland");
 		});
@@ -95,6 +101,11 @@ describe("readClipboardImage", () => {
 		expect(result).not.toBeNull();
 		expect(result?.mimeType).toBe("image/png");
 		expect(Array.from(result?.bytes ?? [])).toEqual([1, 2, 3]);
+		for (const [, , options] of mocks.spawnSync.mock.calls) {
+			const env = (options as { env?: NodeJS.ProcessEnv }).env;
+			expect(Object.keys(env ?? {}).filter((name) => name.toUpperCase() === "ELECTRON_RUN_AS_NODE")).toEqual([]);
+			expect(env?.CLIPBOARD_ENV_KEEP).toBe("kept");
+		}
 	});
 
 	test("Wayland: falls back to xclip when wl-paste is missing", async () => {
@@ -203,6 +214,8 @@ describe("readClipboardImage", () => {
 	});
 
 	test("macOS: falls back to AppleScript when native image decoding rejects the pasteboard image", async () => {
+		vi.stubEnv("ELECTRON_RUN_AS_NODE", "1");
+		vi.stubEnv("CLIPBOARD_ENV_KEEP", "kept");
 		mocks.clipboard.hasImage.mockReturnValue(true);
 		mocks.clipboard.getImageBinary.mockRejectedValue(new Error("unsupported TIFF representation"));
 		mocks.execFile.mockImplementation((command, args, _options, callback) => {
@@ -220,6 +233,11 @@ describe("readClipboardImage", () => {
 
 		expect(result).toEqual({ bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47]), mimeType: "image/png" });
 		expect(mocks.execFile).toHaveBeenCalledOnce();
+		const options = mocks.execFile.mock.calls[0]?.[2] as { env?: NodeJS.ProcessEnv };
+		expect(Object.keys(options.env ?? {}).filter((name) => name.toUpperCase() === "ELECTRON_RUN_AS_NODE")).toEqual(
+			[],
+		);
+		expect(options.env?.CLIPBOARD_ENV_KEEP).toBe("kept");
 	});
 });
 

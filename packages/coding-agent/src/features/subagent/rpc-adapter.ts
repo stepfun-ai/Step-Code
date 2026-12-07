@@ -229,12 +229,12 @@ export function resolveSubagentTurnIdleTimeoutMs(
  */
 export function buildSubagentChildEnv(
 	input: StepSubagentRunInput,
-	invocation?: { readonly command: string },
+	invocation: ReturnType<typeof currentStepInvocation>,
 ): NodeJS.ProcessEnv {
 	// The child starts from a clean environment: the parent's launch mode is not part of its contract.
 	// Only our own Electron binary running a script needs Node mode to start at all.
 	const base =
-		invocation?.command === process.execPath && isElectronNodeHost() ? nodeModeEnvironment() : childEnvironment();
+		invocation.command === process.execPath && isElectronNodeHost() ? nodeModeEnvironment() : childEnvironment();
 	return {
 		...base,
 		[CHILD_MARKER]: "1",

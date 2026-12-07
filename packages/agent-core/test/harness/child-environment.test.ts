@@ -1,3 +1,7 @@
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
 	childEnvironment,
@@ -16,9 +20,15 @@ describe("child-environment", () => {
 		expect(childEnvironment(source)).toEqual({ PATH: "/bin", HOME: "/home/me" });
 	});
 
-	it("matches the selector case-insensitively, as Windows does", () => {
-		// A lower-case spelling would survive a plain `delete env.ELECTRON_RUN_AS_NODE`.
-		expect(childEnvironment({ electron_run_as_node: "1", PATH: "/bin" })).toEqual({ PATH: "/bin" });
+	it("matches the selector case-insensitively on Windows", () => {
+		expect(childEnvironment({ electron_run_as_node: "1", PATH: "/bin" }, "win32")).toEqual({ PATH: "/bin" });
+	});
+
+	it("preserves distinct lower-case variables on POSIX", () => {
+		expect(childEnvironment({ electron_run_as_node: "user-value", PATH: "/bin" }, "darwin")).toEqual({
+			electron_run_as_node: "user-value",
+			PATH: "/bin",
+		});
 	});
 
 	it("never mutates its input", () => {
@@ -31,25 +41,65 @@ describe("child-environment", () => {
 		expect(nodeModeEnvironment({ PATH: "/bin" })).toEqual({ PATH: "/bin", [ELECTRON_NODE_MODE_VARIABLE]: "1" });
 	});
 
-	it("drops NODE_OPTIONS for an Electron-mode child", () => {
-		// Electron rejects most NODE_OPTIONS in a packaged app, but only filters them when an
-		// unrelated process started it; our own binary starting our own binary inherits them and
-		// a stale --require stops the child before it runs.
-		expect(nodeModeEnvironment({ PATH: "/bin", NODE_OPTIONS: "--require=/gone.cjs" })).toEqual({
+	it("keeps only preload and loader options for an Electron-mode child", () => {
+		expect(
+			nodeModeEnvironment({
+				PATH: "/bin",
+				NODE_OPTIONS: "--require=/preload.cjs --inspect=9229 --max-old-space-size=4096",
+			}),
+		).toEqual({
 			PATH: "/bin",
+			NODE_OPTIONS: "--require=/preload.cjs",
 			[ELECTRON_NODE_MODE_VARIABLE]: "1",
 		});
-		expect(nodeModeEnvironment({ node_options: "--inspect" })).toEqual({ [ELECTRON_NODE_MODE_VARIABLE]: "1" });
+		expect(
+			nodeModeEnvironment({
+				NODE_OPTIONS: '--import "file:///source with spaces/loader.mjs" --loader=/legacy.cjs -r ./register.cjs',
+			}),
+		).toEqual({
+			NODE_OPTIONS: '--import "file:///source with spaces/loader.mjs" --loader=/legacy.cjs -r ./register.cjs',
+			[ELECTRON_NODE_MODE_VARIABLE]: "1",
+		});
+		expect(nodeModeEnvironment({ node_options: "--inspect" }, "darwin")).toEqual({
+			node_options: "--inspect",
+			[ELECTRON_NODE_MODE_VARIABLE]: "1",
+		});
+		expect(nodeModeEnvironment({ node_options: "--inspect" }, "win32")).toEqual({
+			[ELECTRON_NODE_MODE_VARIABLE]: "1",
+		});
 	});
 
-	it("drops a stale spelling instead of keeping both", () => {
-		expect(nodeModeEnvironment({ electron_run_as_node: "1" })).toEqual({ [ELECTRON_NODE_MODE_VARIABLE]: "1" });
+	it("starts a real child with the filtered preload hooks", () => {
+		const directory = mkdtempSync(join(tmpdir(), "step-node-options-"));
+		try {
+			const preload = join(directory, "preload.cjs");
+			writeFileSync(preload, 'process.env.PR386_PRELOAD = "seen";\n', "utf8");
+			const env = nodeModeEnvironment(
+				{ ...process.env, NODE_OPTIONS: `--require=${preload} --inspect=9229` },
+				"darwin",
+			);
+			const child = spawnSync(process.execPath, ["-e", 'process.stdout.write(process.env.PR386_PRELOAD ?? "")'], {
+				env,
+				encoding: "utf8",
+			});
+			expect(child.status, child.stderr).toBe(0);
+			expect(child.stdout).toBe("seen");
+			expect(env.NODE_OPTIONS).toBe(`--require=${preload}`);
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("drops a stale Windows spelling instead of keeping both", () => {
+		expect(nodeModeEnvironment({ electron_run_as_node: "1" }, "win32")).toEqual({
+			[ELECTRON_NODE_MODE_VARIABLE]: "1",
+		});
 	});
 
 	it("strips in place and is safe to repeat", () => {
 		const env: NodeJS.ProcessEnv = { PATH: "/bin", ELECTRON_RUN_AS_NODE: "1", electron_run_as_node: "1" };
-		stripNodeModeSelector(env);
-		stripNodeModeSelector(env);
+		stripNodeModeSelector(env, "win32");
+		stripNodeModeSelector(env, "win32");
 		expect(env).toEqual({ PATH: "/bin" });
 	});
 

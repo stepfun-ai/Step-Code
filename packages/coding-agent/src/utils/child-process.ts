@@ -11,10 +11,16 @@ import {
 	type StdioPipe,
 } from "node:child_process";
 import type { Readable } from "node:stream";
+import { childEnvironment } from "@step-harness/agent-core";
 import crossSpawn from "cross-spawn";
 
 const EXIT_STDIO_GRACE_MS = 100;
 
+/**
+ * Spawn through the shared child-environment boundary. When `options.env` is
+ * omitted the child starts from `childEnvironment()`. Callers launching our own
+ * Electron binary must pass `nodeModeEnvironment()` explicitly.
+ */
 export function spawnProcess(
 	command: string,
 	args: string[],
@@ -22,17 +28,22 @@ export function spawnProcess(
 ): ChildProcessByStdio<null, Readable, Readable>;
 export function spawnProcess(command: string, args: string[], options: SpawnOptions): ChildProcess;
 export function spawnProcess(command: string, args: string[], options: SpawnOptions): ChildProcess {
-	return process.platform === "win32" ? crossSpawn(command, args, options) : nodeSpawn(command, args, options);
+	const env = options.env === undefined ? childEnvironment() : options.env;
+	return process.platform === "win32"
+		? crossSpawn(command, args, { ...options, env })
+		: nodeSpawn(command, args, { ...options, env });
 }
 
+/** Synchronous counterpart of `spawnProcess`, with the same environment default. */
 export function spawnProcessSync(
 	command: string,
 	args: string[],
 	options: SpawnSyncOptionsWithStringEncoding,
 ): SpawnSyncReturns<string> {
+	const env = options.env === undefined ? childEnvironment() : options.env;
 	return process.platform === "win32"
-		? crossSpawn.sync(command, args, options)
-		: nodeSpawnSync(command, args, options);
+		? crossSpawn.sync(command, args, { ...options, env })
+		: nodeSpawnSync(command, args, { ...options, env });
 }
 
 /**

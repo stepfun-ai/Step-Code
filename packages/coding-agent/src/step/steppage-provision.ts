@@ -3,6 +3,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { childEnvironment } from "@step-harness/agent-core";
 import lockfile from "proper-lockfile";
 import { resolveStepHomeDir } from "./environment.ts";
 import type { StepPluginProvision } from "./plugins.ts";
@@ -38,7 +39,11 @@ export function isManagedStepPageCommand(
 async function runInstaller(script: string, env: NodeJS.ProcessEnv, signal: AbortSignal): Promise<void> {
 	signal.throwIfAborted();
 	await new Promise<void>((resolve, reject) => {
-		const child = spawn("sh", ["-c", script], { env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+		const child = spawn("sh", ["-c", script], {
+			env: childEnvironment(env),
+			detached: true,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
 		let failure: Error | undefined;
 		let stderr = "";
 		const stop = (error: Error) => {
@@ -82,7 +87,12 @@ async function findHealthyStepPage(env: NodeJS.ProcessEnv, signal?: AbortSignal)
 	for (const command of ["steppage-mcp", managed]) {
 		signal?.throwIfAborted();
 		try {
-			const result = await execFileAsync(command, ["--version"], { env, signal, timeout: 5_000, maxBuffer: 8_192 });
+			const result = await execFileAsync(command, ["--version"], {
+				env: childEnvironment(env),
+				signal,
+				timeout: 5_000,
+				maxBuffer: 8_192,
+			});
 			if (/^v?\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/u.test(result.stdout.trim())) return command;
 		} catch {
 			signal?.throwIfAborted();
@@ -95,7 +105,7 @@ async function findHealthyStepPage(env: NodeJS.ProcessEnv, signal?: AbortSignal)
 export async function ensureStepPageReady(
 	input: { env?: NodeJS.ProcessEnv; signal?: AbortSignal; platform?: NodeJS.Platform } = {},
 ): Promise<StepPageReadiness> {
-	const env = input.env ?? process.env;
+	const env = childEnvironment(input.env ?? process.env);
 	const compromised = new AbortController();
 	const signal = AbortSignal.any([compromised.signal, ...(input.signal ? [input.signal] : [])]);
 	signal?.throwIfAborted();
@@ -132,7 +142,9 @@ export async function ensureStepPageReady(
 		if (available) return { command: available, installed: false };
 		let nodeVersion: string;
 		try {
-			nodeVersion = (await execFileAsync("node", ["--version"], { env, signal, timeout: 5_000 })).stdout.trim();
+			nodeVersion = (
+				await execFileAsync("node", ["--version"], { env: childEnvironment(env), signal, timeout: 5_000 })
+			).stdout.trim();
 		} catch {
 			signal?.throwIfAborted();
 			throw new Error("Node.js >= 20 is required for StepPage; install Node.js and retry.");

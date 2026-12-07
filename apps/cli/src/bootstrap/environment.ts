@@ -30,5 +30,7 @@ process.env.STEPCODE_ENTRYPOINT ??= "1";
 // or config.ts resolves the generic storage root. The rule and its allowlist entry
 // live in `scripts/check-node-mode-selector.mjs`.
 for (const name of Object.keys(process.env)) {
-	if (name.toUpperCase() === "ELECTRON_RUN_AS_NODE") delete process.env[name];
+	const matches =
+		process.platform === "win32" ? name.toUpperCase() === "ELECTRON_RUN_AS_NODE" : name === "ELECTRON_RUN_AS_NODE";
+	if (matches) delete process.env[name];
 }

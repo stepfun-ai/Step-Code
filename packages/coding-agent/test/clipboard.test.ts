@@ -105,6 +105,8 @@ describe("readClipboardText", () => {
 		mockedPlatform.mockReturnValue("linux");
 		mocks.isWaylandSession.mockReturnValue(true);
 		vi.stubEnv("WAYLAND_DISPLAY", "wayland-0");
+		vi.stubEnv("ELECTRON_RUN_AS_NODE", "1");
+		vi.stubEnv("CLIPBOARD_ENV_KEEP", "kept");
 		mockedExecFileSync.mockReturnValue("Wayland text");
 		mocks.clipboard.getText.mockResolvedValue("stale X11 text");
 
@@ -113,7 +115,13 @@ describe("readClipboardText", () => {
 			encoding: "utf8",
 			maxBuffer: 50 * 1024 * 1024,
 			timeout: 5000,
+			env: expect.any(Object),
 		});
+		const options = mockedExecFileSync.mock.calls[0]?.[2] as { env?: NodeJS.ProcessEnv };
+		expect(Object.keys(options.env ?? {}).filter((name) => name.toUpperCase() === "ELECTRON_RUN_AS_NODE")).toEqual(
+			[],
+		);
+		expect(options.env?.CLIPBOARD_ENV_KEEP).toBe("kept");
 		expect(mocks.clipboard.getText).not.toHaveBeenCalled();
 	});
 
@@ -174,6 +182,8 @@ describe("copyToClipboard", () => {
 	});
 
 	test("local shell fallback success skips OSC 52", async () => {
+		vi.stubEnv("ELECTRON_RUN_AS_NODE", "1");
+		vi.stubEnv("CLIPBOARD_ENV_KEEP", "kept");
 		mocks.clipboard.setText.mockRejectedValue(new Error("native failed"));
 		mockedExecSync.mockReturnValue(Buffer.alloc(0));
 
@@ -183,7 +193,13 @@ describe("copyToClipboard", () => {
 			input: "hello",
 			stdio: ["pipe", "ignore", "ignore"],
 			timeout: 5000,
+			env: expect.any(Object),
 		});
+		const options = mockedExecSync.mock.calls[0]?.[1] as { env?: NodeJS.ProcessEnv };
+		expect(Object.keys(options.env ?? {}).filter((name) => name.toUpperCase() === "ELECTRON_RUN_AS_NODE")).toEqual(
+			[],
+		);
+		expect(options.env?.CLIPBOARD_ENV_KEEP).toBe("kept");
 		expect(osc52Writes()).toHaveLength(0);
 	});
 

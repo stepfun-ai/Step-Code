@@ -47,7 +47,7 @@ export interface StepUpdateCommandInput {
 }
 
 export async function runStepUpdateCommand(input: StepUpdateCommandInput = {}): Promise<number> {
-	const env = input.env ?? process.env;
+	const env = childEnvironment(input.env ?? process.env);
 	const executablePath = await resolveUpdateExecutablePath(input.executablePath, env);
 	if (!executablePath) {
 		process.stderr.write("This installation is not a standalone Step binary and cannot self-update.\n");
@@ -131,7 +131,10 @@ export async function runStepUpdateCommand(input: StepUpdateCommandInput = {}): 
 		// Run the installed version's preparation code, never the old updater's
 		// manifest assumptions. Optional resources must not roll back a good Step.
 		try {
-			const child = spawn(path.join(installDir, binaryName), ["mcp", "prepare"], { env, stdio: "inherit" });
+			const child = spawn(path.join(installDir, binaryName), ["mcp", "prepare"], {
+				env: childEnvironment(env),
+				stdio: "inherit",
+			});
 			const code = await waitForChildProcess(child);
 			if (code !== 0)
 				process.stderr.write(
@@ -278,7 +281,7 @@ export async function writeStepSkippedUpdateVersion(storageRootDir: string, vers
  * disabled outcome. No readline or terminal data listener is installed here.
  */
 export async function maybeUpdateStep(input: StepUpdateInput): Promise<StepUpdateOutcome> {
-	const env = input.env ?? process.env;
+	const env = childEnvironment(input.env ?? process.env);
 	if (!shouldCheckStepUpdate(input, env)) return "disabled";
 
 	const currentVersion = normalizeStepReleaseVersion(input.version.value);
@@ -429,7 +432,7 @@ export async function installLatestStepRelease(input: StepUpdateInstallInput): P
 			return { ok: false, message: `failed to download ${installer.scriptName} (${response.status})` };
 		await writeFile(scriptPath, await response.text(), { encoding: "utf8", mode: 0o755 });
 		const { code, output } = await runCommand(installer.command, installer.buildArgs(scriptPath, input.installDir), {
-			...process.env,
+			...childEnvironment(),
 			STEP_RELEASE_BASE_URL: input.releaseBaseUrl,
 			STEP_VERSION: "latest",
 			STEP_INSTALL_DIR: input.installDir,
@@ -662,7 +665,7 @@ function runCommand(
 		// Capture instead of inherit: the TUI renders full-screen, so inherited
 		// child output is overwritten before the user can read it. The captured
 		// output is surfaced in the failure message instead.
-		const child = spawn(command, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+		const child = spawn(command, args, { env: childEnvironment(env), stdio: ["ignore", "pipe", "pipe"] });
 		const chunks: Buffer[] = [];
 		child.stdout?.on("data", (chunk: Buffer) => {
 			chunks.push(chunk);
@@ -678,15 +681,20 @@ function runCommand(
 }
 
 async function relaunchStepBinary(input: StepUpdateRelaunchInput): Promise<void> {
+	const env = childEnvironment(input.env);
 	const processWithExecve = process as NodeJS.Process & {
 		execve?: (file: string, args: string[], env: NodeJS.ProcessEnv) => void;
 	};
 	if (typeof processWithExecve.execve === "function") {
-		processWithExecve.execve(input.binaryPath, [input.binaryPath, ...input.argv], input.env);
+		processWithExecve.execve(input.binaryPath, [input.binaryPath, ...input.argv], env);
 		return;
 	}
 	await new Promise<void>((resolve, reject) => {
-		const child = spawn(input.binaryPath, [...input.argv], { cwd: input.cwd, env: input.env, stdio: "inherit" });
+		const child = spawn(input.binaryPath, [...input.argv], {
+			cwd: input.cwd,
+			env: childEnvironment(env),
+			stdio: "inherit",
+		});
 		child.once("error", reject);
 		child.once("exit", (code, signal) => {
 			if (signal) reject(new Error(`updated Step exited with signal ${signal}`));

@@ -5,7 +5,7 @@
  */
 
 import { type ChildProcess, spawn } from "node:child_process";
-import type { AgentMessage, ThinkingLevel } from "@step-harness/agent-core";
+import { type AgentMessage, childEnvironment, type ThinkingLevel } from "@step-harness/agent-core";
 import type { ImageContent } from "@step-harness/providers";
 import type { SessionStats } from "../../core/agent-session.ts";
 import type { BashResult } from "../../core/bash-executor.ts";
@@ -96,7 +96,7 @@ export class RpcClient {
 
 		const childProcess = spawn("node", [cliPath, ...args], {
 			cwd: this.options.cwd,
-			env: { ...process.env, ...this.options.env },
+			env: { ...childEnvironment(), ...childEnvironment(this.options.env ?? {}) },
 			stdio: ["pipe", "pipe", "pipe"],
 		});
 		this.process = childProcess;

@@ -4,7 +4,7 @@
 //
 // `ELECTRON_RUN_AS_NODE` says how *this* process was launched. A child that
 // inherits it is started the same way, and that is wrong for almost every child:
-// a launcher (`open`, `explorer.exe`, `xdg-open`) hands it to the application it
+// a launcher (`open`, `xdg-open`, `explorer.exe`) hands it to the application it
 // starts, so an Electron editor starts as Node, finds no script and exits; a shell
 // hands it to every command the model runs.
 //
@@ -13,274 +13,628 @@
 // rule where it is mechanically checkable:
 //
 //   1. The selector may only be named in code in the allowlisted files below.
-//   2. A spawn of our own binary (`process.execPath`) must pass an explicit
+//   2. A spawn of our own binary (`process.execPath`) must pass a safe explicit
 //      environment. It is the one child whose correctness depends on the selector.
 //   3. A spawn of a desktop launcher (`open`, `xdg-open`, `explorer.exe`,
-//      `rundll32`) must pass an explicit environment. The launcher forwards it to
-//      whatever it opens, which is where the editor bug came from.
+//      `rundll32`, `cmd`, PowerShell) must pass a safe explicit environment.
+//   4. A spawn of a computed command must pass a safe explicit environment.
+//   5. An explicit environment must not be `process.env`, a spread of it, or a
+//      conditional value that can fall back to an inherited environment.
 //
-// It reads source as text, so it is deliberately a gate and not a proof. It is NOT a
-// universal child-environment boundary: any other spawn still inherits the parent
-// environment, and a new one can leak a runtime variable this gate does not know about.
+// The gate parses TypeScript/JavaScript with the repository's TypeScript compiler.
+// It is still not a universal child-environment boundary: a wrapper that takes the
+// command and options from its caller can hide a spawn, and an identifier can hide
+// an unsafe environment. The runtime default therefore belongs in the shared spawn
+// wrapper; this gate prevents direct escapes from reintroducing the regression.
 //
-// Known holes, none of which can hide the regression this gate exists for (a launch
-// site naming the selector, or an obvious spawn of our binary / a launcher / a computed
-// command): a module reached through `import("node:child_process")` and called as
-// `mod.spawn(...)`, and any wrapper that takes the command and options from its caller
-// and spawns with no options. Closing them needs every spawn to take an explicit
-// environment through one wrapper — a separate change. This file does not claim to do it.
-//
-// A comment may mention the name to explain the rule; only code lines count.
-// Test files are out of scope: they assert on the name on purpose.
+// Test files and examples are out of scope: tests assert on the name on purpose,
+// and examples must use the same explicit environment helpers as production code.
 //
 // Zone: packages/*/src, apps/*/src, apps/*/scripts, scripts.
 // Run:  node scripts/check-node-mode-selector.mjs
 //       node scripts/check-node-mode-selector.mjs --self-test
 
 import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 
 const scriptDirectory = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(scriptDirectory, "..");
 
-const SELECTOR = /ELECTRON_RUN_AS_NODE/i;
+const SELECTOR = "ELECTRON_RUN_AS_NODE";
+const SPAWN_FAMILY = new Set(["spawn", "spawnSync", "exec", "execFile", "execFileSync", "execSync", "fork"]);
+const CHILD_PROCESS_MODULES = new Set(["node:child_process", "child_process"]);
+const CROSS_SPAWN_MODULE = "cross-spawn";
 
-/**
- * Files that may name the selector in code, each for one reason:
- * - the helper that defines the rule;
- * - the Desktop shell that starts the host in Node mode (the one legitimate use);
- * - the private `node` shim that gives a script a Node runtime by name;
- * - the CLI and Web entry bootstraps, which strip it before the coding-agent
- *   barrel is evaluated and therefore cannot import the helper;
- * - deliberate Node-mode children of their own: a plugin CLI runtime and
- *   StepPage's host runtime;
- * - this gate, which has to match the name it forbids.
- */
+/** Files that may name the selector in code, each for one reason. */
 const ALLOWED = new Set([
 	"packages/agent-core/src/harness/env/child-environment.ts",
 	"apps/desktop/src/server-host.ts",
 	"apps/desktop/src/node-environment.ts",
 	"apps/cli/src/bootstrap/environment.ts",
 	"apps/web/src/bootstrap.ts",
-	"packages/coding-agent/src/step/plugin-dependencies.ts",
-	"packages/coding-agent/src/step/steppage-provision.ts",
 	"scripts/check-node-mode-selector.mjs",
 ]);
 
 /** Launchers that pass their environment on to the application they open. */
-const LAUNCHERS = new Set(["open", "xdg-open", "explorer.exe", "rundll32", "cmd.exe"]);
+const LAUNCHERS = new Set([
+	"open",
+	"xdg-open",
+	"explorer.exe",
+	"rundll32",
+	"rundll32.exe",
+	"cmd",
+	"cmd.exe",
+	"powershell",
+	"powershell.exe",
+	"pwsh",
+	"pwsh.exe",
+	"sh",
+	"bash",
+	"zsh",
+	"fish",
+	"dash",
+	"ksh",
+	"ash",
+	"osascript",
+]);
 
-/**
- * Files exempt from rule 4 (a dynamic command must pass an environment). Each
- * spawns only a resolved system tool, and the TUI cannot reach the helper at all:
- * the layering rules keep `packages/tui` free of agent imports.
- */
-const DYNAMIC_COMMAND_ALLOWED = new Set(["packages/tui/src/autocomplete.ts"]);
+/** Files exempt from spawn environment rules because the TUI cannot import the helper. */
+const DYNAMIC_COMMAND_ALLOWED = new Set(["packages/tui/src/autocomplete.ts", "packages/tui/src/terminal-image.ts"]);
 
-// A method that shares a name (`repository.fork()`, `store.exec()`) is not a process spawn.
-const SPAWN_CALL = /(?<![.\w$])(?:spawn|spawnSync|execFile|execFileSync|execSync|fork)\s*\(/g;
+/** The shared wrapper owns the default and must be able to forward an explicit environment. */
+const SPAWN_BOUNDARY_FILES = new Set(["packages/coding-agent/src/utils/child-process.ts"]);
 
-const SOURCE_ROOTS = ["packages", "apps", "scripts"];
-
-function normalize(p) {
-	return p.replace(/\\/g, "/");
+function normalize(path) {
+	return path.replace(/\\/g, "/");
 }
 
-/** True for a line that is entirely a comment: `//`, `/*` or ` *` continuation. */
-function isCommentLine(line) {
-	const trimmed = line.trimStart();
-	return trimmed.startsWith("//") || trimmed.startsWith("*") || trimmed.startsWith("/*");
-}
-
-/** Runtime code only: build and release scripts under `scripts/` run under plain Node, never a host. */
 function isRuntimeSource(repoRelPath) {
-	const n = normalize(repoRelPath);
-	return /^(?:packages|apps)\/[^/]+\/src\//.test(n);
+	return /^(?:packages|apps)\/[^/]+\/src\//u.test(normalize(repoRelPath));
 }
 
 function isTestFile(repoRelPath) {
-	const n = normalize(repoRelPath);
-	return /(?:^|\/)test\//.test(n) || /\.(?:test|spec)\.[cm]?(?:ts|js)x?$/.test(n);
+	const path = normalize(repoRelPath);
+	return /(?:^|\/)test\//u.test(path) || /\.(?:test|spec)\.[cm]?(?:ts|js)x?$/u.test(path);
 }
 
-/**
- * Replace the contents of string literals, template-literal text and comments with
- * spaces, keeping newlines and indices. Code inside a `${…}` interpolation is still
- * code and stays visible; code inside a plain template body is a different program
- * (the parent-death supervisor is built that way), so it is masked. Masking keeps
- * every offset usable against the original text.
- */
-export function maskNonCode(text) {
-	const out = text.split("");
-	const blank = (from, to) => {
-		for (let i = from; i < to && i < out.length; i++) if (out[i] !== "\n") out[i] = " ";
-	};
-	// `template` entries resume template-text scanning after their interpolation closes.
-	const stack = [{ kind: "code", brace: 0 }];
-	let index = 0;
-	/** Whether a `/` at this point starts a regex literal rather than a division. */
-	const startsRegex = (at) => {
-		let back = at - 1;
-		while (back >= 0 && /\s/.test(text[back])) back--;
-		if (back < 0) return true;
-		return /[({[,;:=!&|?+\-*%<>~^]/.test(text[back]);
-	};
-	while (index < text.length) {
-		const state = stack[stack.length - 1];
-		const char = text[index];
-		if (state.kind === "code") {
-			const next = text[index + 1];
-			if (char === "/" && next === "/") {
-				const end = text.indexOf("\n", index);
-				const stop = end === -1 ? text.length : end;
-				blank(index, stop);
-				index = stop;
-				continue;
-			}
-			if (char === "/" && next === "*") {
-				const end = text.indexOf("*/", index + 2);
-				const stop = end === -1 ? text.length : end + 2;
-				blank(index, stop);
-				index = stop;
-				continue;
-			}
-			if (char === "/" && startsRegex(index)) {
-				// A regex literal, not a comment: skip to its end so a `//` inside a character
-				// class cannot be mistaken for a line comment and mask real code after it.
-				let cursor = index + 1;
-				let inClass = false;
-				while (cursor < text.length) {
-					if (text[cursor] === "\\") {
-						cursor += 2;
-						continue;
-					}
-					if (text[cursor] === "[") inClass = true;
-					else if (text[cursor] === "]") inClass = false;
-					else if (text[cursor] === "/" && !inClass) break;
-					cursor++;
-				}
-				index = cursor + 1;
-				continue;
-			}
-			if (char === '"' || char === "'") {
-				let cursor = index + 1;
-				while (cursor < text.length) {
-					if (text[cursor] === "\\") {
-						cursor += 2;
-						continue;
-					}
-					if (text[cursor] === char) break;
-					cursor++;
-				}
-				blank(index, cursor + 1);
-				index = cursor + 1;
-				continue;
-			}
-			if (char === "`") {
-				stack.push({ kind: "template" });
-				index++;
-				continue;
-			}
-			if (state.brace > 0) {
-				if (char === "{") state.brace++;
-				else if (char === "}") {
-					state.brace--;
-					if (state.brace === 0) {
-						stack.pop();
-						index++;
-						continue;
-					}
-				}
-			}
-			index++;
-			continue;
-		}
-		// template text
-		if (char === "\\") {
-			blank(index, index + 2);
-			index += 2;
-			continue;
-		}
-		if (char === "`") {
-			stack.pop();
-			index++;
-			continue;
-		}
-		if (char === "$" && text[index + 1] === "{") {
-			stack.push({ kind: "code", brace: 1 });
-			index += 2;
-			continue;
-		}
-		blank(index, index + 1);
-		index++;
+function scriptKind(path) {
+	if (path.endsWith(".tsx")) return ts.ScriptKind.TSX;
+	if (path.endsWith(".jsx")) return ts.ScriptKind.JSX;
+	if (path.endsWith(".mts")) return ts.ScriptKind.TS;
+	if (path.endsWith(".cts")) return ts.ScriptKind.TS;
+	if (path.endsWith(".mjs") || path.endsWith(".cjs")) return ts.ScriptKind.JS;
+	if (path.endsWith(".ts")) return ts.ScriptKind.TS;
+	return ts.ScriptKind.JS;
+}
+
+function unwrapTransparent(node) {
+	while (
+		ts.isParenthesizedExpression(node) ||
+		ts.isAsExpression(node) ||
+		ts.isTypeAssertionExpression(node) ||
+		ts.isNonNullExpression(node) ||
+		ts.isSatisfiesExpression(node) ||
+		ts.isAwaitExpression(node)
+	) {
+		node = node.expression;
 	}
-	return out.join("");
+	return node;
 }
 
-/** The text of the call whose `(` is at `open`, up to its balanced `)`, from the masked text. */
-function callArguments(masked, open) {
-	let depth = 0;
-	for (let i = open; i < masked.length; i++) {
-		if (masked[i] === "(") depth++;
-		else if (masked[i] === ")") {
-			depth--;
-			if (depth === 0) return { start: open + 1, end: i };
+function isChildProcessModule(node) {
+	return ts.isStringLiteralLike(node) && CHILD_PROCESS_MODULES.has(node.text);
+}
+
+function isRequireChildProcess(node) {
+	node = unwrapTransparent(node);
+	if (!ts.isCallExpression(node) || node.arguments.length !== 1) return false;
+	if (ts.isIdentifier(node.expression) && node.expression.text === "require") {
+		return isChildProcessModule(node.arguments[0]);
+	}
+	return (
+		ts.isCallExpression(node.expression) &&
+		ts.isIdentifier(node.expression.expression) &&
+		node.expression.expression.text === "createRequire" &&
+		isChildProcessModule(node.arguments[0])
+	);
+}
+
+function isCrossSpawnModule(node) {
+	return ts.isStringLiteralLike(node) && node.text === CROSS_SPAWN_MODULE;
+}
+
+function isCrossSpawnRequire(node) {
+	node = unwrapTransparent(node);
+	if (!ts.isCallExpression(node) || node.arguments.length !== 1) return false;
+	if (ts.isIdentifier(node.expression) && node.expression.text === "require") return isCrossSpawnModule(node.arguments[0]);
+	return (
+		ts.isCallExpression(node.expression) &&
+		ts.isIdentifier(node.expression.expression) &&
+		node.expression.expression.text === "createRequire" &&
+		isCrossSpawnModule(node.arguments[0])
+	);
+}
+
+function isDynamicImportChildProcess(node) {
+	node = unwrapTransparent(node);
+	return (
+		ts.isCallExpression(node) &&
+		node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+		node.arguments.length === 1 &&
+		isChildProcessModule(node.arguments[0])
+	);
+}
+
+function isPromisifySpawn(node, aliases, namespaces, sourceFile) {
+	if (!ts.isCallExpression(node) || node.arguments.length !== 1) return false;
+	const expression = node.expression;
+	const isPromisify =
+		(ts.isIdentifier(expression) && expression.text === "promisify") ||
+		(ts.isPropertyAccessExpression(expression) && expression.name.text === "promisify");
+	return isPromisify && isSpawnReference(node.arguments[0], aliases, namespaces, sourceFile);
+}
+
+function isBoundSpawn(node, aliases, namespaces, sourceFile) {
+	return (
+		ts.isCallExpression(node) &&
+		ts.isPropertyAccessExpression(node.expression) &&
+		node.expression.name.text === "bind" &&
+		isSpawnReference(node.expression.expression, aliases, namespaces, sourceFile)
+	);
+}
+
+function execSpawnKind(node, aliases, namespaces, sourceFile, execAliases) {
+	node = unwrapTransparent(node);
+	if (ts.isIdentifier(node)) {
+		if (node.text === "exec" || node.text === "execSync") return node.text;
+		return execAliases.get(node.text) ?? null;
+	}
+	if (ts.isPropertyAccessExpression(node)) {
+		return node.name.text === "exec" || node.name.text === "execSync" ? node.name.text : null;
+	}
+	if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) {
+		return node.argumentExpression.text === "exec" || node.argumentExpression.text === "execSync"
+			? node.argumentExpression.text
+			: null;
+	}
+	if (ts.isCallExpression(node)) {
+		const isPromisify =
+			(ts.isIdentifier(node.expression) && node.expression.text === "promisify") ||
+			(ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "promisify");
+		if (isPromisify && node.arguments[0]) {
+			return execSpawnKind(node.arguments[0], aliases, namespaces, sourceFile, execAliases);
+		}
+		if (
+			ts.isPropertyAccessExpression(node.expression) &&
+			node.expression.name.text === "bind" &&
+			isSpawnReference(node.expression.expression, aliases, namespaces, sourceFile)
+		) {
+			return execSpawnKind(node.expression.expression, aliases, namespaces, sourceFile, execAliases);
 		}
 	}
 	return null;
 }
 
-/**
- * Whether the call's own options object supplies an environment.
- *
- * Only a property of the argument that directly carries the options counts, so a
- * nested object (`spawn(c, a, { nested: { env } })`) and an explicit non-value
- * (`env: undefined`) are not mistaken for one — both would leave the child with
- * the inherited environment.
- */
-function passesEnvironment(maskedCall) {
-	let depth = 0;
-	for (let i = 0; i < maskedCall.length; i++) {
-		const char = maskedCall[i];
-		if (char === "{" || char === "(" || char === "[") depth++;
-		else if (char === "}" || char === ")" || char === "]") depth--;
-		else if (depth === 1 && /[A-Za-z_$]/.test(char) && (i === 0 || !/[\w$.]/.test(maskedCall[i - 1]))) {
-			const rest = maskedCall.slice(i);
-			const named = /^env\s*:\s*/.exec(rest);
-			if (named) {
-				const value = rest.slice(named[0].length);
-				return !/^(?:undefined\b|void\s+0\b)/.test(value);
-			}
-			// `{ env }` shorthand.
-			if (/^env\s*[,}]/.test(rest)) return true;
-		}
+function isSpawnReference(node, aliases, namespaces, sourceFile) {
+	node = unwrapTransparent(node);
+	if (ts.isIdentifier(node)) return SPAWN_FAMILY.has(node.text) || aliases.has(node.text);
+	if (ts.isPropertyAccessExpression(node)) {
+		if (!SPAWN_FAMILY.has(node.name.text)) return false;
+		const owner = unwrapTransparent(node.expression);
+		return (
+			namespaces.has(owner.getText(sourceFile)) ||
+			isRequireChildProcess(owner) ||
+			isDynamicImportChildProcess(owner)
+		);
+	}
+	if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) {
+		if (!SPAWN_FAMILY.has(node.argumentExpression.text)) return false;
+		const owner = unwrapTransparent(node.expression);
+		const ownerText = owner.getText(sourceFile);
+		return (
+			namespaces.has(ownerText) ||
+			ownerText === "child_process" ||
+			ownerText === "nodeChildProcess" ||
+			isRequireChildProcess(owner) ||
+			isDynamicImportChildProcess(owner)
+		);
 	}
 	return false;
 }
 
-// A spawn-family name used as a value instead of being called directly; that form hides the
-// call from the checks above (`const run = spawn; run(...)`, `execFile.call(...)`).
-const SPAWN_NAME = /(?<![.\w$])(?:spawn|spawnSync|execFile|execFileSync|execSync)(?![\w$])/g;
+function collectSpawnAliases(sourceFile) {
+	const aliases = new Set();
+	const namespaces = new Set();
+	const execAliases = new Map();
+	let changed = true;
+	const addAlias = (name, execKind = null) => {
+		if (!aliases.has(name)) {
+			aliases.add(name);
+			changed = true;
+		}
+		if (execKind && execAliases.get(name) !== execKind) {
+			execAliases.set(name, execKind);
+			changed = true;
+		}
+	};
+	const addNamespace = (name) => {
+		if (namespaces.has(name)) return;
+		namespaces.add(name);
+		changed = true;
+	};
+	const isSpawnValue = (node) =>
+		isSpawnReference(node, aliases, namespaces, sourceFile) ||
+		isPromisifySpawn(node, aliases, namespaces, sourceFile) ||
+		isBoundSpawn(node, aliases, namespaces, sourceFile);
 
-/**
- * Whether one non-call use of a spawn-family name is a declaration or a type reference
- * rather than a value passed around (`const spawn = nodeSpawn`, `typeof spawn`,
- * `spawn as nodeSpawn`).
- */
-function isLocalDeclaration(line, nameStart) {
-	const before = line.slice(0, nameStart).trimEnd();
-	if (/\bas$/.test(before)) return true;
-	if (/\btypeof$/.test(before)) return true;
-	return /^(?:export\s+)?(?:const|let|var)$/.test(before);
+	while (changed) {
+		changed = false;
+		const visit = (node) => {
+			if (ts.isImportDeclaration(node) && isChildProcessModule(node.moduleSpecifier)) {
+				const clause = node.importClause;
+				if (clause?.name) addNamespace(clause.name.text);
+				const bindings = clause?.namedBindings;
+				if (bindings && ts.isNamespaceImport(bindings)) addNamespace(bindings.name.text);
+				if (bindings && ts.isNamedImports(bindings)) {
+					for (const element of bindings.elements) {
+						const imported = element.propertyName?.text ?? element.name.text;
+						if (SPAWN_FAMILY.has(imported)) {
+							addAlias(element.name.text, imported === "exec" || imported === "execSync" ? imported : null);
+						}
+					}
+				}
+			}
+			if (ts.isImportDeclaration(node) && isCrossSpawnModule(node.moduleSpecifier)) {
+				const clause = node.importClause;
+				if (clause?.name) {
+					addAlias(clause.name.text);
+					addNamespace(clause.name.text);
+				}
+				const bindings = clause?.namedBindings;
+				if (bindings && ts.isNamespaceImport(bindings)) addNamespace(bindings.name.text);
+				if (bindings && ts.isNamedImports(bindings)) {
+					for (const element of bindings.elements) addAlias(element.name.text);
+				}
+			}
+			if (ts.isVariableDeclaration(node) && node.initializer) {
+				if (isRequireChildProcess(node.initializer) || isDynamicImportChildProcess(node.initializer)) {
+					if (ts.isIdentifier(node.name)) addNamespace(node.name.text);
+				}
+				if (isCrossSpawnRequire(node.initializer) && ts.isIdentifier(node.name)) {
+					addAlias(node.name.text);
+					addNamespace(node.name.text);
+				}
+				if (
+					ts.isObjectBindingPattern(node.name) &&
+					(isRequireChildProcess(node.initializer) || isDynamicImportChildProcess(node.initializer))
+				) {
+					for (const element of node.name.elements) {
+						const imported = element.propertyName && ts.isIdentifier(element.propertyName) ? element.propertyName.text : undefined;
+						if (imported && SPAWN_FAMILY.has(imported) && ts.isIdentifier(element.name)) addAlias(element.name.text);
+					}
+				}
+				if (ts.isIdentifier(node.name) && isSpawnValue(node.initializer)) {
+					addAlias(node.name.text, execSpawnKind(node.initializer, aliases, namespaces, sourceFile, execAliases));
+				}
+			}
+			if (
+				ts.isBinaryExpression(node) &&
+				node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+				ts.isIdentifier(node.left) &&
+				isSpawnValue(node.right)
+			) {
+				addAlias(node.left.text, execSpawnKind(node.right, aliases, namespaces, sourceFile, execAliases));
+			}
+			if (ts.isParameter(node) && node.initializer && ts.isIdentifier(node.name) && isSpawnValue(node.initializer)) {
+				addAlias(node.name.text, execSpawnKind(node.initializer, aliases, namespaces, sourceFile, execAliases));
+			}
+			ts.forEachChild(node, visit);
+		};
+		visit(sourceFile);
+	}
+	return { aliases, namespaces, execAliases };
 }
 
-/** The bare name of a first argument that is a string literal, or null. */
-function literalCommand(originalCall) {
-	const match = /^\s*(?:"([^"]*)"|'([^']*)')/.exec(originalCall);
-	if (!match) return null;
-	const value = match[1] ?? match[2] ?? "";
-	return basename(value).toLowerCase();
+function calledSpawn(node, aliases, namespaces, execAliases, sourceFile) {
+	if (!ts.isCallExpression(node)) return null;
+	let expression = node.expression;
+	let args = node.arguments;
+	if (
+		ts.isPropertyAccessExpression(expression) &&
+		(expression.name.text === "call" || expression.name.text === "apply")
+	) {
+		expression = expression.expression;
+		args = args.slice(1);
+	}
+	if (ts.isIdentifier(expression)) {
+		if (SPAWN_FAMILY.has(expression.text)) return { name: expression.text, args };
+		if (aliases.has(expression.text)) return { name: execAliases.get(expression.text) ?? expression.text, args };
+		return null;
+	}
+	if (ts.isPropertyAccessExpression(expression)) {
+		const ownerNode = unwrapTransparent(expression.expression);
+		const owner = ownerNode.getText(sourceFile);
+		if (namespaces.has(owner) && SPAWN_FAMILY.has(expression.name.text)) {
+			return { name: expression.name.text, args };
+		}
+		if ((aliases.has(owner) || namespaces.has(owner)) && expression.name.text === "sync") {
+			return { name: "spawnSync", args };
+		}
+		if (
+			(owner === "child_process" ||
+				owner === "nodeChildProcess" ||
+				isRequireChildProcess(ownerNode) ||
+				isDynamicImportChildProcess(ownerNode)) &&
+			SPAWN_FAMILY.has(expression.name.text)
+		) {
+			return { name: expression.name.text, args };
+		}
+		return null;
+	}
+	if (ts.isElementAccessExpression(expression) && ts.isStringLiteralLike(expression.argumentExpression)) {
+		const ownerNode = unwrapTransparent(expression.expression);
+		const owner = ownerNode.getText(sourceFile);
+		if (
+			SPAWN_FAMILY.has(expression.argumentExpression.text) &&
+			(namespaces.has(owner) ||
+				owner === "child_process" ||
+				owner === "nodeChildProcess" ||
+				isRequireChildProcess(ownerNode) ||
+				isDynamicImportChildProcess(ownerNode))
+		) {
+			return { name: expression.argumentExpression.text, args };
+		}
+	}
+	return null;
+}
+
+function isProcessObject(node) {
+	if (ts.isIdentifier(node)) return node.text === "process";
+	if (ts.isPropertyAccessExpression(node)) {
+		return (
+			ts.isIdentifier(node.expression) &&
+			(node.expression.text === "global" || node.expression.text === "globalThis") &&
+			node.name.text === "process"
+		);
+	}
+	if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) {
+		return (
+			ts.isIdentifier(node.expression) &&
+			(node.expression.text === "global" || node.expression.text === "globalThis") &&
+			node.argumentExpression.text === "process"
+		);
+	}
+	return false;
+}
+
+function isProcessProperty(node, property) {
+	if (ts.isPropertyAccessExpression(node)) {
+		return isProcessObject(node.expression) && node.name.text === property;
+	}
+	if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) {
+		return isProcessObject(node.expression) && node.argumentExpression.text === property;
+	}
+	return false;
+}
+
+function referencesProcessEnv(node) {
+	if (isProcessProperty(node, "env")) return true;
+	if (
+		(ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) &&
+		isProcessProperty(node.expression, "env")
+	) {
+		return false;
+	}
+	let found = false;
+	ts.forEachChild(node, (child) => {
+		if (!found && referencesProcessEnv(child)) found = true;
+	});
+	return found;
+}
+
+function isEnvProperty(node) {
+	node = unwrapTransparent(node);
+	if (ts.isPropertyAccessExpression(node)) return node.name.text === "env";
+	if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) {
+		return node.argumentExpression.text === "env";
+	}
+	return false;
+}
+
+function isSafeEnvValue(node, envBindings) {
+	node = unwrapTransparent(node);
+	if (ts.isIdentifier(node)) {
+		if (node.text === "undefined") return false;
+		return envBindings.get(node.text) === "safe";
+	}
+	if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+		if (isProcessProperty(node, "env") || isEnvProperty(node)) return false;
+		return true;
+	}
+	if (ts.isObjectLiteralExpression(node)) {
+		return node.properties.every((property) => !ts.isSpreadAssignment(property) || isSafeEnvValue(property.expression, envBindings));
+	}
+	if (ts.isConditionalExpression(node)) {
+		return isSafeEnvValue(node.whenTrue, envBindings) && isSafeEnvValue(node.whenFalse, envBindings);
+	}
+	if (
+		ts.isBinaryExpression(node) &&
+		(node.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+			node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
+			node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken)
+	) {
+		return isSafeEnvValue(node.left, envBindings) && isSafeEnvValue(node.right, envBindings);
+	}
+	if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+		return isSafeEnvValue(node.right, envBindings);
+	}
+	if (ts.isCallExpression(node)) {
+		const name = ts.isIdentifier(node.expression)
+			? node.expression.text
+			: ts.isPropertyAccessExpression(node.expression)
+				? node.expression.name.text
+				: null;
+		if (
+			name === "childEnvironment" ||
+			name === "nodeModeEnvironment" ||
+			name === "buildSubagentChildEnv"
+		) {
+			return true;
+		}
+		if (referencesProcessEnv(node)) return false;
+		return node.arguments.some((argument) => isSafeEnvValue(argument, envBindings));
+	}
+	if (ts.isStringLiteralLike(node) || ts.isNumericLiteral(node)) return false;
+	if (
+		node.kind === ts.SyntaxKind.TrueKeyword ||
+		node.kind === ts.SyntaxKind.FalseKeyword ||
+		node.kind === ts.SyntaxKind.NullKeyword
+	) {
+		return false;
+	}
+	if (ts.isVoidExpression(node) || ts.isArrayLiteralExpression(node)) return false;
+	return false;
+}
+
+/**
+ * How an options bag treats `env`, using the same rules as an inline literal:
+ * `safe` passes a sanitized environment on, `unsafe` names one that must not be
+ * inherited, `none` has no `env` at all, and `unknown` is not a literal we can
+ * read. The last assignment wins, matching how the values reach the spawn.
+ */
+function optionsState(expression, envBindings) {
+	if (!expression) return "unknown";
+	const bag = unwrapTransparent(expression);
+	if (!ts.isObjectLiteralExpression(bag)) return "unknown";
+	let found = false;
+	for (const property of bag.properties) {
+		if (ts.isSpreadAssignment(property)) {
+			if (!isSafeEnvValue(property.expression, envBindings)) return "unsafe";
+			continue;
+		}
+		if (ts.isShorthandPropertyAssignment(property) && property.name.text === "env") {
+			if (envBindings.get("env") !== "safe") return "unsafe";
+			found = true;
+		}
+		if (ts.isPropertyAssignment(property) && propertyName(property.name, bag.getSourceFile()) === "env") {
+			if (!isSafeEnvValue(property.initializer, envBindings)) return "unsafe";
+			found = true;
+		}
+	}
+	return found ? "safe" : "none";
+}
+
+function collectBindings(sourceFile) {
+	const finalExpressions = new Map();
+	const record = (name, expression) => {
+		if (name) finalExpressions.set(name, expression);
+	};
+	const visit = (node) => {
+		if (ts.isParameter(node) && ts.isIdentifier(node.name) && node.initializer) {
+			record(node.name.text, node.initializer);
+		}
+		if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) record(node.name.text, node.initializer);
+		if (
+			ts.isBinaryExpression(node) &&
+			node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+			ts.isIdentifier(node.left)
+		) {
+			record(node.left.text, node.right);
+		}
+		ts.forEachChild(node, visit);
+	};
+	visit(sourceFile);
+
+	const envBindings = new Map();
+	for (const [name, expression] of finalExpressions) {
+		envBindings.set(name, expression && isSafeEnvValue(expression, envBindings) ? "safe" : "unsafe");
+	}
+	let changed = true;
+	while (changed) {
+		changed = false;
+		for (const [name, expression] of finalExpressions) {
+			if (envBindings.get(name) === "safe" || !expression) continue;
+			if (isSafeEnvValue(expression, envBindings)) {
+				envBindings.set(name, "safe");
+				changed = true;
+			}
+		}
+	}
+
+	const optionBindings = new Map();
+	for (const [name, expression] of finalExpressions) optionBindings.set(name, optionsState(expression, envBindings));
+	return { envBindings, optionBindings };
+}
+
+function propertyName(node, sourceFile) {
+	if (ts.isIdentifier(node) || ts.isStringLiteralLike(node) || ts.isNumericLiteral(node)) return node.text;
+	return node.getText(sourceFile).replace(/^['"]|['"]$/gu, "");
+}
+
+function hasSafeEnvironment(options, envBindings, optionBindings) {
+	if (!options) return false;
+	const node = unwrapTransparent(options);
+	if (ts.isIdentifier(node)) return optionBindings.get(node.text) === "safe";
+	return optionsState(node, envBindings) === "safe";
+}
+
+function optionsArgument(args, spawnName) {
+	if (spawnName === "exec" || spawnName === "execSync") {
+		const options = args[1];
+		return options && ts.isFunctionExpression(options) ? undefined : options;
+	}
+	if (args.length >= 3) return args[2];
+	if (args.length >= 2 && !ts.isArrayLiteralExpression(args[1])) return args[1];
+	return undefined;
+}
+
+function usesShell(options) {
+	if (!options || !ts.isObjectLiteralExpression(options)) return false;
+	return options.properties.some(
+		(property) =>
+			ts.isPropertyAssignment(property) &&
+			propertyName(property.name, options.getSourceFile()) === "shell" &&
+			property.initializer.kind === ts.SyntaxKind.TrueKeyword,
+	);
+}
+
+function hasExplicitlyUnsafeEnvironment(options, envBindings, optionBindings) {
+	if (!options) return false;
+	const node = unwrapTransparent(options);
+	if (ts.isIdentifier(node)) return optionBindings.get(node.text) === "unsafe";
+	return optionsState(node, envBindings) === "unsafe";
+}
+
+function commandRisk(command) {
+	if (!command) return "computed";
+	if (ts.isStringLiteral(command)) {
+		const value = command.text;
+		const name = win32.basename(value).toLowerCase();
+		return LAUNCHERS.has(name) ? "launcher" : "literal";
+	}
+	if (isProcessProperty(command, "execPath")) return "execPath";
+	return "computed";
+}
+
+function selectorLines(sourceFile, repoRelPath) {
+	if (ALLOWED.has(normalize(repoRelPath))) return [];
+	const lines = new Set();
+	const visit = (node) => {
+		if (ts.isIdentifier(node) && node.text.toUpperCase() === SELECTOR) {
+			lines.add(sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1);
+		} else if (ts.isStringLiteralLike(node) && node.text.toUpperCase().includes(SELECTOR)) {
+			lines.add(sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1);
+		} else if (ts.isRegularExpressionLiteral(node) && node.text.toUpperCase().includes(SELECTOR)) {
+			lines.add(sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1);
+		} else if (ts.isTemplateExpression(node) && node.getText(sourceFile).toUpperCase().includes(SELECTOR)) {
+			lines.add(sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1);
+		}
+		ts.forEachChild(node, visit);
+	};
+	visit(sourceFile);
+	return [...lines].sort((a, b) => a - b);
 }
 
 /** The single decision function: repository-relative path plus text in, violations out. */
@@ -288,70 +642,51 @@ export function analyzeFile(repoRelPath, text) {
 	const path = normalize(repoRelPath);
 	if (isTestFile(path)) return [];
 	const violations = [];
+	const sourceFile = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, scriptKind(path));
 
-	// 1. The selector may only be named in code in the allowlisted files.
-	if (!ALLOWED.has(path)) {
-		text.split("\n").forEach((line, index) => {
-			if (isCommentLine(line) || !SELECTOR.test(line)) return;
-			violations.push(
-				`${path}:${index + 1}: names ELECTRON_RUN_AS_NODE in code — start the child from childEnvironment() (or nodeModeEnvironment() when it must run as Node) instead`,
-			);
-		});
+	for (const line of selectorLines(sourceFile, path)) {
+		violations.push(
+			`${path}:${line}: names ELECTRON_RUN_AS_NODE in code — start the child from childEnvironment() (or nodeModeEnvironment() when it must run as Node) instead`,
+		);
 	}
 
-	// 2/3/4. Spawns whose environment decides whether the child can start at all.
-	if (!isRuntimeSource(path)) return violations;
-	const masked = maskNonCode(text);
-
-	// 5. A spawn-family name carried around as a value (`const run = spawn`, `execFile.call`)
-	// hides the call from the checks below.
-	masked.split("\n").forEach((line, index) => {
-		for (const match of line.matchAll(SPAWN_NAME)) {
-			const start = match.index ?? 0;
-			const after = line.slice(start + match[0].length).trimStart();
-			// Called directly, an import/destructuring member, or an alias: none of these hide a call.
-			if (after === "" || /^[(,})]/.test(after) || after.startsWith("as ")) continue;
-			if (isLocalDeclaration(line, start)) continue;
-			violations.push(
-				`${path}:${index + 1}: uses '${match[0]}' as a value — call it directly so this gate can see the child's environment`,
-			);
-		}
-	});
-	for (const match of masked.matchAll(SPAWN_CALL)) {
-		const open = (match.index ?? 0) + match[0].length - 1;
-		const range = callArguments(masked, open);
-		if (!range) continue;
-		// A declaration or method definition (`async fork(...): Promise<…>`, `fork(...) {`),
-		// not a call.
-		const after = masked.slice(range.end + 1).trimStart();
-		if (after.startsWith(":") || after.startsWith("{")) continue;
-		const maskedCall = masked.slice(range.start, range.end);
-		const originalCall = text.slice(range.start, range.end);
-		if (passesEnvironment(maskedCall)) continue;
-		const line = masked.slice(0, open).split("\n").length;
-		if (/\bprocess\s*\.\s*execPath\b/.test(maskedCall)) {
-			violations.push(
-				`${path}:${line}: spawns process.execPath without an explicit environment — our own binary only starts correctly when its Node mode is decided here (nodeModeEnvironment() or childEnvironment())`,
-			);
-			continue;
-		}
-		const command = literalCommand(originalCall);
-		if (command !== null) {
-			if (LAUNCHERS.has(command)) {
-				violations.push(
-					`${path}:${line}: spawns the launcher '${command}' without an explicit environment — the launcher forwards its environment to the application it opens, so pass childEnvironment()`,
-				);
+	if (!isRuntimeSource(path) || SPAWN_BOUNDARY_FILES.has(path)) return violations;
+	const { aliases, namespaces, execAliases } = collectSpawnAliases(sourceFile);
+	const { envBindings, optionBindings } = collectBindings(sourceFile);
+	const visit = (node) => {
+		const spawn = calledSpawn(node, aliases, namespaces, execAliases, sourceFile);
+		if (spawn) {
+			const options = optionsArgument(spawn.args, spawn.name);
+			const safe = hasSafeEnvironment(options, envBindings, optionBindings);
+			const risk =
+				spawn.name === "exec" || spawn.name === "execSync" || usesShell(options)
+					? "shell"
+					: commandRisk(spawn.args[0]);
+			const explicitlyUnsafe = hasExplicitlyUnsafeEnvironment(options, envBindings, optionBindings);
+			if (explicitlyUnsafe || (!safe && risk !== "literal" && !DYNAMIC_COMMAND_ALLOWED.has(path))) {
+				const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
+				if (risk === "execPath") {
+					violations.push(
+						`${path}:${line}: spawns process.execPath without a safe explicit environment — decide Node mode here with nodeModeEnvironment() or childEnvironment()`,
+					);
+				} else if (risk === "launcher") {
+					violations.push(
+						`${path}:${line}: spawns a launcher without a safe explicit environment — pass childEnvironment() so the launched application does not inherit Node mode`,
+					);
+				} else if (risk === "shell") {
+					violations.push(
+						`${path}:${line}: spawns a shell without a safe explicit environment — pass childEnvironment()`,
+					);
+				} else {
+					violations.push(
+						`${path}:${line}: spawns a computed command without a safe explicit environment — pass childEnvironment()`,
+					);
+				}
 			}
-			continue;
 		}
-		// 4. A command this file did not spell out is a program it cannot reason about —
-		// a user's editor, an extension's tool, a resolved binary. It gets an environment.
-		if (!DYNAMIC_COMMAND_ALLOWED.has(path)) {
-			violations.push(
-				`${path}:${line}: spawns a computed command without an explicit environment — it may be an Electron application, so pass childEnvironment()`,
-			);
-		}
-	}
+		ts.forEachChild(node, visit);
+	};
+	visit(sourceFile);
 	return violations;
 }
 
@@ -365,7 +700,7 @@ function collectSourceFiles(absoluteDir) {
 			const full = join(dir, entry.name);
 			if (entry.isDirectory()) {
 				if (entry.name !== "node_modules" && entry.name !== "dist" && entry.name !== "release") walk(full);
-			} else if (/\.[cm]?(?:ts|js)x?$/.test(entry.name) && !entry.name.endsWith(".d.ts")) {
+			} else if (/\.[cm]?(?:ts|js)x?$/u.test(entry.name) && !entry.name.endsWith(".d.ts")) {
 				files.push(full);
 			}
 		}
@@ -376,7 +711,7 @@ function collectSourceFiles(absoluteDir) {
 
 function sourceDirectories() {
 	const directories = [];
-	for (const root of SOURCE_ROOTS) {
+	for (const root of ["packages", "apps", "scripts"]) {
 		if (root === "scripts") {
 			directories.push(join(repoRoot, "scripts"));
 			continue;
@@ -412,70 +747,238 @@ function runReal() {
 
 function runSelfTest() {
 	const failures = [];
+	for (const allowed of ALLOWED) {
+		const app = allowed.match(/^apps\/([^/]+)\//u)?.[1];
+		if ((app === "desktop" || app === "web") && !existsSync(join(repoRoot, "apps", app))) continue;
+		if (!existsSync(join(repoRoot, allowed))) failures.push(`allowlisted file is missing: ${allowed}`);
+	}
 	const expectClean = (path, text) => {
-		if (analyzeFile(path, text).length > 0) failures.push(`expected clean: ${path} :: ${text}`);
+		const violations = analyzeFile(path, text);
+		if (violations.length > 0) failures.push(`expected clean: ${path} :: ${text} :: ${violations.join(" | ")}`);
 	};
 	const expectViolation = (path, text) => {
-		if (analyzeFile(path, text).length === 0) failures.push(`expected violation: ${path} :: ${text}`);
+		const violations = analyzeFile(path, text);
+		if (violations.length === 0) failures.push(`expected violation: ${path} :: ${text}`);
 	};
 
-	// clean — the helper names it because it defines the rule
 	expectClean(
 		"packages/agent-core/src/harness/env/child-environment.ts",
 		'export const ELECTRON_NODE_MODE_VARIABLE = "ELECTRON_RUN_AS_NODE";',
 	);
-	// clean — the Desktop shell is the one place that starts the host in Node mode
 	expectClean("apps/desktop/src/server-host.ts", 'environment.ELECTRON_RUN_AS_NODE = "1";');
-	// clean — the entry bootstraps strip it before the helper can be imported
 	expectClean("apps/cli/src/bootstrap/environment.ts", 'delete process.env[name]; // ELECTRON_RUN_AS_NODE');
-	// clean — comment-only mentions explain the rule
 	expectClean("apps/web/src/bootstrap.ts", "// starts it as Electron's Node (`ELECTRON_RUN_AS_NODE=1`).");
-	// clean — tests assert on the name on purpose
 	expectClean("apps/web/test/open-folder.test.ts", 'process.env.ELECTRON_RUN_AS_NODE = "1";');
-	// clean — our own binary with an explicit environment
+	expectClean("apps/cli/src/ui/external-editor.ts", 'const x = 1; // ELECTRON_RUN_AS_NODE is discussed below');
 	expectClean(
 		"apps/web/src/terminal.ts",
 		'const child = spawn(process.execPath, [worker], { env: nodeModeEnvironment(process.env) });',
 	);
-	// clean — a launcher with an explicit environment
 	expectClean("apps/web/src/open-folder.ts", 'run("open", [file], { env: childEnvironment() });');
-	// clean — the `{ env }` shorthand counts
-	expectClean("packages/agent-core/src/harness/env/nodejs.ts", "spawn(command, args, { env, stdio: 'ignore' });");
-	// clean — a plain template body is a different program (the parent-death supervisor source)
+	expectClean(
+		"packages/agent-core/src/harness/env/nodejs.ts",
+		'const env = childEnvironment(); spawn(command, args, { env, stdio: "ignore" });',
+	);
+	expectClean("packages/coding-agent/src/core/exec.ts", 'spawn(command, args, { env: { ...childEnvironment() } });');
+	expectClean(
+		"packages/coding-agent/src/core/exec.ts",
+		'spawn(command, args, { env: { ...childEnvironment(process.env) } });',
+	);
+	expectClean(
+		"apps/cli/src/ui/external-editor.ts",
+		'spawn.call(null, editor, args, { env: childEnvironment() });',
+	);
+	expectClean("packages/coding-agent/src/core/exec.ts", 'exec("echo ok", { env: childEnvironment() });');
+	expectClean(
+		"packages/coding-agent/src/core/exec.ts",
+		'const options = { env: childEnvironment() }; execSync("echo ok", options);',
+	);
+	expectViolation(
+		"packages/coding-agent/src/core/exec.ts",
+		'const options = { stdio: "ignore" }; spawn(process.execPath, ["-e", "x"], options);',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'const options = { env: process.env, stdio: "ignore" }; spawn(editor, args, options);',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'let options; options = { stdio: "ignore" }; spawn(editor, args, options);',
+	);
+	expectClean("packages/coding-agent/src/modes/completion-check.ts", 'spawn("git", ["status"], { stdio: "ignore" });');
 	expectClean("packages/coding-agent/src/utils/parent-death-guard.ts", 'const SOURCE = `spawn(process.execPath, ["-e"]);`;');
-	// violation — a `${…}` interpolation is still this file's code
-	expectViolation("apps/web/src/terminal.ts", "const label = `mode=${process.env.ELECTRON_RUN_AS_NODE}`;");
-
-	// violation — the exact bug this gate exists for: naming the selector at a launch site
-	expectViolation("apps/web/src/open-folder.ts", 'env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }');
-	// violation — Windows treats names case-insensitively, so a lower-case spelling counts
-	expectViolation("apps/web/src/terminal.ts", 'const env = { electron_run_as_node: "1" };');
-	// violation — a new package may not invent its own copy of the rule
-	expectViolation("packages/coding-agent/src/utils/shell.ts", 'if (process.env.ELECTRON_RUN_AS_NODE) return;');
-	// violation — our own binary without an environment is the subagent failure mode
-	expectViolation("packages/coding-agent/src/features/subagent/rpc-adapter.ts", "spawn(process.execPath, args, { stdio: 'pipe' });");
-	// violation — a launcher without an environment forwards the parent's
-	expectViolation("apps/web/src/open-folder.ts", 'spawn("open", [file], { stdio: "ignore", detached: true });');
-	// violation — `env: undefined` leaves the child with the inherited environment
-	expectViolation("apps/cli/src/ui/external-editor.ts", 'const child = spawn(editor, args, { env: undefined, stdio: "inherit" });');
-	expectViolation("apps/cli/src/ui/external-editor.ts", 'const child = spawn(editor, args, { env: void 0, stdio: "inherit" });');
-	// violation — an environment nested inside another property is not the call's own
-	expectViolation("apps/cli/src/ui/external-editor.ts", 'const child = spawn(editor, args, { nested: { env: childEnvironment() } });');
-	// violation — our own binary behind execSync, and through fork
-	expectViolation("packages/coding-agent/src/core/exec.ts", "execSync(`'$NODE' -e x`);");
-	expectViolation("packages/coding-agent/src/core/exec.ts", "fork(modulePath);");
-	// clean — a typed declaration or method definition is not a call
-	expectClean("packages/agent-core/src/harness/session/types.ts", "fork(source: TMetadata, options: ForkOptions): Promise<Session<TMetadata>>;");
-	expectClean("packages/agent-core/src/harness/session/jsonl/repo.ts", "async fork(source, options) {");
-	// clean — a `/` regex literal containing `//` must not mask the code after it
+	expectClean(
+		"packages/agent-core/src/harness/session/types.ts",
+		"interface Session { fork(source: TMetadata, options: ForkOptions): Promise<Session<TMetadata>>; }",
+	);
+	expectClean("packages/agent-core/src/harness/session/jsonl/repo.ts", "async function fork(source, options) {}");
 	expectClean("apps/web/src/open-folder.ts", 'const r = /[//]/; run("open", [file], { env: childEnvironment() });');
+
+	expectViolation("apps/web/src/terminal.ts", 'const label = `mode=${process.env.ELECTRON_RUN_AS_NODE}`;');
+	expectViolation("apps/web/src/open-folder.ts", 'env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }');
+	expectViolation("apps/web/src/terminal.ts", 'const env = { electron_run_as_node: "1" };');
+	expectViolation("apps/web/src/terminal.ts", "const selector = /ELECTRON_RUN_AS_NODE/;");
+	expectViolation("packages/coding-agent/src/utils/shell.ts", 'if (process.env.ELECTRON_RUN_AS_NODE) return;');
+	expectViolation(
+		"packages/coding-agent/src/features/subagent/rpc-adapter.ts",
+		'spawn(process.execPath, args, { stdio: "pipe" });',
+	);
+	expectViolation("apps/web/src/open-folder.ts", 'spawn("open", [file], { stdio: "ignore", detached: true });');
+	expectViolation("apps/web/src/open-folder.ts", 'spawn("cmd", ["/c", "start"], { stdio: "ignore" });');
+	expectViolation("apps/web/src/open-folder.ts", 'spawn("C:\\\\Windows\\\\explorer.exe", [file], { stdio: "ignore" });');
+	expectViolation("apps/cli/src/ui/external-editor.ts", 'spawn(editor, args, { env: undefined, stdio: "inherit" });');
+	expectViolation("apps/cli/src/ui/external-editor.ts", 'spawn(editor, args, { env: void 0, stdio: "inherit" });');
+	expectViolation("apps/cli/src/ui/external-editor.ts", 'spawn(editor, args, { env: null, stdio: "inherit" });');
+	expectViolation("apps/cli/src/ui/external-editor.ts", 'spawn(editor, args, { env: false, stdio: "inherit" });');
+	expectViolation("apps/cli/src/ui/external-editor.ts", 'spawn(editor, args, { env: process.env, stdio: "inherit" });');
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'spawn(editor, args, { env: process.env as NodeJS.ProcessEnv, stdio: "inherit" });',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'spawn(editor, args, { env: process.env!, stdio: "inherit" });',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'spawn(editor, args, { env: process.env satisfies NodeJS.ProcessEnv, stdio: "inherit" });',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'spawn(editor, args, { env: childEnvironment() && process.env, stdio: "inherit" });',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'const env = process.env; spawn(editor, args, { env, stdio: "inherit" });',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'spawn(editor, args, { env: cfg.env, stdio: "inherit" });',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'function run(editor, args, env) { return spawn(editor, args, { env, stdio: "inherit" }); }',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'spawn(editor, args, { env: globalThis.process.env, stdio: "inherit" });',
+	);
+	expectViolation("apps/cli/src/ui/external-editor.ts", 'spawn(editor, args, { env: { ...process.env }, stdio: "inherit" });');
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'spawn(editor, args, { env: Object.assign({}, process.env), stdio: "inherit" });',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'spawn(editor, args, { env: (0, process.env), stdio: "inherit" });',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'spawn(editor, args, { env: ok ? childEnvironment() : undefined, stdio: "inherit" });',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'spawn(editor, args, { env: childEnvironment(), env: process.env, stdio: "inherit" });',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'spawn(editor, args, { nested: { env: childEnvironment() }, stdio: "inherit" });',
+	);
+	expectViolation("packages/coding-agent/src/core/exec.ts", 'execSync(`\'$NODE\' -e x`);');
+	expectViolation("packages/coding-agent/src/core/exec.ts", 'execSync("bash -c echo hi");');
+	expectViolation("packages/coding-agent/src/core/exec.ts", 'exec("bash -c echo hi");');
+	expectViolation(
+		"packages/coding-agent/src/core/exec.ts",
+		'function f(options: { env?: NodeJS.ProcessEnv }) { execSync("echo ok", options); }',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'import { exec as run } from "node:child_process"; run("bash -c echo hi");',
+	);
+	expectViolation("packages/coding-agent/src/core/exec.ts", 'spawn("bash", ["-c", command]);');
+	expectViolation(
+		"packages/coding-agent/src/core/exec.ts",
+		'spawn(editor, args, { shell: true, stdio: "inherit" });',
+	);
+	expectViolation("packages/coding-agent/src/core/exec.ts", "fork(modulePath);");
 	expectViolation("apps/web/src/open-folder.ts", 'const r = /[//]/; spawn("open", [file], { stdio: "ignore" });');
-	// violation — the two reported leaks: a computed command with no environment
-	expectViolation("apps/cli/src/ui/external-editor.ts", 'const child = spawn(editor, [...editorArgs, filePath], { stdio: "inherit" });');
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'const child = spawn(editor, [...editorArgs, filePath], { stdio: "inherit" });',
+	);
 	expectViolation("packages/coding-agent/src/core/exec.ts", 'const proc = spawn(command, args, { cwd, shell: false });');
-	// clean — the same two once they pass an environment
-	expectClean("apps/cli/src/ui/external-editor.ts", 'const child = spawn(editor, args, { stdio: "inherit", env: childEnvironment() });');
-	expectClean("packages/coding-agent/src/core/exec.ts", 'const proc = spawn(command, args, { cwd, env: childEnvironment() });');
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'import { spawn as run } from "node:child_process"; run(editor, args, { stdio: "ignore" });',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'import * as cp from "node:child_process"; cp.spawn(editor, args, { stdio: "ignore" });',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'const cp = await import("node:child_process"); cp.spawn(editor, args, { stdio: "ignore" });',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'child_process["spawn"](editor, args, { stdio: "ignore" });',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'const run = spawn; run(editor, args, { stdio: "ignore" });',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'const run = spawn.bind(null); run(editor, args, { stdio: "ignore" });',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'const run = require("node:child_process").spawn; run(editor, args, { stdio: "ignore" });',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'const run = promisify(require("node:child_process").spawn); run(editor, args, { stdio: "ignore" });',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'let run; run = spawn; run(editor, args, { stdio: "ignore" });',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'function f(run = promisify(spawn)) { return run(editor, args, { stdio: "ignore" }); }',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'import crossSpawn from "cross-spawn"; crossSpawn("open", [file], { stdio: "ignore" });',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'import crossSpawn from "cross-spawn"; crossSpawn.sync("open", [file], { stdio: "ignore" });',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'require("node:child_process").spawn(editor, args, { stdio: "ignore" });',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'createRequire(import.meta.url)("node:child_process").spawn(editor, args, { stdio: "ignore" });',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'execFile.call(null, editor, args, { stdio: "ignore" });',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'const execFileAsync = promisify(execFile); execFileAsync(editor, args, { stdio: "ignore" });',
+	);
+	expectViolation(
+		"apps/cli/src/ui/external-editor.ts",
+		'const run = util.promisify(spawn); run(editor, args, { stdio: "ignore" });',
+	);
+	expectViolation(
+		"apps/web/src/open-folder.ts",
+		'function open(file, run = spawn) { return run("open", [file], { stdio: "ignore" }); }',
+	);
 
 	if (failures.length > 0) {
 		console.error("node-mode-selector self-test FAILED:");
@@ -485,5 +988,7 @@ function runSelfTest() {
 	console.log("node-mode-selector self-test passed.");
 }
 
-if (process.argv.includes("--self-test")) runSelfTest();
-else runReal();
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+	if (process.argv.includes("--self-test")) runSelfTest();
+	else runReal();
+}
