@@ -14,3 +14,23 @@
  * Ordinary `pi` launches never import this module and never set the variable.
  */
 process.env.STEPCODE_ENTRYPOINT ??= "1";
+
+// Drop an inherited Electron Node mode before anything can pass it on.
+//
+// A CLI started from an Electron application — a hook, an extension, a desktop
+// terminal — inherits `ELECTRON_RUN_AS_NODE=1`, and every child then starts as
+// Node: `$EDITOR` (VS Code), a `ctx.exec()` tool, a browser the user asked for.
+// The variable describes how *this* process was launched, so it is removed here,
+// once, before the module graph loads and before any login, session or tool code
+// reads the environment. Children that really are our own Electron binary ask for
+// it explicitly with `nodeModeEnvironment()`.
+//
+// Written out instead of importing the helper on purpose: this module must not
+// pull the coding-agent or agent-core barrel in before STEPCODE_ENTRYPOINT is set,
+// or config.ts resolves the generic storage root. The rule and its allowlist entry
+// live in `scripts/check-node-mode-selector.mjs`.
+for (const name of Object.keys(process.env)) {
+	const matches =
+		process.platform === "win32" ? name.toUpperCase() === "ELECTRON_RUN_AS_NODE" : name === "ELECTRON_RUN_AS_NODE";
+	if (matches) delete process.env[name];
+}

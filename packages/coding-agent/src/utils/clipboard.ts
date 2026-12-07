@@ -1,3 +1,4 @@
+import { childEnvironment } from "@step-harness/agent-core";
 import { type ExecFileSyncOptionsWithStringEncoding, execFileSync, execSync, spawn } from "child_process";
 import { platform } from "os";
 import { isWaylandSession } from "./clipboard-image.ts";
@@ -7,9 +8,16 @@ type NativeClipboardExecOptions = {
 	input: string;
 	timeout: number;
 	stdio: ["pipe", "ignore", "ignore"];
+	env: NodeJS.ProcessEnv;
 };
 
-function copyToX11Clipboard(options: NativeClipboardExecOptions): void {
+function copyToX11Clipboard(text: string): void {
+	const options: NativeClipboardExecOptions = {
+		input: text,
+		timeout: 5000,
+		stdio: ["pipe", "ignore", "ignore"],
+		env: childEnvironment(),
+	};
 	try {
 		execSync("xclip -selection clipboard", options);
 	} catch {
@@ -42,7 +50,10 @@ const READ_CLIPBOARD_OPTIONS: ExecFileSyncOptionsWithStringEncoding = {
 
 function readWaylandClipboardText(): ClipboardReadResult {
 	try {
-		const text = execFileSync("wl-paste", ["--no-newline", "--type", "text"], READ_CLIPBOARD_OPTIONS);
+		const text = execFileSync("wl-paste", ["--no-newline", "--type", "text"], {
+			...READ_CLIPBOARD_OPTIONS,
+			env: childEnvironment(),
+		});
 		return { ok: true, text: text || null };
 	} catch {
 		return { ok: false };
@@ -99,7 +110,12 @@ export async function copyToClipboard(text: string): Promise<void> {
 		return;
 	}
 
-	const options: NativeClipboardExecOptions = { input: text, timeout: 5000, stdio: ["pipe", "ignore", "ignore"] };
+	const options: NativeClipboardExecOptions = {
+		input: text,
+		timeout: 5000,
+		stdio: ["pipe", "ignore", "ignore"],
+		env: childEnvironment(),
+	};
 
 	if (!copied) {
 		try {
@@ -127,12 +143,15 @@ export async function copyToClipboard(text: string): Promise<void> {
 					if (isWayland && hasWaylandDisplay) {
 						try {
 							// Verify wl-copy exists (spawn errors are async and won't be caught)
-							execSync("which wl-copy", { stdio: "ignore" });
+							execSync("which wl-copy", { stdio: "ignore", env: childEnvironment() });
 							// wl-copy with execSync hangs due to fork behavior; use spawn instead.
 							// Await the exit code and only claim success on a clean exit, so a
 							// failed wl-copy falls through to the xclip/OSC 52 fallbacks.
 							const wlCopyExit = await new Promise<number>((resolve) => {
-								const proc = spawn("wl-copy", [], { stdio: ["pipe", "ignore", "ignore"] });
+								const proc = spawn("wl-copy", [], {
+									stdio: ["pipe", "ignore", "ignore"],
+									env: childEnvironment(),
+								});
 								proc.on("error", () => resolve(1));
 								proc.on("close", (code) => resolve(code ?? 1));
 								proc.stdin.on("error", () => {
@@ -144,17 +163,17 @@ export async function copyToClipboard(text: string): Promise<void> {
 							if (wlCopyExit === 0) {
 								copied = true;
 							} else if (hasX11Display) {
-								copyToX11Clipboard(options);
+								copyToX11Clipboard(text);
 								copied = true;
 							}
 						} catch {
 							if (hasX11Display) {
-								copyToX11Clipboard(options);
+								copyToX11Clipboard(text);
 								copied = true;
 							}
 						}
 					} else if (hasX11Display) {
-						copyToX11Clipboard(options);
+						copyToX11Clipboard(text);
 						copied = true;
 					}
 				}

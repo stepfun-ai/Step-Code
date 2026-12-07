@@ -21,6 +21,7 @@
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { isElectronNodeHost, nodeModeEnvironment } from "@step-harness/agent-core";
 
 /** A live lease. `disarm` must be called once the guarded tree exited on its own. */
 export interface ParentDeathGuard {
@@ -127,7 +128,8 @@ function spawnSupervisor(): ChildProcess | undefined {
 				// run Node as Node when this host is Electron. Do not inherit credentials.
 				...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
 				...(process.env.windir ? { windir: process.env.windir } : {}),
-				...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
+				// Our own executable, started without a script: it only answers when it runs as Node.
+				...(isElectronNodeHost() ? nodeModeEnvironment({}) : {}),
 			},
 		});
 	} catch {

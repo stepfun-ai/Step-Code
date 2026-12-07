@@ -22,9 +22,17 @@ Step reads the variables below. Configuration shared across launches belongs in
 For headless plan storage outside a Git worktree, path resolution, and saved
 session behavior, see [plan file storage](../../../docs/step-configuration.md#plan-file-storage).
 
-The CLI sets `AI_AGENT=step`. Child processes inherit this process marker and the
-ordinary shell environment. Shell tools do not inject session IDs, transcript
-paths, model IDs, or reasoning levels into command environments.
+The CLI sets `AI_AGENT=step` and removes an inherited Electron Node-mode selector at
+startup. Children that launch user programs, launchers, or our own binaries start from
+`childEnvironment()`; only our own Electron binary running a script asks for Node mode
+with `nodeModeEnvironment()`. Other variables are preserved. `NODE_OPTIONS` keeps only
+preload/loader hooks (`--require`, `--import`, `--loader`, `--experimental-loader`, `-r`);
+debugger ports, memory limits and parent-only execution modes are not copied to an
+Electron child.
+Shell tools do not inject session IDs, transcript paths, model IDs, or reasoning levels
+into command environments. Embedded hosts that do not run the CLI bootstrap should
+call `stripNodeModeSelector()` once at startup or use `childEnvironment()` at each spawn
+boundary.
 
 Custom shell tools can adjust the environment through `spawnHook`:
 

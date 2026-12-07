@@ -68,7 +68,7 @@ describe("Step binary updater", () => {
 				message: "updated",
 				relaunchedBinaryPath: path.join(input.installDir, "step"),
 			}));
-			const relaunch = vi.fn(async () => undefined);
+			const relaunch = vi.fn(async (_input: { env?: NodeJS.ProcessEnv }) => undefined);
 			const beforeRelaunch = vi.fn(async () => undefined);
 			const outcome = await maybeUpdateStep({
 				version: embeddedVersion,
@@ -82,6 +82,7 @@ describe("Step binary updater", () => {
 				relaunchBinary: relaunch,
 				argv: ["--no-update-check"],
 				cwd: root,
+				env: { PATH: process.env.PATH, ELECTRON_RUN_AS_NODE: "1", STEP_UPDATE_KEEP: "kept" },
 			});
 			expect(outcome).toBe("restarted");
 			expect(install).toHaveBeenCalledWith(expect.objectContaining({ installDir: path.join(root, "bin") }));
@@ -89,6 +90,9 @@ describe("Step binary updater", () => {
 			expect(relaunch).toHaveBeenCalledWith(
 				expect.objectContaining({ binaryPath: path.join(root, "bin", "step"), argv: ["--no-update-check"] }),
 			);
+			const relaunchEnv = relaunch.mock.calls[0]?.[0].env;
+			expect(relaunchEnv?.ELECTRON_RUN_AS_NODE).toBeUndefined();
+			expect(relaunchEnv?.STEP_UPDATE_KEEP).toBe("kept");
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}

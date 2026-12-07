@@ -1,3 +1,4 @@
+import { childEnvironment } from "@step-harness/agent-core";
 import { execFile, spawnSync } from "child_process";
 import { randomUUID } from "crypto";
 import { readFileSync, unlinkSync } from "fs";
@@ -103,7 +104,7 @@ function runCommand(
 	const result = spawnSync(command, args, {
 		timeout: timeoutMs,
 		maxBuffer: maxBufferBytes,
-		env: options?.env,
+		env: childEnvironment(options?.env ?? process.env),
 	});
 
 	if (result.error) {
@@ -292,6 +293,7 @@ async function readClipboardImageViaAppleScript(): Promise<ClipboardImage | null
 			maxBuffer: DEFAULT_MAX_BUFFER_BYTES,
 			timeout: DEFAULT_READ_TIMEOUT_MS,
 			encoding: "utf8",
+			env: childEnvironment(),
 		});
 		const bytes = readFileSync(tmpFile);
 		return bytes.length > 0 ? { bytes: new Uint8Array(bytes), mimeType: "image/png" } : null;
@@ -310,7 +312,7 @@ export async function readClipboardImage(options?: {
 	env?: NodeJS.ProcessEnv;
 	platform?: NodeJS.Platform;
 }): Promise<ClipboardImage | null> {
-	const env = options?.env ?? process.env;
+	const env = childEnvironment(options?.env ?? process.env);
 	const platform = options?.platform ?? process.platform;
 
 	if (env.TERMUX_VERSION) {
@@ -428,6 +430,7 @@ async function runClipboardCommand(command: string, args: string[], timeoutMs: n
 			timeout: timeoutMs,
 			maxBuffer: DEFAULT_MAX_BUFFER_BYTES,
 			encoding: "utf-8",
+			env: childEnvironment(),
 		});
 		const text = (typeof stdout === "string" ? stdout : String(stdout)).trim();
 		return text.length > 0 ? text : null;
@@ -452,7 +455,7 @@ export async function wslPathToPosix(
 		run?: (command: string, args: string[]) => Promise<string | null>;
 	},
 ): Promise<string | null> {
-	const env = options?.env ?? process.env;
+	const env = childEnvironment(options?.env ?? process.env);
 	if (!isWSL(env) || !isWindowsPath(winPath)) {
 		return null;
 	}

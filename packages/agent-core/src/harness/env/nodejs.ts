@@ -30,6 +30,7 @@ import {
 	type ShellExecOptions,
 	toError,
 } from "../types.ts";
+import { childEnvironment } from "./child-environment.ts";
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const MAX_TIMEOUT_SECONDS = MAX_TIMEOUT_MS / 1000;
@@ -143,6 +144,7 @@ async function runCommand(
 		let child: ReturnType<typeof spawn>;
 		try {
 			child = spawn(command, args, {
+				env: childEnvironment(),
 				stdio: ["ignore", "pipe", "ignore"],
 				windowsHide: true,
 			});
@@ -244,7 +246,8 @@ function getShellEnv(
 ): NodeJS.ProcessEnv {
 	if (!inheritEnv) return { ...extraEnv };
 	return {
-		...process.env,
+		// A model tool runs the user's commands, not ours: the host's launch mode is not its business.
+		...childEnvironment(),
 		...baseEnv,
 		...extraEnv,
 	};
@@ -257,6 +260,9 @@ function killProcessTree(pid: number): void {
 				join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe"),
 				["/F", "/T", "/PID", String(pid)],
 				{
+					// A system tool: the explicit environment keeps this spawn's correctness from
+					// depending on whatever the host happened to inherit.
+					env: childEnvironment(),
 					stdio: "ignore",
 					detached: true,
 					windowsHide: true,

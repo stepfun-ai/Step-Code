@@ -1,5 +1,14 @@
 // Core session management
 
+// The environment a child process starts from: the host's own, without the flag that says how the host
+// itself was launched. A child that needs Node mode asks for it explicitly.
+export {
+	childEnvironment,
+	ELECTRON_NODE_MODE_VARIABLE,
+	isElectronNodeHost,
+	nodeModeEnvironment,
+	stripNodeModeSelector,
+} from "@step-harness/agent-core";
 // The user-facing wording for an empty turn, and its reason type. A host that
 // renders a run needs both; re-exporting keeps it from depending on the provider
 // package directly.

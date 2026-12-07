@@ -47,6 +47,10 @@ function runInput(overrides: Partial<StepSubagentRunInput> = {}): StepSubagentRu
 	return { agent, task: "do the thing", cwd: process.cwd(), ...overrides };
 }
 
+function envFor(input: StepSubagentRunInput = runInput(), command = "step"): NodeJS.ProcessEnv {
+	return buildSubagentChildEnv(input, { command, args: [] });
+}
+
 // Regression: `subagent -> workflow` used to be ungated because
 // STEP_DISABLE_WORKFLOW was keyed off `workflowAcl`, a permission payload rather
 // than a depth marker. Subagent children carry no ACL, so they were misread as
@@ -54,11 +58,11 @@ function runInput(overrides: Partial<StepSubagentRunInput> = {}): StepSubagentRu
 test("every rpc child is barred from fanning out again, with or without a workflow ACL", () => {
 	vi.stubEnv("STEP_DISABLE_WORKFLOW", "");
 
-	const plain = buildSubagentChildEnv(runInput());
+	const plain = envFor();
 	expect(plain[CHILD_MARKER]).toBe("1");
 	expect(plain.STEP_DISABLE_WORKFLOW).toBe("1");
 
-	const nested = buildSubagentChildEnv(runInput({ workflowAcl: { baseCwd: "/repo" } }));
+	const nested = envFor(runInput({ workflowAcl: { baseCwd: "/repo" } }));
 	expect(nested[CHILD_MARKER]).toBe("1");
 	expect(nested.STEP_DISABLE_WORKFLOW).toBe("1");
 });
@@ -101,7 +105,7 @@ test("every rpc child is stripped of scheduling authority", () => {
 	]);
 	expect(registeredTools(createStepGoalExtension()).length).toBeGreaterThan(0);
 
-	const childEnv = buildSubagentChildEnv(runInput());
+	const childEnv = envFor();
 	vi.stubEnv("STEP_DISABLE_CRON", String(childEnv.STEP_DISABLE_CRON));
 	vi.stubEnv("STEP_DISABLE_GOAL", String(childEnv.STEP_DISABLE_GOAL));
 
@@ -110,7 +114,7 @@ test("every rpc child is stripped of scheduling authority", () => {
 });
 
 test("a child stamps its session header from the child env; a user session stays unmarked", async () => {
-	const env = buildSubagentChildEnv(runInput({ parentSessionId: "parent-1" }));
+	const env = envFor(runInput({ parentSessionId: "parent-1" }));
 	expect(childSessionHeader(env)).toEqual({ origin: "subagent", parentSessionId: "parent-1" });
 	expect(childSessionHeader({})).toEqual({});
 
@@ -126,7 +130,7 @@ test("a child stamps its session header from the child env; a user session stays
 });
 
 test("a child's session header names the parent tool call that spawned it", async () => {
-	const env = buildSubagentChildEnv(runInput({ parentSessionId: "parent-1", parentToolCallId: "toolu_spawn" }));
+	const env = envFor(runInput({ parentSessionId: "parent-1", parentToolCallId: "toolu_spawn" }));
 	expect(env[PARENT_TOOL_CALL_ID_ENV]).toBe("toolu_spawn");
 	expect(childSessionHeader(env)).toEqual({
 		origin: "subagent",
@@ -138,13 +142,13 @@ test("a child's session header names the parent tool call that spawned it", asyn
 	expect(child.getHeader()).toMatchObject({ parentSessionId: "parent-1", parentToolCallId: "toolu_spawn" });
 	// A stale value in the parent's own environment never leaks into an unrelated child.
 	vi.stubEnv(PARENT_TOOL_CALL_ID_ENV, "toolu_stale");
-	expect(buildSubagentChildEnv(runInput())[PARENT_TOOL_CALL_ID_ENV]).toBeUndefined();
+	expect(envFor()[PARENT_TOOL_CALL_ID_ENV]).toBeUndefined();
 });
 
 test("a workflow ACL is forwarded, and a stale inherited one is cleared", () => {
 	vi.stubEnv(WORKFLOW_ACL_ENV, JSON.stringify({ baseCwd: "/inherited" }));
 
-	const nested = buildSubagentChildEnv(runInput({ workflowAcl: { baseCwd: "/repo", readOnly: ["/repo/src"] } }));
+	const nested = envFor(runInput({ workflowAcl: { baseCwd: "/repo", readOnly: ["/repo/src"] } }));
 	expect(JSON.parse(String(nested[WORKFLOW_ACL_ENV]))).toEqual({
 		baseCwd: "/repo",
 		readOnly: ["/repo/src"],
@@ -152,7 +156,7 @@ test("a workflow ACL is forwarded, and a stale inherited one is cleared", () => 
 
 	// Node's spawn drops undefined env values, so this clears the parent's ACL
 	// instead of leaking it to a child that was not spawned by a workflow.
-	expect(buildSubagentChildEnv(runInput())[WORKFLOW_ACL_ENV]).toBeUndefined();
+	expect(envFor()[WORKFLOW_ACL_ENV]).toBeUndefined();
 });
 
 test("turn idle timeout honors the env override and rejects junk", () => {
@@ -265,3 +269,51 @@ test("the wall-clock limit ends a turn even while the child keeps streaming", as
 		process.argv[1] = originalArgv1;
 	}
 }, 20_000);
+
+// A child must not inherit the host's own launch mode. Desktop runs the host as
+// Electron's Node, and that flag then reaches everything the child spawns — a
+// shell, an editor — where it is wrong. The one exception is the child that *is*
+// our Electron binary running a script, which only starts at all with the flag.
+test("a child starts from a clean environment, and only our own binary asks for Node mode", () => {
+	const stubElectron = (version: string | undefined): void => {
+		const versions = process.versions as unknown as Record<string, string | undefined>;
+		if (version === undefined) delete versions.electron;
+		else versions.electron = version;
+	};
+	const original = process.versions.electron;
+	vi.stubEnv("ELECTRON_RUN_AS_NODE", "1");
+	vi.stubEnv("NODE_OPTIONS", "--require=/preload.cjs");
+	try {
+		stubElectron(undefined);
+		// A host that inherited the flag cleans it out: a plain Node child never gets it.
+		expect(envFor().ELECTRON_RUN_AS_NODE).toBeUndefined();
+
+		stubElectron("44.7.0");
+		// The `step` binary case: someone else's executable, so no flag either.
+		expect(buildSubagentChildEnv(runInput(), { command: "step", args: [] }).ELECTRON_RUN_AS_NODE).toBeUndefined();
+		// The Electron case: our own executable needs it, or it starts as an application.
+		const electronEnv = buildSubagentChildEnv(runInput(), { command: process.execPath, args: [] });
+		expect(electronEnv.ELECTRON_RUN_AS_NODE).toBe("1");
+		expect(electronEnv.NODE_OPTIONS).toBe("--require=/preload.cjs");
+	} finally {
+		stubElectron(original);
+	}
+});
+
+// A plain Node/step host that merely inherited a stray selector must not be
+// mistaken for Electron. A standalone `step` is not named node/bun, so its
+// invocation is execPath and would otherwise receive the flag again.
+test("a stray inherited selector does not make a plain host add the flag back", () => {
+	const versions = process.versions as unknown as Record<string, string | undefined>;
+	const original = versions.electron;
+	vi.stubEnv("ELECTRON_RUN_AS_NODE", "1");
+	try {
+		delete versions.electron;
+		expect(
+			buildSubagentChildEnv(runInput(), { command: process.execPath, args: [] }).ELECTRON_RUN_AS_NODE,
+		).toBeUndefined();
+	} finally {
+		if (original === undefined) delete versions.electron;
+		else versions.electron = original;
+	}
+});

@@ -1,5 +1,6 @@
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { delimiter, join, win32 } from "node:path";
+import { childEnvironment } from "@step-harness/agent-core";
 import { type ChildProcess, spawn, spawnSync } from "child_process";
 import { getBinDir } from "../config.ts";
 import { forgetProcess, HOST_OWNER, registerProcess, releaseAllProcessesSync } from "../core/process-registry.ts";
@@ -166,14 +167,16 @@ export function getPowerShellConfig(): ShellConfig {
 export function getShellEnv(agentDir?: string): NodeJS.ProcessEnv {
 	const resolvedAgentDir = agentDir?.trim() || (isStepStorageContext() ? resolveStepAgentDir() : undefined);
 	const binDir = resolvedAgentDir ? join(resolvedAgentDir, "bin") : getBinDir();
-	const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === "path") ?? "PATH";
-	const currentPath = process.env[pathKey] ?? "";
+	// A tool command is the user's command, not ours: the host's own launch mode must not reach it.
+	const environment = childEnvironment();
+	const pathKey = Object.keys(environment).find((key) => key.toLowerCase() === "path") ?? "PATH";
+	const currentPath = environment[pathKey] ?? "";
 	const pathEntries = currentPath.split(delimiter).filter(Boolean);
 	const hasBinDir = pathEntries.includes(binDir);
 	const updatedPath = hasBinDir ? currentPath : [binDir, currentPath].filter(Boolean).join(delimiter);
 
 	return {
-		...process.env,
+		...environment,
 		[pathKey]: updatedPath,
 	};
 }

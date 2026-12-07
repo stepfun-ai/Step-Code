@@ -6,7 +6,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { type Tool as McpTool, ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
-import type { AgentToolResult } from "@step-harness/agent-core";
+import { type AgentToolResult, childEnvironment } from "@step-harness/agent-core";
 import type { ExtensionAPI, ExtensionFactory } from "../core/extensions/types.ts";
 import { theme } from "../theme/theme.ts";
 import { readGlobalStepConfig } from "./config-toml.ts";
@@ -589,7 +589,7 @@ export async function connectStepMcpServer(
 		if (input.name === STEPPAGE_SERVER_NAME && isManagedStepPageCommand(input.declaration, input.provision)) {
 			// The trusted installer needs host setup variables (proxy/installer URL).
 			// The MCP transport still receives only the restricted server environment.
-			const readiness = await ensureStepPageReady({ env: { ...process.env, ...env }, signal: abortSignal });
+			const readiness = await ensureStepPageReady({ env: { ...childEnvironment(), ...env }, signal: abortSignal });
 			if (readiness.error) throw new Error(readiness.error);
 			command = readiness.command ?? command;
 		}

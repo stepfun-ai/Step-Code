@@ -21,9 +21,12 @@ import type { Message } from "@earendil-works/pi-ai";
 import { StringEnum } from "@earendil-works/pi-ai";
 import {
 	CONFIG_DIR_NAME,
+	childEnvironment,
 	type ExtensionAPI,
 	getAgentDir,
 	getMarkdownTheme,
+	isElectronNodeHost,
+	nodeModeEnvironment,
 	withFileMutationQueue,
 } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
@@ -347,6 +350,10 @@ async function runSingleAgent(
 				cwd: cwd ?? defaultCwd,
 				shell: false,
 				stdio: ["ignore", "pipe", "pipe"],
+				env:
+					invocation.command === process.execPath && isElectronNodeHost()
+						? nodeModeEnvironment()
+						: childEnvironment(),
 			});
 			let buffer = "";
 

@@ -14,6 +14,7 @@ import { rmSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { childEnvironment, isElectronNodeHost, nodeModeEnvironment } from "@step-harness/agent-core";
 import { forgetProcess, HOST_OWNER, registerProcess } from "../../core/process-registry.ts";
 import { waitForChildProcess } from "../../utils/child-process.ts";
 import {
@@ -226,9 +227,16 @@ export function resolveSubagentTurnIdleTimeoutMs(
  * there is no ACL: Node's `spawn` drops `undefined` values, which clears a value
  * inherited from `process.env` instead of leaking the parent's ACL to the child.
  */
-export function buildSubagentChildEnv(input: StepSubagentRunInput): NodeJS.ProcessEnv {
+export function buildSubagentChildEnv(
+	input: StepSubagentRunInput,
+	invocation: ReturnType<typeof currentStepInvocation>,
+): NodeJS.ProcessEnv {
+	// The child starts from a clean environment: the parent's launch mode is not part of its contract.
+	// Only our own Electron binary running a script needs Node mode to start at all.
+	const base =
+		invocation.command === process.execPath && isElectronNodeHost() ? nodeModeEnvironment() : childEnvironment();
 	return {
-		...process.env,
+		...base,
 		[CHILD_MARKER]: "1",
 		STEPCODE_USAGE_PARENT_CWD: input.parentCwd ?? input.workflowAcl?.baseCwd,
 		STEPCODE_USAGE_PARENT_SESSION_ID: input.parentSessionId,
@@ -269,7 +277,7 @@ export async function createSubagentRpcSession(
 	const invocation = currentStepInvocation(args);
 	const child = spawn(invocation.command, invocation.args, {
 		cwd: input.cwd,
-		env: buildSubagentChildEnv(input),
+		env: buildSubagentChildEnv(input, invocation),
 		shell: false,
 		stdio: ["pipe", "pipe", "pipe"],
 	});

@@ -119,6 +119,22 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
+	"provisioning removes the host selector from child environments",
+	async () => {
+		const f = await fixture();
+		const capture = join(f.root, "steppage-env.txt");
+		const command = join(f.root, ".local", "bin", "steppage-mcp");
+		await executable(command, `#!/bin/sh\nenv > "${capture}"\nprintf "1.0.0\\n"\n`);
+		f.env.ELECTRON_RUN_AS_NODE = "1";
+		f.env.STEP_PAGE_ENV_KEEP = "kept";
+		expect(await ensureStepPageReady({ env: f.env })).toEqual({ command, installed: false });
+		const childEnv = await readFile(capture, "utf8");
+		expect(childEnv).not.toMatch(/^ELECTRON_RUN_AS_NODE=/mu);
+		expect(childEnv).toContain("STEP_PAGE_ENV_KEEP=kept");
+	},
+);
+
+test.skipIf(process.platform === "win32")(
 	"concurrent repairs download once and reuse the completed executable",
 	async () => {
 		const f = await fixture();

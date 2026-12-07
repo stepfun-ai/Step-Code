@@ -15,7 +15,7 @@ import { homedir } from "node:os";
 
 function getEnv(): NodeJS.ProcessEnv {
 	if (process.platform !== "linux" || Object.keys(process.env).length > 0) {
-		return process.env;
+		return childEnvironment();
 	}
 	try {
 		const data = readFileSync("/proc/self/environ", "utf-8");
@@ -26,15 +26,15 @@ function getEnv(): NodeJS.ProcessEnv {
 				env[entry.slice(0, idx)] = entry.slice(idx + 1);
 			}
 		}
-		return env;
+		return childEnvironment(env);
 	} catch {
-		return process.env;
+		return childEnvironment();
 	}
 }
 
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { Readable } from "node:stream";
-import { SkillIgnoreMatcher } from "@step-harness/agent-core";
+import { childEnvironment, SkillIgnoreMatcher } from "@step-harness/agent-core";
 import { minimatch } from "minimatch";
 import { gt, maxSatisfying, rcompare, satisfies, valid, validRange } from "semver";
 import { CONFIG_DIR_NAME } from "../config.ts";

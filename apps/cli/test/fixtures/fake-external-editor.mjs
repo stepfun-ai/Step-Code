@@ -15,6 +15,7 @@ writeFileSync(
 		content: readFileSync(filePath, "utf-8"),
 		entries: readdirSync(directory),
 		directoryMode: statSync(directory).mode & 0o777,
+		nodeModeSelector: Object.keys(process.env).find((name) => name.toUpperCase() === "ELECTRON_RUN_AS_NODE") ?? null,
 	}),
 	"utf-8",
 );
