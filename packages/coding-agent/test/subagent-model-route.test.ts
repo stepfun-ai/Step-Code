@@ -169,6 +169,13 @@ describe("subagent schema", () => {
 		expect(
 			validate(tools, "subagent", { chain: [{ agent: "general", task: "x", model: cheap.model }] }),
 		).toMatchObject({ chain: [{ model: cheap.model }] });
+		expect(validate(tools, "subagent", { agent: "general", task: "x", model: "" })).toMatchObject({ model: "" });
+		expect(validate(tools, "subagent", { tasks: [{ agent: "general", task: "x", model: "" }] })).toMatchObject({
+			tasks: [{ model: "" }],
+		});
+		expect(validate(tools, "subagent", { chain: [{ agent: "general", task: "x", model: "" }] })).toMatchObject({
+			chain: [{ model: "" }],
+		});
 	});
 
 	it("points the caller at the models tool instead of pasting a catalog", () => {
@@ -242,10 +249,31 @@ describe("subagent route preflight", () => {
 	it("rejects a malformed explicit model", async () => {
 		const cwd = await mkdtemp(path.join(tmpdir(), "subagent-model-"));
 		try {
-			for (const value of ["", "   ", "/", "step/", "/model"]) {
+			for (const value of ["/", "step/", "/model"]) {
 				const result = await prepare(cwd, { agent: "general", task: "inspect", model: value });
 				expect(result.ok).toBe(false);
 				if (!result.ok) expect(JSON.stringify(result.result.content)).toContain("invalid model");
+			}
+		} finally {
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	it.each(["", "   "])("treats an empty model (%j) as omitted in every mode", async (model) => {
+		const cwd = await mkdtemp(path.join(tmpdir(), "subagent-model-"));
+		try {
+			const calls = [
+				{ agent: "general", task: "inspect", model },
+				{ tasks: [{ agent: "general", task: "inspect", model }] },
+				{ chain: [{ agent: "general", task: "inspect", model }] },
+			];
+			for (const params of calls) {
+				const result = await prepare(cwd, params);
+				expect(result.ok).toBe(true);
+				if (result.ok) {
+					expect(result.run.tasks[0].model).toBeUndefined();
+					expect(result.run.tasks[0].authorizedRoute).toBeUndefined();
+				}
 			}
 		} finally {
 			await rm(cwd, { recursive: true, force: true });
@@ -321,15 +349,17 @@ describe("subagent route preflight", () => {
 	it("keeps a pinned definition working untouched when the call names no model", async () => {
 		// The definition's `model` is host configuration that predates this
 		// parameter, and the CLI resolves it (fuzzy ids included). Preflight must not
-		// rewrite or refuse it.
+		// rewrite or refuse it. An empty call parameter is the same as omission.
 		const cwd = await mkdtemp(path.join(tmpdir(), "subagent-model-"));
 		try {
 			await writePinnedAgent(cwd);
-			const result = await prepare(cwd, { agent: "custom", task: "inspect" });
-			expect(result.ok).toBe(true);
-			if (result.ok) {
-				expect(result.run.tasks[0].model).toBeUndefined();
-				expect(result.run.discovery.agents.find((agent) => agent.name === "custom")?.model).toBe(cheap.model);
+			for (const model of [undefined, "", "   "]) {
+				const result = await prepare(cwd, { agent: "custom", task: "inspect", model });
+				expect(result.ok).toBe(true);
+				if (result.ok) {
+					expect(result.run.tasks[0].model).toBeUndefined();
+					expect(result.run.discovery.agents.find((agent) => agent.name === "custom")?.model).toBe(cheap.model);
+				}
 			}
 		} finally {
 			await rm(cwd, { recursive: true, force: true });

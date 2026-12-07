@@ -220,6 +220,11 @@ function taskLabel(task: StepSubagentTaskInput, index?: number): string {
 	return sanitizeLabel(task.worktreeName ?? task.agent, index === undefined ? "agent" : `agent-${index + 1}`);
 }
 
+/** Models sometimes emit an empty optional string; it means inheritance, not a route. */
+function normalizeModel(value: string | undefined): string | undefined {
+	return value?.trim() || undefined;
+}
+
 function taskFromParams(params: SubagentParams): StepSubagentTaskInput | undefined {
 	const task = params.task?.trim();
 	const agent = params.agent?.trim();
@@ -231,7 +236,7 @@ function taskFromParams(params: SubagentParams): StepSubagentTaskInput | undefin
 		cwd: params.cwd,
 		// A route named on the call rides with its task, so single and batch modes
 		// carry it the same way and one code path reads it back.
-		model: params.model,
+		model: normalizeModel(params.model),
 		isolateWorkspace: params.isolateWorkspace,
 		worktreeName: params.worktreeName,
 		retainWorktree: params.retainWorktree,
@@ -246,7 +251,7 @@ function normalizeTaskInput(task: StepDelegatedTaskItem): StepSubagentTaskInput 
 		cwd: task.cwd,
 		// Without this a route named inside `tasks`/`chain` never reaches the child,
 		// and the delegation silently falls back to the parent model.
-		model: task.model,
+		model: normalizeModel(task.model),
 		isolateWorkspace: task.isolateWorkspace,
 		worktreeName: task.worktreeName,
 		retainWorktree: task.retainWorktree,

@@ -252,10 +252,11 @@ credentials, and a tool definition is the most expensive part of the cached
 prompt prefix to change.
 
 An explicit `model` outranks an agent definition's own `model` frontmatter, which
-therefore acts as a default. Omit `model` to inherit the calling session's model,
-which is the default; a call that names no route is never checked. An agent
-definition's `model` is host configuration that predates this parameter, so it is
-passed through to the CLI as written and is never rejected.
+therefore acts as a default. Omit `model`, or pass an empty or whitespace-only
+string, to use that same default: the agent definition's model when present,
+otherwise the calling session's model. A call that names no route is never
+checked. An agent definition's `model` is host configuration that predates this
+parameter, so it is passed through to the CLI as written and is never rejected.
 
 An explicit `model` is resolved against the catalog before any child starts, so a
 typo fails as an ordinary tool error naming the models that provider offers,
