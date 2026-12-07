@@ -292,6 +292,12 @@ A session created by a child agent (a subagent lane or workflow agent, spawned w
 {"type":"session","version":3,"id":"subagent-uuid","timestamp":"2024-12-03T14:00:00.000Z","cwd":"/path/to/project","origin":"subagent","parentSessionId":"uuid"}
 ```
 
+New sessions carry `dateContext: "runtime"`. Their calendar date is sampled into request-local runtime-context snapshots instead of the cached system prompt. Sessions without this field retain the legacy system-prompt date, but still receive the current date through an appended v2 runtime-context snapshot that explicitly overrides the older prompt value. Legacy sessions may carry `systemPromptDate` to freeze that prompt date across rebuilds; when it is absent, the original session-header timestamp supplies the date. Export and fork operations preserve both fields, so upgrading does not rewrite an existing session's prompt prefix and forks inherit the source session's mode.
+
+```json
+{"type":"session","version":3,"id":"uuid","timestamp":"2026-12-07T06:00:00.000Z","cwd":"/path/to/project","dateContext":"runtime"}
+```
+
 ### SessionMessageEntry
 
 A message in the conversation. The `message` field contains an `AgentMessage`.

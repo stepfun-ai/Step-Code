@@ -80,6 +80,8 @@ export interface HarnessOptions {
 	withConfiguredAuth?: boolean;
 	modelsJson?: Record<string, unknown>;
 	sessionPersistence?: boolean;
+	/** Recreate a pre-runtime-date session header for cache-compatibility regressions. */
+	legacyDateContext?: boolean;
 }
 
 export interface Harness {
@@ -124,6 +126,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 	const sessionManager = options.sessionPersistence
 		? SessionManager.create(tempDir, getDefaultSessionDir(tempDir, sessionAgentDir))
 		: SessionManager.inMemory();
+	if (options.legacyDateContext) delete sessionManager.getHeader()!.dateContext;
 	const settingsManager = SettingsManager.inMemory(options.settings);
 
 	const authStorage = AuthStorage.inMemory();

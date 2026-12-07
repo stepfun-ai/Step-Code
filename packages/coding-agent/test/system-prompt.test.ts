@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { createSyntheticSourceInfo } from "../src/core/source-info.ts";
 import { buildSystemPrompt } from "../src/core/system-prompt.ts";
 
@@ -245,7 +245,7 @@ describe("buildSystemPrompt", () => {
 		});
 
 		test("passes normalized environment context to a product appendix", () => {
-			let received: { cwd: string; platform: string; date: string } | undefined;
+			let received: { cwd: string; platform: string; date: string; includeDate?: boolean } | undefined;
 			buildSystemPrompt({
 				...base,
 				cwd: "C:\\workspace\\step",
@@ -262,7 +262,50 @@ describe("buildSystemPrompt", () => {
 				cwd: "C:/workspace/step",
 				platform: expect.any(String),
 				date: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+				includeDate: true,
 			});
+		});
+
+		test("keeps the product context date source-compatible for runtime-date sessions", () => {
+			let received: { cwd: string; platform: string; date: string; includeDate?: boolean } | undefined;
+			const prompt = buildSystemPrompt({
+				...base,
+				includeDate: false,
+				product: {
+					name: "Step",
+					promptAppendix: (_tools, context) => {
+						received = context;
+						return context.includeDate === false ? "date omitted" : `date:${context.date.trim()}`;
+					},
+				},
+			});
+
+			expect(received?.date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+			expect(received?.includeDate).toBe(false);
+			expect(prompt).toContain("date omitted");
+		});
+
+		test("keeps a fixed legacy prompt date stable across rebuilds", () => {
+			vi.useFakeTimers();
+			try {
+				vi.setSystemTime(new Date("2026-12-08T12:00:00Z"));
+				const options = {
+					...base,
+					promptDate: "2026-12-07",
+					product: {
+						name: "Legacy",
+						promptAppendix: (_tools: readonly string[], context: { date: string }) => `date:${context.date}`,
+					},
+				};
+				const first = buildSystemPrompt(options);
+				vi.setSystemTime(new Date("2026-12-09T12:00:00Z"));
+				const second = buildSystemPrompt(options);
+
+				expect(first).toContain("date:2026-12-07");
+				expect(second).toBe(first);
+			} finally {
+				vi.useRealTimers();
+			}
 		});
 	});
 

@@ -14,6 +14,8 @@ export interface StepSystemPromptContext {
 	platform?: string;
 	/** Current local calendar date, when supplied by the composition root. */
 	date?: string;
+	/** Whether the date belongs in the cached system prompt. */
+	includeDate?: boolean;
 }
 
 const TOOL_RULES: Readonly<Record<string, string>> = {
@@ -96,12 +98,16 @@ function buildEnvironmentSection(context: StepSystemPromptContext, operatingMode
 		"<env>",
 		`Working directory: ${encodeEnvironmentValue(context.cwd?.trim() || "(see Current working directory below)")}`,
 		`Platform: ${encodeEnvironmentValue(context.platform?.trim() || "unknown")}`,
-		`Today's date: ${encodeEnvironmentValue(context.date?.trim() || "unknown")}`,
+	];
+	if (context.date !== undefined && context.includeDate !== false) {
+		lines.push(`Today's date: ${encodeEnvironmentValue(context.date.trim() || "unknown")}`);
+	}
+	lines.push(
 		`Operating mode: ${operatingMode}`,
 		"</env>",
 		"The initial working directory is the base for relative paths. The working directory above is also the default base for relative paths; absolute paths, parent-directory paths, and ~/ home paths are valid where the selected tool and permissions allow.",
 		"Git state is not assumed to be clean; inspect it before changing repository files and preserve unrelated user changes.",
-	];
+	);
 	return lines.join("\n");
 }
 

@@ -43,4 +43,33 @@ describe("exportSessionToJsonl output base", () => {
 		expect(written).toBe(resolve(target));
 		expect(existsSync(target)).toBe(true);
 	});
+
+	test("preserves runtime date context across export and reopen", () => {
+		const sessionCwd = makeTempDir();
+		const sessionManager = SessionManager.create(sessionCwd, getDefaultSessionDir(sessionCwd, sessionCwd));
+		expect(sessionManager.getHeader()?.dateContext).toBe("runtime");
+
+		const written = exportSessionToJsonl(sessionManager, "out.jsonl");
+		const header = JSON.parse(readFileSync(written, "utf-8").split("\n")[0]);
+		expect(header.dateContext).toBe("runtime");
+
+		const reopened = SessionManager.open(written);
+		expect(reopened.getHeader()?.dateContext).toBe("runtime");
+	});
+
+	test("preserves the frozen legacy prompt date across export and reopen", () => {
+		const sessionCwd = makeTempDir();
+		const sessionManager = SessionManager.create(sessionCwd, getDefaultSessionDir(sessionCwd, sessionCwd));
+		const sourceHeader = sessionManager.getHeader()!;
+		delete sourceHeader.dateContext;
+		sourceHeader.timestamp = "2026-12-07T06:00:00.000Z";
+
+		const written = exportSessionToJsonl(sessionManager, "out.jsonl");
+		const header = JSON.parse(readFileSync(written, "utf-8").split("\n")[0]);
+		expect(header).not.toHaveProperty("dateContext");
+		expect(header.systemPromptDate).toBe("2026-12-07");
+
+		const reopened = SessionManager.open(written);
+		expect(reopened.getSystemPromptDate()).toBe("2026-12-07");
+	});
 });

@@ -15,6 +15,12 @@
  * prompt re-reads the branch and shows a changed one at the request tail.
  * Working-tree changes are not announced: they are mostly the agent's own
  * edits, and the system prompt already tells it to inspect git state.
+ *
+ * Every session carries the local calendar date in a v2 snapshot. The date is
+ * sampled for every request, so a long-lived session crossing midnight cannot
+ * keep yesterday's date. Legacy sessions keep their original system-prompt date,
+ * while the v2 snapshot explicitly overrides it without rewriting the cached
+ * prompt prefix.
  */
 
 import { execFile } from "node:child_process";
@@ -32,17 +38,22 @@ export const STEP_RUNTIME_CONTEXT_TYPE = "step-runtime-context";
 export type GitBranch = string | null;
 export const DETACHED_HEAD = "HEAD";
 
-interface RuntimeContextDetails {
-	version: 1;
-	branch: GitBranch;
-}
+type RuntimeContextDetails = { version: 1; branch: GitBranch } | { version: 2; branch?: GitBranch; date: string };
 
 export interface StepRuntimeContextExtensionOptions {
 	/** Reads the branch for a working directory; undefined when git cannot tell. Injectable for tests. */
 	readBranch?: (cwd: string) => Promise<GitBranch | undefined>;
+	/** Runtime clock, injectable for cross-midnight tests. */
+	now?: () => Date;
 }
 
 const GIT_TIMEOUT_MS = 1500;
+
+/** The local calendar date as `YYYY-MM-DD`, independent of the UTC date. */
+export function localCalendarDate(now: Date = new Date()): string {
+	const shifted = new Date(now.getTime() - now.getTimezoneOffset() * 60_000);
+	return shifted.toISOString().slice(0, 10);
+}
 
 /**
  * One `git symbolic-ref` call distinguishes all three states: exit 0 prints the
@@ -76,13 +87,19 @@ function describeBranch(branch: GitBranch): string {
 	return `Git branch: ${encodeEnvironmentValue(branch)}`;
 }
 
-export function buildRuntimeContextText(branch: GitBranch): string {
-	return [
+export function buildRuntimeContextText(branch: GitBranch | undefined, date?: string): string {
+	const lines = [
 		"<system-reminder>",
 		"Current runtime context. This snapshot supersedes earlier runtime-context snapshots.",
-		describeBranch(branch),
-		"</system-reminder>",
-	].join("\n");
+	];
+	if (branch !== undefined) lines.push(describeBranch(branch));
+	if (date !== undefined) {
+		lines.push(
+			`Today's date: ${encodeEnvironmentValue(date)}. Use this date over any earlier date in the system prompt.`,
+		);
+	}
+	lines.push("</system-reminder>");
+	return lines.join("\n");
 }
 
 interface SnapshotRecord {
@@ -90,31 +107,65 @@ interface SnapshotRecord {
 	details?: unknown;
 }
 
-/** The branch of the newest snapshot in the given context, or undefined when none is visible. */
-function lastSnapshot(records: readonly SnapshotRecord[]): GitBranch | undefined {
-	for (let index = records.length - 1; index >= 0; index--) {
-		const record = records[index]!;
-		if (record.customType !== STEP_RUNTIME_CONTEXT_TYPE) continue;
-		const details = record.details as Partial<RuntimeContextDetails> | undefined;
-		if (details?.version === 1 && details.branch !== undefined) return details.branch;
+function runtimeContextDetails(value: unknown): RuntimeContextDetails | undefined {
+	if (value === null || typeof value !== "object") return undefined;
+	const details = value as { version?: unknown; branch?: unknown; date?: unknown };
+	if (details.version === 1 && (typeof details.branch === "string" || details.branch === null)) {
+		return { version: 1, branch: details.branch };
+	}
+	if (
+		details.version === 2 &&
+		typeof details.date === "string" &&
+		(details.branch === undefined || typeof details.branch === "string" || details.branch === null)
+	) {
+		return {
+			version: 2,
+			...(details.branch === undefined ? {} : { branch: details.branch }),
+			date: details.date,
+		};
 	}
 	return undefined;
 }
 
-function snapshotMessage(branch: GitBranch) {
+/** The newest valid snapshot in the given context, or undefined when none is visible. */
+function lastSnapshot(records: readonly SnapshotRecord[]): RuntimeContextDetails | undefined {
+	for (let index = records.length - 1; index >= 0; index--) {
+		const record = records[index]!;
+		if (record.customType !== STEP_RUNTIME_CONTEXT_TYPE) continue;
+		const details = runtimeContextDetails(record.details);
+		if (details !== undefined) return details;
+	}
+	return undefined;
+}
+
+function sameSnapshot(left: RuntimeContextDetails | undefined, right: RuntimeContextDetails | undefined): boolean {
+	if (left === undefined || right === undefined) return left === right;
+	if (left.version !== right.version || left.branch !== right.branch) return false;
+	return left.version === 1 || right.version === 1 || left.date === right.date;
+}
+
+function firstDefinedBranch(...values: Array<GitBranch | undefined>): GitBranch | undefined {
+	for (const value of values) {
+		if (value !== undefined) return value;
+	}
+	return undefined;
+}
+
+function snapshotMessage(details: RuntimeContextDetails) {
 	return {
 		customType: STEP_RUNTIME_CONTEXT_TYPE,
-		content: buildRuntimeContextText(branch),
+		content: buildRuntimeContextText(details.branch, details.version === 2 ? details.date : undefined),
 		display: false,
-		details: { version: 1, branch } satisfies RuntimeContextDetails,
+		details,
 	};
 }
 
 export function createStepRuntimeContextExtension(options: StepRuntimeContextExtensionOptions = {}): ExtensionFactory {
 	const readBranch = options.readBranch ?? readGitBranch;
+	const now = options.now ?? (() => new Date());
 	return (pi: ExtensionAPI): void => {
-		// The branch the model should currently see; undefined while there is nothing to state.
-		let current: GitBranch | undefined;
+		// The snapshot the model should currently see; undefined while there is nothing to state.
+		let current: RuntimeContextDetails | undefined;
 		// The branch may have moved since the last read: a step ran tools (the agent
 		// may have checked out), or a run started without a user prompt.
 		let stale = false;
@@ -128,18 +179,21 @@ export function createStepRuntimeContextExtension(options: StepRuntimeContextExt
 		});
 
 		// Read once per user prompt and persist a snapshot beside it only when the
-		// branch changed since the last one the model can see.
+		// branch or date changed since the last one the model can see.
 		pi.on("before_agent_start", async (_event, ctx) => {
 			const branch = await readBranch(ctx.cwd);
 			readForPrompt = true;
 			stale = false;
-			if (branch === undefined) return;
 			const previous = lastSnapshot(
 				ctx.sessionManager.buildContextEntries().filter((entry) => entry.type === "custom_message"),
 			);
-			// Outside a repository with nothing announced yet, there is nothing to correct.
-			current = previous === undefined && branch === null ? undefined : branch;
-			if (current === undefined || previous === current) return;
+			const retainedBranch = firstDefinedBranch(branch, current?.branch, previous?.branch);
+			current = {
+				version: 2,
+				...(retainedBranch === undefined ? {} : { branch: retainedBranch }),
+				date: localCalendarDate(now()),
+			};
+			if (sameSnapshot(previous, current)) return;
 			return { message: snapshotMessage(current) };
 		});
 
@@ -160,16 +214,27 @@ export function createStepRuntimeContextExtension(options: StepRuntimeContextExt
 		// away, or during runs that persist nothing. The addition is request-local,
 		// so the cached prefix is untouched; the next user prompt persists a fresh one.
 		pi.on("context", async (event, ctx) => {
-			if (stale) {
-				stale = false;
-				const branch = await readBranch(ctx.cwd);
-				if (branch !== undefined && !(current === undefined && branch === null)) current = branch;
-			}
-			if (current === undefined) return;
 			const visible = lastSnapshot(
 				event.messages.filter((message): message is AgentMessage & SnapshotRecord => message.role === "custom"),
 			);
-			if (visible === current) return;
+			if (stale) {
+				stale = false;
+				const branch = await readBranch(ctx.cwd);
+				const retainedBranch = firstDefinedBranch(branch, current?.branch, visible?.branch);
+				current = {
+					version: 2,
+					...(retainedBranch === undefined ? {} : { branch: retainedBranch }),
+					date: localCalendarDate(now()),
+				};
+			} else {
+				const retainedBranch = firstDefinedBranch(current?.branch, visible?.branch);
+				current = {
+					version: 2,
+					...(retainedBranch === undefined ? {} : { branch: retainedBranch }),
+					date: localCalendarDate(now()),
+				};
+			}
+			if (sameSnapshot(visible, current)) return;
 			return {
 				messages: [
 					...event.messages,

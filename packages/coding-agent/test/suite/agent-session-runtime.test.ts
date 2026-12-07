@@ -39,7 +39,12 @@ describe("AgentSessionRuntime characterization", () => {
 
 	async function createRuntimeForTest(
 		extensionFactory: ExtensionFactory,
-		options?: { cwd?: string; bootstrapModel?: boolean; bootstrapThinkingLevel?: boolean },
+		options?: {
+			cwd?: string;
+			bootstrapModel?: boolean;
+			bootstrapThinkingLevel?: boolean;
+			legacyDateContext?: boolean;
+		},
 	) {
 		const tempDir =
 			options?.cwd ?? join(tmpdir(), `pi-runtime-suite-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -104,10 +109,16 @@ describe("AgentSessionRuntime characterization", () => {
 				diagnostics: services.diagnostics,
 			};
 		};
+		const sessionManager = SessionManager.create(tempDir, getDefaultSessionDir(tempDir, tempDir));
+		if (options?.legacyDateContext) {
+			const header = sessionManager.getHeader()!;
+			delete header.dateContext;
+			header.timestamp = "2026-12-07T06:00:00.000Z";
+		}
 		const runtime = await createAgentSessionRuntime(createRuntime, {
 			cwd: tempDir,
 			agentDir: tempDir,
-			sessionManager: SessionManager.create(tempDir, getDefaultSessionDir(tempDir, tempDir)),
+			sessionManager,
 		});
 		await runtime.session.bindExtensions({});
 
@@ -339,6 +350,20 @@ describe("AgentSessionRuntime characterization", () => {
 		const cancelAtResult = await runtime.fork("missing-entry", { position: "at" });
 		expect(cancelAtResult).toEqual({ cancelled: true });
 		expect(events).toEqual([{ type: "session_before_fork", entryId: "missing-entry", position: "at" }]);
+	});
+
+	it("inherits legacy date context when forking before the first message", async () => {
+		const { runtime } = await createRuntimeForTest(() => {}, { legacyDateContext: true });
+		await runtime.session.prompt("hello");
+		const userMessage = runtime.session.getUserMessagesForForking()[0]!;
+		expect(runtime.session.sessionManager.getHeader()).not.toHaveProperty("dateContext");
+		expect(runtime.session.sessionManager.getSystemPromptDate()).toBe("2026-12-07");
+
+		const result = await runtime.fork(userMessage.entryId);
+
+		expect(result.cancelled).toBe(false);
+		expect(runtime.session.sessionManager.getHeader()).not.toHaveProperty("dateContext");
+		expect(runtime.session.sessionManager.getHeader()?.systemPromptDate).toBe("2026-12-07");
 	});
 
 	it("reports why an unflushed session cannot be forked", async () => {

@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { fauxAssistantMessage, fauxToolCall } from "@step-harness/providers";
 import { Type } from "typebox";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { SystemPromptProduct } from "../../../src/core/system-prompt.ts";
 import { createStepRuntimeContextExtension } from "../../../src/features/step-runtime-context.ts";
 import { buildStepSystemPromptAppendix } from "../../../src/step/system-prompt.ts";
@@ -11,6 +11,7 @@ import { createHarness, getMessageText } from "../harness.ts";
 const STEP_PRODUCT: SystemPromptProduct = {
 	name: "StepCode",
 	includeDocumentation: false,
+	runtimeDateContext: true,
 	promptAppendix: buildStepSystemPromptAppendix,
 };
 
@@ -90,6 +91,7 @@ it.skipIf(!hasGit)("announces a branch switch in history while the cached prefix
 		expect(captured).toHaveLength(4);
 		expect(captured[0]!.systemPrompt).toContain("# StepCode operating contract");
 		expect(captured[0]!.systemPrompt).not.toContain("Git branch:");
+		expect(captured[0]!.systemPrompt).not.toContain("Today's date:");
 		for (const request of captured.slice(1)) {
 			expect(request.systemPrompt).toBe(captured[0]!.systemPrompt);
 			expect(request.tools).toBe(captured[0]!.tools);
@@ -99,6 +101,7 @@ it.skipIf(!hasGit)("announces a branch switch in history while the cached prefix
 			request.messages.filter((text) => text.includes("Current runtime context."));
 		// The first prompt announces the starting branch; an unchanged prompt adds nothing.
 		expect(snapshots(captured[0]!)).toEqual([expect.stringContaining("Git branch: feat/log-ctx-gate")]);
+		expect(snapshots(captured[0]!)[0]).toMatch(/Today's date: \d{4}-\d{2}-\d{2}/u);
 		expect(snapshots(captured[1]!)).toHaveLength(1);
 		// After the checkout the next prompt appends one snapshot after the unchanged history.
 		expect(captured[2]!.messages.slice(0, captured[1]!.messages.length + 1)).toEqual([
@@ -111,6 +114,78 @@ it.skipIf(!hasGit)("announces a branch switch in history while the cached prefix
 		expect(harness.getPendingResponseCount()).toBe(0);
 	} finally {
 		harness.cleanup();
+	}
+});
+
+it("keeps the system-prompt date when the product does not opt into runtime date context", async () => {
+	const harness = await createHarness({
+		systemPromptProduct: {
+			name: "Generic",
+			includeDocumentation: false,
+			promptAppendix: buildStepSystemPromptAppendix,
+		},
+	});
+
+	try {
+		let systemPrompt = "";
+		harness.setResponses([
+			(context) => {
+				systemPrompt = context.systemPrompt ?? "";
+				return fauxAssistantMessage("done");
+			},
+		]);
+		await harness.session.prompt("hello");
+		expect(systemPrompt).toContain("Today's date:");
+	} finally {
+		harness.cleanup();
+	}
+});
+
+it.skipIf(!hasGit)("keeps legacy session prompts stable across midnight and rebuilds", async () => {
+	vi.useFakeTimers({ toFake: ["Date"] });
+	let harness: Awaited<ReturnType<typeof createHarness>> | undefined;
+	try {
+		vi.setSystemTime(new Date(2026, 11, 7, 10, 0, 0));
+		harness = await createHarness({
+			systemPromptProduct: STEP_PRODUCT,
+			legacyDateContext: true,
+			setupWorkspace: (directory) => {
+				git(directory, "init", "-q", "-b", "legacy");
+			},
+			extensionFactories: [
+				{ name: "step-runtime-context", factory: createStepRuntimeContextExtension(), hidden: true },
+			],
+		});
+
+		const captured: Array<{ systemPrompt: string; messages: string[] }> = [];
+		const respond = (label: string) => (context: { systemPrompt?: string; messages: unknown[] }) => {
+			captured.push({
+				systemPrompt: context.systemPrompt ?? "",
+				messages: context.messages.map((message) => getMessageText(message)),
+			});
+			return fauxAssistantMessage(label);
+		};
+		harness.setResponses([respond("one"), respond("two")]);
+
+		await harness.session.prompt("first");
+		vi.setSystemTime(new Date(2026, 11, 8, 10, 0, 0));
+		harness.session.setActiveToolsByName(harness.session.getActiveToolNames());
+		await harness.session.prompt("second");
+
+		expect(captured).toHaveLength(2);
+		expect(captured[0]!.systemPrompt).toContain("Today's date: 2026-12-07");
+		expect(captured[1]!.systemPrompt).toBe(captured[0]!.systemPrompt);
+		const firstSnapshots = captured[0]!.messages.filter((text) => text.includes("Current runtime context."));
+		expect(firstSnapshots).toHaveLength(1);
+		expect(firstSnapshots[0]).toContain("Git branch: legacy");
+		expect(firstSnapshots[0]).toContain("Today's date: 2026-12-07");
+		expect(firstSnapshots[0]).toContain("over any earlier date in the system prompt");
+		const secondSnapshots = captured[1]!.messages.filter((text) => text.includes("Current runtime context."));
+		expect(secondSnapshots).toHaveLength(2);
+		expect(secondSnapshots[1]).toContain("Today's date: 2026-12-08");
+	} finally {
+		harness?.cleanup();
+		vi.useRealTimers();
 	}
 });
 
