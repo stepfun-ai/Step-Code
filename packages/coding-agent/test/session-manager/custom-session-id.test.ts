@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -62,6 +62,7 @@ describe("SessionManager.newSession with custom id", () => {
 		const header = session.getHeader();
 		expect(header).not.toBeNull();
 		expect(header!.id).toBe("header-test-id");
+		expect(header!.dateContext).toBe("runtime");
 	});
 
 	it("generates a UUIDv7 id when constructed without an explicit id", () => {
@@ -94,11 +95,53 @@ describe("SessionManager.newSession with custom id", () => {
 
 		expect(session.getSessionId()).toMatch(UUID_V7_RE);
 		expect(session.getHeader()!.id).toBe(session.getSessionId());
+		expect(session.getHeader()!.dateContext).toBe("runtime");
+	});
+
+	it("inherits legacy date context when creating a session with a parent file", () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "pi-session-manager-"));
+		const sourcePath = join(tempDir, "source.jsonl");
+		writeFileSync(
+			sourcePath,
+			`${JSON.stringify({
+				type: "session",
+				version: 3,
+				id: "legacy-parent",
+				timestamp: "2026-12-07T06:00:00.000Z",
+				cwd: tempDir,
+			})}\n`,
+		);
+
+		const session = SessionManager.create(tempDir, tempDir);
+		session.newSession({ parentSession: sourcePath });
+
+		expect(session.getHeader()).not.toHaveProperty("dateContext");
+		expect(session.getHeader()?.systemPromptDate).toBe("2026-12-07");
+	});
+
+	it("reads the parent header without repairing or rewriting the parent file", () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "pi-session-manager-"));
+		const sourcePath = join(tempDir, "source.jsonl");
+		const source = JSON.stringify({
+			type: "session",
+			version: 3,
+			id: "legacy-parent",
+			timestamp: "2026-12-07T06:00:00.000Z",
+			cwd: tempDir,
+		});
+		writeFileSync(sourcePath, source);
+
+		const session = SessionManager.create(tempDir, tempDir);
+		session.newSession({ parentSession: sourcePath });
+
+		expect(session.getHeader()?.systemPromptDate).toBe("2026-12-07");
+		expect(readFileSync(sourcePath, "utf8")).toBe(source);
 	});
 
 	it("generates a UUIDv7 id when forking from another session file", () => {
 		const tempDir = mkdtempSync(join(tmpdir(), "pi-session-manager-"));
 		const sourcePath = join(tempDir, "source.jsonl");
+		const sourceTimestamp = new Date().toISOString();
 		writeFileSync(
 			sourcePath,
 			`${[
@@ -106,7 +149,7 @@ describe("SessionManager.newSession with custom id", () => {
 					type: "session",
 					version: 3,
 					id: "legacy-session-id",
-					timestamp: new Date().toISOString(),
+					timestamp: sourceTimestamp,
 					cwd: tempDir,
 				}),
 				JSON.stringify({
@@ -141,6 +184,8 @@ describe("SessionManager.newSession with custom id", () => {
 		expect(header).not.toBeNull();
 		expect(header!.id).toMatch(UUID_V7_RE);
 		expect(header!.parentSession).toBe(sourcePath);
+		expect(header).not.toHaveProperty("dateContext");
+		expect(header!.systemPromptDate).toBe(sourceTimestamp.slice(0, 10));
 	});
 
 	it("uses the provided id when forking from another session file", () => {
@@ -154,6 +199,7 @@ describe("SessionManager.newSession with custom id", () => {
 				id: "source-session-id",
 				timestamp: new Date().toISOString(),
 				cwd: tempDir,
+				dateContext: "runtime",
 			})}\n`,
 		);
 
@@ -162,6 +208,7 @@ describe("SessionManager.newSession with custom id", () => {
 		expect(header).not.toBeNull();
 		expect(header!.id).toBe("forked-session-id");
 		expect(header!.parentSession).toBe(sourcePath);
+		expect(header!.dateContext).toBe("runtime");
 		const sessionFile = forked.getSessionFile()!;
 		expect(sessionFile).toContain("forked-session-id");
 		expect(basename(sessionFile)).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_forked-session-id\.jsonl$/);

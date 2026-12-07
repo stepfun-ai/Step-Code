@@ -2361,6 +2361,10 @@ export class AgentSession {
 		const loadedSkills = this._resourceLoader.getSkills().skills;
 		const loadedContextFiles = this._resourceLoader.getAgentsFiles().agentsFiles;
 
+		const includeDate = !(
+			this.sessionManager.getHeader()?.dateContext === "runtime" &&
+			this._systemPromptProduct?.runtimeDateContext === true
+		);
 		this._baseSystemPromptOptions = {
 			product: this._systemPromptProduct,
 			cwd: this._cwd,
@@ -2368,6 +2372,8 @@ export class AgentSession {
 			contextFiles: loadedContextFiles,
 			customPrompt: loaderSystemPrompt,
 			appendSystemPrompt,
+			includeDate,
+			promptDate: includeDate ? this.sessionManager.getSystemPromptDate() : undefined,
 			selectedTools: validToolNames,
 			toolSnippets,
 			promptGuidelines,

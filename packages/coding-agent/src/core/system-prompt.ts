@@ -18,6 +18,10 @@ export interface BuildSystemPromptOptions {
 	promptGuidelines?: string[];
 	/** Text to append to system prompt. */
 	appendSystemPrompt?: string;
+	/** Include the calendar date in product context. Defaults to true for legacy sessions. */
+	includeDate?: boolean;
+	/** Fixed calendar date for sessions whose system-prompt prefix must remain stable. */
+	promptDate?: string;
 	/** Working directory. */
 	cwd: string;
 	/** Pre-loaded context files. */
@@ -35,6 +39,8 @@ export interface SystemPromptProduct {
 	introduction?: string;
 	/** Whether to include pi's documentation discovery section. Defaults to true. */
 	includeDocumentation?: boolean;
+	/** Product mounts request-local date context and may omit the date from its system prompt. */
+	runtimeDateContext?: boolean;
 	/** Product-specific guidance appended after loaded project context. */
 	promptAppendix?: string | ((activeToolNames: readonly string[], context: SystemPromptProductContext) => string);
 }
@@ -44,8 +50,10 @@ export interface SystemPromptProductContext {
 	cwd: string;
 	/** Node's runtime platform identifier. */
 	platform: string;
-	/** Local calendar date at prompt construction time (YYYY-MM-DD). */
+	/** Local calendar date at prompt construction time. */
 	date: string;
+	/** Whether the product should render the date in its system-prompt appendix. */
+	includeDate?: boolean;
 }
 
 function escapeRegExp(value: string): string {
@@ -61,6 +69,8 @@ export function buildSystemPrompt(options: BuildSystemPromptOptions): string {
 		toolSnippets,
 		promptGuidelines,
 		appendSystemPrompt,
+		includeDate = true,
+		promptDate,
 		cwd,
 		contextFiles: providedContextFiles,
 		skills: providedSkills,
@@ -80,7 +90,8 @@ export function buildSystemPrompt(options: BuildSystemPromptOptions): string {
 	const productContext: SystemPromptProductContext = {
 		cwd: promptCwd,
 		platform: process.platform,
-		date: new Date().toISOString().slice(0, 10),
+		date: promptDate ?? new Date().toISOString().slice(0, 10),
+		includeDate,
 	};
 	const productAppendixValue =
 		typeof product?.promptAppendix === "function"

@@ -32,6 +32,7 @@ describe("Step system prompt appendix", () => {
 
 		expect(prompt).toContain("The initial working directory is the base for relative paths");
 		expect(prompt).not.toContain("Tool selection:");
+		expect(prompt).not.toContain("Today's date:");
 	});
 
 	it("carries the product safety and workflow contract from Step", () => {
@@ -77,6 +78,17 @@ describe("Step system prompt appendix", () => {
 		expect(prompt).toContain("Working directory: /workspace/step");
 		expect(prompt).toContain("Platform: linux");
 		expect(prompt).toContain("Today's date: 2026-08-30");
+	});
+
+	it("omits the date when request-local runtime context owns it", () => {
+		const prompt = buildStepSystemPromptAppendix([], {
+			cwd: "/workspace/step",
+			platform: "linux",
+			date: "2026-08-30",
+			includeDate: false,
+		});
+
+		expect(prompt).not.toContain("Today's date:");
 	});
 
 	it("escapes environment values so injected tags cannot close the env block", () => {

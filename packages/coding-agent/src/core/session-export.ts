@@ -1,7 +1,12 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { resolvePath } from "../utils/paths.ts";
-import { CURRENT_SESSION_VERSION, type SessionHeader, type SessionManager } from "./session-manager.ts";
+import {
+	CURRENT_SESSION_VERSION,
+	resolveSystemPromptDate,
+	type SessionHeader,
+	type SessionManager,
+} from "./session-manager.ts";
 import { createUsageLineage } from "./usage-lineage.ts";
 
 /** Write the current session branch and optional trailing export-only entries as JSONL. */
@@ -23,12 +28,16 @@ export function exportSessionToJsonl(
 	}
 
 	const timestamp = new Date().toISOString();
+	const sourceHeader = sessionManager.getHeader();
+	const systemPromptDate = resolveSystemPromptDate(sourceHeader);
 	const header: SessionHeader = {
 		type: "session",
 		version: CURRENT_SESSION_VERSION,
 		id: sessionManager.getSessionId(),
 		timestamp,
 		cwd: sessionManager.getCwd(),
+		...(sourceHeader?.dateContext ? { dateContext: sourceHeader.dateContext } : {}),
+		...(systemPromptDate ? { systemPromptDate } : {}),
 	};
 	const lines = [JSON.stringify(header)];
 
@@ -41,7 +50,7 @@ export function exportSessionToJsonl(
 		lines.push(JSON.stringify(entry));
 	}
 	for (const entry of createUsageLineage(
-		sessionManager.getHeader(),
+		sourceHeader,
 		sessionManager.getEntries(),
 		sessionManager.getBranch(),
 		header.id,

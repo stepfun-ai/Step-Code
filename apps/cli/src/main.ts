@@ -332,6 +332,7 @@ const stepMainOptions: MainOptions = {
 		introduction:
 			"You are StepCode, an interactive terminal coding agent developed by StepFun. You help with software engineering tasks in the current workspace: reading and changing code, running commands, and answering questions about the codebase. Optimize for correctness first, concision second, speed third.",
 		includeDocumentation: false,
+		runtimeDateContext: true,
 		promptAppendix: buildStepSystemPromptAppendix,
 	},
 	toolProfile: ({ cwd, agentDir, settingsManager }) =>
