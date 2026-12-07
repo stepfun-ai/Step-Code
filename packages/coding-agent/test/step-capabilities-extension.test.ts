@@ -18,6 +18,7 @@ import { createStepCapabilitiesExtension } from "../src/features/step-capabiliti
 import { createStepPlanExtension } from "../src/features/step-plan.ts";
 import {
 	createStepSubagentExtension,
+	type StepSubagentRunInput,
 	type StepSubagentRunResult,
 	type StepWorktreeLease,
 } from "../src/features/step-subagent.ts";
@@ -460,6 +461,53 @@ test("parallel subagents inherit the current model and receive isolated worktree
 	const expanded = tool!.renderResult!(result, { expanded: true, isPartial: false }, theme, {} as never);
 	expect(expanded.render(100).join("\n")).toContain("Branch:");
 });
+
+test.each(["single", "parallel", "chain"] as const)(
+	"an empty model inherits the current session model in %s mode",
+	async (mode) => {
+		const { api, tools } = createApi();
+		const calls: Array<Pick<StepSubagentRunInput, "model" | "expectedModelRoute" | "agent">> = [];
+		createStepSubagentExtension({
+			agentDir: "/tmp/step-agent-test",
+			includeBuiltinAgents: true,
+			runner: async (input) => {
+				calls.push({ model: input.model, expectedModelRoute: input.expectedModelRoute, agent: input.agent });
+				return textResult("complete");
+			},
+		})(api);
+		const context = createContext("/workspace", {
+			provider: "step",
+			id: "step-3.7-flash",
+			api: "anthropic-messages",
+			name: "Step",
+			baseUrl: "https://example.invalid",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 1000,
+			maxTokens: 100,
+		} as Model<"anthropic-messages">);
+		const tool = tools.get("subagent");
+		expect(tool).toBeDefined();
+		for (const model of [undefined, "", "   "]) {
+			const params =
+				mode === "single"
+					? { agent: "general", task: "inspect", model }
+					: { [mode === "parallel" ? "tasks" : "chain"]: [{ agent: "general", task: "inspect", model }] };
+			const result = (await tool!.execute("call", params, undefined, undefined, context)) as AgentToolResult<{
+				results: Array<{ status: string }>;
+			}>;
+			expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+			expect(result.details.results[0]?.status).toBe("completed");
+		}
+		expect(calls).toHaveLength(3);
+		for (const call of calls) {
+			expect(call.model).toBe("step/step-3.7-flash");
+			expect(call.expectedModelRoute).toBeUndefined();
+			expect(call.agent.model).toBeUndefined();
+		}
+	},
+);
 
 // Regression: on Windows a locked worktree made `cleanup()` reject with EPERM, and the
 // success path awaited it bare, so a child that had finished was reported as failed.
