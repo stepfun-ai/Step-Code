@@ -41,7 +41,16 @@ export interface StepTelemetryContextPatch {
 /** Per-record context override. Session identity is snapshotted at track time. */
 export interface StepTelemetryTrackOptions {
 	readonly sessionId?: string;
-	readonly context?: Pick<StepTelemetryContextPatch, "sessionId">;
+	/**
+	 * Identity for this record. `uid` present (even undefined) replaces the
+	 * current account, so a record replayed later keeps the account it was made
+	 * under. Omitted fields use the current context.
+	 */
+	readonly context?: Pick<StepTelemetryContextPatch, "sessionId" | "uid" | "deviceId">;
+	/** Reuse an existing record id, so a replay stays one record server-side. */
+	readonly eventId?: string;
+	/** When the record was originally made (ISO 8601), for replays. */
+	readonly at?: string;
 }
 
 export interface StepPermissionDecisionTelemetry {

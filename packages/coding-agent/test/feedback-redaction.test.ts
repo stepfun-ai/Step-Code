@@ -436,6 +436,48 @@ describe("feedback credential redaction", () => {
 		});
 	});
 
+	// The bundle reader rewrites its own excerpt with the candidates discovered
+	// while streaming the file. prepare() hands those candidates back instead of
+	// rewriting the collector's target, which is what makes that single rewrite
+	// possible — and it must agree with finish() exactly.
+	test("prepare() and finish() agree on the same verdict and the same rewrite", () => {
+		const secret = "streamed-prefix-secret-12345678";
+		const target = `${JSON.stringify({ echo: secret, [secret]: "ordinary key" })}\n`;
+		const stream = `{"API_KEY":"${secret}"}\n`;
+
+		const prepared = createSecretRedactionCollector(target);
+		prepared.write(stream);
+		const verdict = prepared.prepare();
+		expect(verdict.status).toBe("ready");
+		if (verdict.status !== "ready") return;
+
+		const finished = createSecretRedactionCollector(target);
+		finished.write(stream);
+		const result = finished.finish();
+		expect(result.status).toBe("ready");
+		if (result.status !== "ready") return;
+
+		expect(verdict.redact(target)).toBe(result.value);
+		// Late writes after prepare() must be ignored so the settled vocabulary cannot drift.
+		prepared.write('{"API_KEY":"late-secret-after-prepare-999999"}\n');
+		expect(verdict.redact('{"echo":"late-secret-after-prepare-999999"}\n')).toContain(
+			"late-secret-after-prepare-999999",
+		);
+		// A late finish() must observe the same settled verdict, not rescan.
+		expect(prepared.finish()).toEqual(result);
+	});
+
+	test("prepare() reports the same unsafe verdict finish() would", () => {
+		const collector = createSecretRedactionCollector("bounded target\n");
+		for (let index = 0; index < 300; index += 1) {
+			collector.write(
+				`${JSON.stringify({ password: `unique-stream-secret-${index.toString().padStart(4, "0")}` })}\n`,
+			);
+		}
+		expect(collector.prepare()).toEqual({ status: "unsafe", reason: "candidate-budget-exceeded" });
+		expect(collector.finish()).toEqual({ status: "unsafe", reason: "candidate-budget-exceeded" });
+	});
+
 	test("applies a streamed prefix credential to a bounded tail across chunk boundaries", () => {
 		const secret = "streamed-prefix-secret-12345678";
 		const target = `${JSON.stringify({ echo: secret, [secret]: "ordinary key" })}\n`;

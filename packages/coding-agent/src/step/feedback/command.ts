@@ -58,6 +58,8 @@ export interface FeedbackSubmitInput {
 	/** Content-free session state, attached by default; see `session-summary.ts`. */
 	sessionSummary?: FeedbackSessionSummary;
 	sessionId?: string;
+	/** Id for this report; a host that records the submission elsewhere passes its own so the two join. */
+	feedbackId?: string;
 	sessionBundle?: FeedbackBundleResult;
 	storageRootDir: string;
 	uid?: string;
@@ -132,6 +134,7 @@ export async function submitFeedback(input: FeedbackSubmitInput): Promise<Feedba
 		...(input.diagnostics ? { diagnostics: input.diagnostics } : {}),
 		storageRootDir: input.storageRootDir,
 		...(input.sessionId ? { sessionId: input.sessionId } : {}),
+		...(input.feedbackId ? { feedbackId: input.feedbackId } : {}),
 		...(input.uid ? { uid: input.uid } : {}),
 		...(input.username ? { username: input.username } : {}),
 		...(input.env ? { env: input.env } : {}),
