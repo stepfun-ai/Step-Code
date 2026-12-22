@@ -43,6 +43,11 @@ test("a file with no values means no reporting, which is how the public tree shi
 	assert.deepEqual(normalizeConfig({ endpoint: "  ", internalProviderHosts: [] }), {});
 });
 
+test("a plaintext endpoint fails the build instead of shipping", () => {
+	assert.throws(() => normalizeConfig({ endpoint: "http://collector.example.test/api/v1/events" }), /endpoint must be https/u);
+	assert.throws(() => normalizeConfig({ endpoint: "ftp://collector.example.test/events" }), /endpoint must be https/u);
+});
+
 test("hosts may be a comma-separated string", () => {
 	assert.deepEqual(normalizeConfig({ internalProviderHosts: " a.test , B.test " }).internalProviderHosts, [
 		"a.test",

@@ -737,8 +737,10 @@ function normalizeEndpoint(value: string | undefined): string | undefined {
 	const trimmed = value?.trim();
 	if (!trimmed) return undefined;
 	try {
-		const parsed = new URL(trimmed);
-		return parsed.protocol === "http:" || parsed.protocol === "https:" ? trimmed : undefined;
+		// The envelope carries an account uid, device id and session id, so a
+		// collector is only reachable over TLS. A plaintext endpoint is treated
+		// as unset, which leaves reporting off rather than downgrading it.
+		return new URL(trimmed).protocol === "https:" ? trimmed : undefined;
 	} catch {
 		return undefined;
 	}

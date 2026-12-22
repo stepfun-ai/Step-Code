@@ -98,8 +98,9 @@ function normalizeEndpoint(value: string): string | undefined {
 	const trimmed = value.trim();
 	if (!trimmed) return undefined;
 	try {
-		const url = new URL(trimmed);
-		return url.protocol === "http:" || url.protocol === "https:" ? trimmed : undefined;
+		// HTTPS only: the endpoint receives telemetry that can carry an account
+		// uid, a device id and a session id.
+		return new URL(trimmed).protocol === "https:" ? trimmed : undefined;
 	} catch {
 		return undefined;
 	}

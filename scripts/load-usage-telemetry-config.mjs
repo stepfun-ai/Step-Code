@@ -76,7 +76,7 @@ export function normalizeConfig(value, source = "config") {
 			} catch {
 				throw new Error(`${source}: endpoint is not a URL`);
 			}
-			if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error(`${source}: endpoint must be http(s)`);
+			if (url.protocol !== "https:") throw new Error(`${source}: endpoint must be https`);
 			if (url.username || url.password) throw new Error(`${source}: endpoint must not embed credentials`);
 			config.endpoint = url.toString();
 		}

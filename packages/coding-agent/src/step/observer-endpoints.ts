@@ -36,7 +36,20 @@ export function readEndpointEnvOverride(
 ): string | undefined {
 	for (const envName of OBSERVER_ENDPOINTS[name].envNames) {
 		const value = env[envName]?.trim();
-		if (value) return value;
+		if (!value) continue;
+		// Every route carries user content or identity, so an override is only
+		// honoured over TLS. A plaintext value is treated as unset: reporting stays
+		// off instead of silently downgrading transport.
+		if (!isHttpsUrl(value)) continue;
+		return value;
 	}
 	return undefined;
+}
+
+function isHttpsUrl(value: string): boolean {
+	try {
+		return new URL(value).protocol === "https:";
+	} catch {
+		return false;
+	}
 }

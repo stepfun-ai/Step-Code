@@ -86,6 +86,18 @@ describe("Step telemetry runtime", () => {
 		expect(readTelemetryEndpoint({}, { endpoint: "https://cfg.test/events" })).toBeUndefined();
 	});
 
+	it("ignores a plaintext endpoint instead of downgrading transport", () => {
+		expect(readTelemetryEndpoint({ STEPCODE_TELEMETRY_ENDPOINT: "http://collector.test/events" })).toBeUndefined();
+		expect(
+			readTelemetryEndpoint({ STEPCODE_BUILD_CHANNEL: "release" }, { endpoint: "http://cfg.test/events" }),
+		).toBeUndefined();
+		// No endpoint means no reporter at all, not an http reporter.
+		expect(resolveStepTelemetrySettings({ STEPCODE_TELEMETRY_ENDPOINT: "http://collector.test/events" })).toEqual({
+			enabled: true,
+			spoolEnabled: true,
+		});
+	});
+
 	it("is disabled automatically in test environments", () => {
 		const runtime = createStepTelemetryRuntime({ env: { NODE_ENV: "test", VITEST: "1" } });
 		expect(runtime.enabled).toBe(false);
