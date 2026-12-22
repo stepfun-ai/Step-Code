@@ -123,11 +123,6 @@ describe("Step tool profile", () => {
 					"Stop background commands this session started. Accepts one pid or `all`. Sends SIGTERM, then SIGKILL after a short grace period. Only the caller's own session's commands can be stopped.",
 				promptSnippet: "Stop a background command started by this session",
 			},
-			find_tools: {
-				description:
-					"Search registered tools by natural-language intent, tool name, description, and parameter names.",
-				promptSnippet: "Find a tool by describing the operation you need",
-			},
 		};
 
 		for (const toolName of stepToolNames) {
@@ -969,27 +964,12 @@ describe("Step tool profile", () => {
 		}
 	});
 
-	it("maps find_tools queries onto the Step profile without exposing Pi names", async () => {
-		const findTools = createStepToolProfile(process.cwd()).find((tool) => tool.name === "find_tools")!;
-		const result = await findTools.execute(
-			"find",
-			{ query: "read file", limit: 5 },
-			undefined,
-			undefined,
-			undefined as never,
-		);
-		const output = text(result);
-		expect(output).toContain("read_file");
-		expect(output).not.toContain("\nread\n");
-
-		const webResult = await findTools.execute(
-			"find-web",
-			{ query: "current external web information", limit: 5 },
-			undefined,
-			undefined,
-			undefined as never,
-		);
-		expect(text(webResult)).toContain("search_web");
+	it("keeps background command tools resident and no longer registers find_tools", () => {
+		const tools = createStepToolProfile(process.cwd());
+		expect(tools.map((tool) => tool.name)).not.toContain("find_tools");
+		for (const name of ["bash_list", "bash_kill"]) {
+			expect(tools.find((tool) => tool.name === name)?.shouldDefer, name).toBeUndefined();
+		}
 	});
 
 	it("then_run appends the verification outcome to edit_file and write_file results", async () => {

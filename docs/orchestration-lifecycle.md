@@ -45,7 +45,7 @@ workflow use.
 Capability discovery is separate from consent. Welcome tips, slash completion,
 and command help expose the controls to users. The workflow tool description
 explains both names and the opt-in rules to the model; ordinary opted-out turns
-do not append a capability tutorial. `find_tools` only searches tools; it does
+do not append a capability tutorial. Tool search only searches tools; it does
 not activate session mode or expand tool access.
 
 Session-mode reminders follow the last runtime-authored state in the active

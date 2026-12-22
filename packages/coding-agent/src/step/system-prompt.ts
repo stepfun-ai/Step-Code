@@ -49,7 +49,6 @@ const TOOL_RULES: Readonly<Record<string, string>> = {
 		"Use write_file for new files or deliberate full replacement; for an existing file prefer edit_file and preserve its line-ending style.",
 	run_command:
 		"Use run_command for non-interactive tests, builds, formatters, and git commands. Keep scope minimal, use its cwd parameter for another directory, and treat truncated output as incomplete. For long-running processes such as dev servers, set run_in_background:true — it returns a pid and a log path, and the session reports the exit back to you, so do not poll the log or sleep to re-check it; wait for a server with one bounded foreground check instead, and kill the pid to stop.",
-	find_tools: "Use find_tools when you know the intent but do not know the available tool name.",
 	task_create:
 		"Use task_create to add a todo item to the active execution plan; newPlan starts a separate checklist and archives the current one. It records work rather than starting it.",
 	task_update:

@@ -33,7 +33,7 @@ CLI presents the scope choice and restores the text it gets back.
   file is written. The same applies to a missing file.
 - Decided by allowlist, not by naming the writers: only tools known to be
   read-only (`read_file`, `search_files`, `list_directory`, `find_files`,
-  `find_tools`, `read`/`ls`/`find`/`grep`, and the session-state tools such as
+  `read`/`ls`/`find`/`grep`, and the session-state tools such as
   `task_*`, `get_goal`, `clarify_user`, `exit_plan_mode`) leave the file scope
   available. Anything else may have written the workspace without recording it —
   a command (`run_command`, `bash`, `powershell`), another agent (`subagent`,

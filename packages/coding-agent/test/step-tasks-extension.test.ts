@@ -1085,3 +1085,11 @@ test("disabled task tools remove stale task context without adding new instructi
 	)) as { messages: unknown[] };
 	expect(result?.messages).toEqual([keep]);
 });
+
+test("task list and detail tools stay resident in tool search", () => {
+	const { api, tools } = createApi();
+	createStepTasksExtension()(api);
+	for (const name of ["task_get", "task_list"]) {
+		expect(tools.get(name)?.shouldDefer, name).toBeUndefined();
+	}
+});

@@ -1453,7 +1453,6 @@ test("entering and leaving plan mode keeps an equivalent tool set in its origina
 		"edit_file",
 		"apply_patch",
 		"run_command",
-		"find_tools",
 		"custom_tool",
 	];
 	harness.api.setActiveTools(originalTools);
@@ -1673,7 +1672,7 @@ test("exiting plan mode removes only the tools entering added", async () => {
 		expect.arrayContaining(["read_file", "write", "edit", "custom_tool", "write_file", "edit_file"]),
 	);
 
-	// A tool activated while planning (a late MCP catalog, find_tools) must keep
+	// A tool activated while planning (a late MCP catalog) must keep
 	// its place: exit undoes its own addition instead of replaying a snapshot.
 	harness.api.setActiveTools([...harness.activeTools(), "late_tool"]);
 	await harness.commands.get("plan")!.handler("", context);
@@ -1714,7 +1713,7 @@ test("a legacy todo migration keeps the replaced tool list for later restores", 
 
 test("a plan entry that adds nothing records no replaced tool list", async () => {
 	const harness = createHarness();
-	const live = [...PLAN_TOOLS_UNDER_TEST, "find_tools"];
+	const live = [...PLAN_TOOLS_UNDER_TEST];
 	harness.api.setActiveTools(live);
 	const applied: string[][] = [];
 	const setActiveTools = harness.api.setActiveTools.bind(harness.api);
@@ -1737,7 +1736,7 @@ test("restoring a new-format plan branch reapplies nothing", async () => {
 	const harness = createHarness({
 		entries: [{ type: "custom", customType: "step-plan", data: { version: 2, enabled: true } }],
 	});
-	const live = [...PLAN_TOOLS_UNDER_TEST, "find_tools", "custom_tool"];
+	const live = [...PLAN_TOOLS_UNDER_TEST, "custom_tool"];
 	harness.api.setActiveTools(live);
 	const applied: string[][] = [];
 	const setActiveTools = harness.api.setActiveTools.bind(harness.api);
@@ -1767,7 +1766,6 @@ test("a stale legacy baseline is not replayed onto a newer plan entry", async ()
 	});
 	createStepPlanExtension()(harness.api);
 	const live = [
-		"find_tools",
 		"read_file",
 		"find_files",
 		"search_files",
@@ -3137,3 +3135,9 @@ test.each(["session_start", "session_tree"] as const)(
 		expect(await startTurn(finished)).toBeUndefined();
 	},
 );
+
+test("exit_plan_mode stays resident in tool search", () => {
+	const harness = createHarness();
+	createStepPlanExtension()(harness.api);
+	expect(harness.tools.get("exit_plan_mode")?.shouldDefer).toBeUndefined();
+});

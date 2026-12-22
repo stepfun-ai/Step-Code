@@ -60,4 +60,5 @@ test("the registered subagent tool uses the shared description", () => {
 	expect(tools.get("subagent")?.description).toBe(
 		buildSubagentToolDescription({ userAgentsDir: "/tmp/step-agent-test/agents", configDirName: ".stepcode" }),
 	);
+	expect(tools.get("agent_send")?.shouldDefer).toBeUndefined();
 });

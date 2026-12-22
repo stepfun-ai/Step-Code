@@ -100,7 +100,6 @@ const STEP_TOOL_NAMES = [
 	"run_command",
 	"bash_list",
 	"bash_kill",
-	"find_tools",
 ] as const;
 
 export type StepToolName = (typeof STEP_TOOL_NAMES)[number];
@@ -236,17 +235,6 @@ const runCommandSchema = Type.Object({
 	),
 });
 
-const findToolsSchema = Type.Object({
-	query: Type.String({ description: "Natural-language description of the tool you need" }),
-	limit: Type.Optional(
-		Type.Integer({
-			minimum: 1,
-			maximum: 20,
-			description: "Maximum number of matching tools to return (1-20, default 8)",
-		}),
-	),
-});
-
 type ListDirectoryInput = Static<typeof listDirectorySchema>;
 type FindFilesInput = Static<typeof findFilesSchema>;
 type SearchFilesInput = Static<typeof searchFilesSchema>;
@@ -255,7 +243,6 @@ type WriteFileInput = Static<typeof writeFileSchema>;
 type EditFileInput = Static<typeof editFileSchema>;
 type ApplyPatchInput = Static<typeof applyPatchSchema>;
 type RunCommandInput = Static<typeof runCommandSchema>;
-type FindToolsInput = Static<typeof findToolsSchema>;
 
 export interface StepToolProfileOptions {
 	/** Step agent directory used by native find/grep/bash managed binaries. */
@@ -2134,47 +2121,6 @@ function countOccurrences(text: string, needle: string): number {
 	}
 }
 
-function createFindToolsDefinition(
-	fallbackDefinitions: readonly AnyToolDefinition[],
-): ToolDefinition<typeof findToolsSchema, undefined> {
-	return {
-		name: "find_tools",
-		label: "find_tools",
-		description: "Search registered tools by natural-language intent, tool name, description, and parameter names.",
-		promptSnippet: "Find a tool by describing the operation you need",
-		parameters: findToolsSchema,
-		execute: async (_toolCallId, args: FindToolsInput, _signal, _onUpdate, ctx) => {
-			const definitions = ctx?.getToolCatalog?.() ?? fallbackDefinitions;
-			const queryTokens = args.query.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [];
-			const limit = Math.max(1, Math.min(20, args.limit ?? 8));
-			const matches = definitions
-				.map((definition) => {
-					const haystack =
-						`${definition.name} ${definition.description} ${JSON.stringify(definition.parameters)}`.toLowerCase();
-					const score = queryTokens.reduce((total, token) => total + (haystack.includes(token) ? 1 : 0), 0);
-					return { definition, score };
-				})
-				.filter((entry) => entry.score > 0)
-				.sort(
-					(left, right) => right.score - left.score || left.definition.name.localeCompare(right.definition.name),
-				)
-				.slice(0, limit);
-			const content = matches.length
-				? matches
-						.map(
-							({ definition, score }, index) =>
-								`${index + 1}. ${definition.name} [score=${score}]\ndescription: ${definition.description}\nparameters: ${JSON.stringify(definition.parameters)}`,
-						)
-						.join("\n\n")
-				: "(no matching tools)";
-			return {
-				content: [{ type: "text", text: content }],
-				details: undefined,
-			};
-		},
-	};
-}
-
 /**
  * Detached run for long-lived processes (dev servers, watchers). The child outlives the tool call,
  * but not its session: it is registered as `kind: "bash"` under the owning session, so the session's
@@ -2807,7 +2753,7 @@ export function createStepToolProfile(cwd: string, options: StepToolProfileOptio
 			: undefined,
 	};
 
-	const profileWithoutFindTools: AnyToolDefinition[] = [
+	return [
 		listDirectory,
 		findFiles,
 		searchFiles,
@@ -2820,8 +2766,6 @@ export function createStepToolProfile(cwd: string, options: StepToolProfileOptio
 		createBashListDefinition(getOwnerId),
 		createBashKillDefinition(getOwnerId),
 	];
-	const findTools = createFindToolsDefinition(profileWithoutFindTools);
-	return [...profileWithoutFindTools, findTools];
 }
 
 /** Details for `bash_list`: the session's background commands, in registry order. */
@@ -2866,7 +2810,6 @@ function createBashListDefinition(
 	return {
 		name: "bash_list",
 		label: "bash_list",
-		shouldDefer: true,
 		searchHint: "list this session's background commands",
 		description:
 			"List the background commands this session started, with pid, status, and log path. A completion message already reports each exit, so read this only when you need the current set — do not poll it. Background commands keep running across a session switch and stop when the session is deleted or the app exits.",
@@ -2919,7 +2862,6 @@ function createBashKillDefinition(
 	return {
 		name: "bash_kill",
 		label: "bash_kill",
-		shouldDefer: true,
 		searchHint: "stop a background command started by this session",
 		description:
 			"Stop background commands this session started. Accepts one pid or `all`. Sends SIGTERM, then SIGKILL after a short grace period. Only the caller's own session's commands can be stopped.",

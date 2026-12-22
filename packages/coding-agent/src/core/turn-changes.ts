@@ -323,7 +323,6 @@ const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
 	"list_directory",
 	"find_files",
 	"search_files",
-	"find_tools",
 	"bash_list",
 	"bash_kill",
 	// The core profile's search and read tools.

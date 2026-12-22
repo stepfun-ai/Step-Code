@@ -3,7 +3,7 @@ import path from "node:path";
 import { patchTargetPaths } from "../../step/apply-patch.ts";
 import { getThenRunCommand } from "../../step/then-run.ts";
 
-const READ_ONLY_TOOLS = ["read_file", "search_files", "find_files", "list_directory", "find_tools"];
+const READ_ONLY_TOOLS = ["read_file", "search_files", "find_files", "list_directory"];
 const DEVELOPER_TOOLS = [...READ_ONLY_TOOLS, "write_file", "edit_file", "apply_patch", "run_command"];
 
 export const WORKFLOW_TOOL_PROFILES: Readonly<Record<string, readonly string[]>> = {
@@ -132,7 +132,7 @@ export function checkWorkflowPathAccess(
 const WRITE_TOOL_NAMES = new Set(["write_file", "edit_file", "apply_patch", "write", "edit"]);
 const READ_TOOL_NAMES = new Set(["read_file", "find_files", "search_files", "list_directory", "read"]);
 const EXECUTE_TOOL_NAMES = new Set(["run_command", "bash", "powershell"]);
-const NON_FILESYSTEM_TOOL_NAMES = new Set(["clarify_user", "find_tools"]);
+const NON_FILESYSTEM_TOOL_NAMES = new Set(["clarify_user"]);
 const NETWORK_READ_TOOL_NAMES = new Set(["search_web"]);
 
 export type WorkflowToolEffect = "none" | "read" | "mutate";

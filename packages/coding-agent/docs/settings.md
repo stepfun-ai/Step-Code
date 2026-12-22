@@ -313,6 +313,7 @@ detection and recovery contract.
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
 | `toolSearchMode` | string | `"off"` | Deferred tool loading mode: `"off"`, `"auto"`, `"local"`, or `"native"`. `[tools] tool_search_mode` is the same setting; `--toolsearch-mode` overrides it for one launch |
+| `tool_search_mode` | string | `"off"` | Flat alias of `toolSearchMode`; prefer `[tools] tool_search_mode` |
 
 `off` sends the full active tool catalog, exactly as before. `local` keeps
 deferred tool schemas out of the request, exposes `LocalToolSearch` and

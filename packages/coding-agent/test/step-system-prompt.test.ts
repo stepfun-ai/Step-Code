@@ -48,7 +48,6 @@ describe("Step system prompt appendix", () => {
 			"write_file",
 			"edit_file",
 			"run_command",
-			"find_tools",
 		]);
 
 		for (const heading of [

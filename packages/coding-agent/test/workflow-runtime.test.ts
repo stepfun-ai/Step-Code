@@ -1090,7 +1090,6 @@ test("shell commands and unknown tools count as writes; reads do not", async () 
 	const cases: Array<{ tool: string; replayed: boolean }> = [
 		{ tool: "read_file", replayed: true },
 		{ tool: "search_web", replayed: true },
-		{ tool: "find_tools", replayed: true },
 		{ tool: "run_command", replayed: false },
 		{ tool: "write_file", replayed: false },
 		{ tool: "mcp__github__create_issue", replayed: false },
@@ -1629,7 +1628,6 @@ test("named tool profiles resolve and writable agents remain single-writer", asy
 		"search_files",
 		"find_files",
 		"list_directory",
-		"find_tools",
 		"clarify_user",
 	]);
 	expect(options[1]?.toolProfile).toEqual([
@@ -1637,7 +1635,6 @@ test("named tool profiles resolve and writable agents remain single-writer", asy
 		"search_files",
 		"find_files",
 		"list_directory",
-		"find_tools",
 		"write_file",
 		"edit_file",
 		"apply_patch",
@@ -1787,7 +1784,6 @@ test("HoH iterate carries evidence through Planner, Developer, and QA", async ()
 		"search_files",
 		"find_files",
 		"list_directory",
-		"find_tools",
 		"write_file",
 		"edit_file",
 		"apply_patch",

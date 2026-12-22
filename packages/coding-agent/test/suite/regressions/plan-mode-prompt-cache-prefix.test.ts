@@ -72,7 +72,7 @@ it("keeps the request tool block and system prompt byte-identical across a plan-
 	// Filled in once the harness owns its workspace; the tool only runs later.
 	let workspace = "";
 	const harness = await createHarness({
-		tools: [...PLAN_TOOLS, "find_tools"].map((name) =>
+		tools: [...PLAN_TOOLS].map((name) =>
 			stepTool(name, (args) => {
 				if (name !== "write_file" || typeof args.path !== "string") return;
 				const target = path.resolve(workspace, args.path);
@@ -87,7 +87,7 @@ it("keeps the request tool block and system prompt byte-identical across a plan-
 	try {
 		// The shape of an ordinary Step profile: every plan tool is already active,
 		// so plan mode has nothing to add.
-		harness.session.setActiveToolsByName([...PLAN_TOOLS, "find_tools", "exit_plan_mode"]);
+		harness.session.setActiveToolsByName([...PLAN_TOOLS, "exit_plan_mode"]);
 		const planPath = getPlanFilePath(harness.sessionManager.getSessionId(), harness.tempDir);
 
 		const captured: CapturedRequest[] = [];
@@ -159,12 +159,12 @@ it("keeps the request tool block and system prompt byte-identical across a plan-
 
 it("still blocks non-plan mutations after entering plan mode with tools intact", async () => {
 	const harness = await createHarness({
-		tools: [...PLAN_TOOLS, "find_tools"].map((name) => stepTool(name)),
+		tools: [...PLAN_TOOLS].map((name) => stepTool(name)),
 		extensionFactories: [{ name: "step-plan", factory: createStepPlanExtension(), hidden: true }],
 	});
 
 	try {
-		harness.session.setActiveToolsByName([...PLAN_TOOLS, "find_tools", "exit_plan_mode"]);
+		harness.session.setActiveToolsByName([...PLAN_TOOLS, "exit_plan_mode"]);
 		const toolsBefore = harness.session.agent.state.tools.map((tool) => tool.name);
 
 		await harness.session.prompt("/plan");

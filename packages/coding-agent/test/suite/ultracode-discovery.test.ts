@@ -83,14 +83,14 @@ describe("Ultracode entry through a real session", () => {
 		const harness = await createHarness({
 			tools: [
 				{
-					name: "find_tools",
-					label: "find_tools",
+					name: "discover_tools",
+					label: "discover_tools",
 					description: "Inspect the tool catalog without changing active tools",
 					parameters: Type.Object({ query: Type.String() }),
 					execute: async () => ({ content: [{ type: "text", text: "No matching tools" }], details: undefined }),
 				},
 			],
-			allowedToolNames: ["find_tools"],
+			allowedToolNames: ["discover_tools"],
 			extensionFactories: [workflowCapabilities],
 		});
 		harnesses.push(harness);
@@ -99,7 +99,7 @@ describe("Ultracode entry through a real session", () => {
 		if (scope === "session") await harness.session.prompt("/ultracode on");
 		await harness.session.prompt(scope === "session" ? "Explain the available modes" : "ultracode: review this task");
 
-		expect(harness.session.getActiveToolNames()).toEqual(["find_tools"]);
+		expect(harness.session.getActiveToolNames()).toEqual(["discover_tools"]);
 		expect(harness.session.getAllTools().some((tool) => tool.name === "workflow")).toBe(false);
 		expect(latestModeNotice(harness)).toContain("not active");
 		expect(latestModeNotice(harness)).toContain("tool profile");

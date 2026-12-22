@@ -1683,3 +1683,12 @@ describe("getStepGoal for host UI", () => {
 		expect(getStepGoal([entry(goal)], "s1")?.objective).toBe("audit the repository");
 	});
 });
+
+describe("goal tool registration", () => {
+	test("goal tools stay resident in tool search", () => {
+		const harness = extensionHarness();
+		for (const name of ["create_goal", "get_goal", "update_goal"]) {
+			expect(harness.tools.get(name)?.shouldDefer, name).toBeUndefined();
+		}
+	});
+});

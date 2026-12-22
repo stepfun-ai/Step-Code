@@ -1346,7 +1346,6 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
 		pi.registerTool<typeof AgentSendSchema>({
 			name: "agent_send",
 			label: "Agent send",
-			shouldDefer: true,
 			searchHint: "send messages to or manage background subagent lanes",
 			description: [
 				"Manage a background lane created by subagent with run_in_background:true.",

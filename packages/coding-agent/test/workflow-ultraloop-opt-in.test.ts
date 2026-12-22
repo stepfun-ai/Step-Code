@@ -45,7 +45,7 @@ function harness(): Recorded {
 	const commands = new Map<string, Command>();
 	const notifications: Array<{ message: string; level: string }> = [];
 	const statuses = new Map<string, string>();
-	const activeTools = ["find_tools"];
+	const activeTools = ["read_file"];
 	const contextEntries: unknown[] = [];
 	const api = {
 		on: (event: string, handler: (event: never, ctx: ExtensionCommandContext) => unknown) => {

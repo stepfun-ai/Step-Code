@@ -688,7 +688,7 @@ export const createStepPlanExtension =
 			planModeAddedTools = undefined;
 			if (!added || added.length === 0) return;
 			// Remove only what entering added, so tools activated in the meantime
-			// (a late MCP catalog, find_tools) keep their place in the list.
+			// (a late MCP catalog) keep their place in the list.
 			const live = pi.getActiveTools();
 			const remaining = live.filter((name) => !added.includes(name));
 			if (remaining.length !== live.length) pi.setActiveTools(remaining);

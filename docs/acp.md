@@ -273,7 +273,7 @@ ACP 是「一条连接多会话」的宿主，每个 ACP 会话需要独立的 r
   - `search_files` / `find_files` / `list_directory` / `grep` / `find` / `ls` → `search`
   - `run_command` / `bash` / `powershell` → `execute`
   - `search_web` → `fetch`
-  - 其余（`subagent`、`agent_send`、`models`、`find_tools`、`clarify_user`、`cron_*`、`task_*`、`*_goal`、`bash_kill`、`bash_list` 等）→ `other`
+  - 其余（`subagent`、`agent_send`、`models`、`clarify_user`、`cron_*`、`task_*`、`*_goal`、`bash_kill`、`bash_list` 等）→ `other`
 - **工具结果内容**：`tool_execution_end.result.content` 里的文本块拼成 `ToolCallContent`
   （`{ type: "content", content: { type: "text", text } }`），超过上限截断并附截断标记；不把图片
   内联进 ACP 工具结果。
