@@ -175,6 +175,12 @@ const ModelCostSchema = Type.Object(
 	{ description: "Cost per million tokens, used for usage and cache-miss reporting. Not used for billing." },
 );
 
+/** Prompt-cache retention preference: `none` disables caching, `long` requests extended TTLs where supported. */
+const CacheRetentionSchema = Type.Union([Type.Literal("none"), Type.Literal("short"), Type.Literal("long")], {
+	description:
+		'Prompt-cache retention: "none" disables caching, "short" is the default, "long" requests extended TTLs where the provider supports them.',
+});
+
 const ModelDefinitionSchema = Type.Object(
 	{
 		id: Type.String({ minLength: 1, description: "Model id as the endpoint expects it in the request body." }),
@@ -183,7 +189,7 @@ const ModelDefinitionSchema = Type.Object(
 			Type.String({
 				minLength: 1,
 				description:
-					'Request dialect for this model, overriding the provider: "openai-completions", "openai-responses", or "anthropic-messages".',
+					'Request dialect for this model, overriding the provider: "openai-completions", "openai-responses", "anthropic-messages", or "google-generative-ai".',
 			}),
 		),
 		baseUrl: Type.Optional(
@@ -195,6 +201,12 @@ const ModelDefinitionSchema = Type.Object(
 			Type.Array(Type.Union([Type.Literal("text"), Type.Literal("image")]), {
 				description: 'Modalities this model accepts: "text" and/or "image". Defaults to text only.',
 			}),
+		),
+		supportsVision: Type.Optional(
+			Type.Boolean({ description: "Alias for image input when `input` is absent. Defaults to false." }),
+		),
+		enable_vision_input: Type.Optional(
+			Type.Boolean({ description: "Discovery alias for image input when `input` is absent. Defaults to false." }),
 		),
 		cost: Type.Optional(ModelCostSchema),
 		contextWindow: Type.Optional(
@@ -208,6 +220,7 @@ const ModelDefinitionSchema = Type.Object(
 				description: "Extra request fields, for example temperature, top_p, or a vendor-specific flag.",
 			}),
 		),
+		cacheRetention: Type.Optional(CacheRetentionSchema),
 		headers: Type.Optional(
 			Type.Record(Type.String(), Type.String(), { description: "Headers added to requests for this model." }),
 		),
@@ -237,12 +250,19 @@ const ModelOverrideSchema = Type.Object(
 				description: 'Modalities this model accepts: "text" and/or "image".',
 			}),
 		),
+		supportsVision: Type.Optional(
+			Type.Boolean({ description: "Alias for image input when `input` is absent. Defaults to false." }),
+		),
+		enable_vision_input: Type.Optional(
+			Type.Boolean({ description: "Discovery alias for image input when `input` is absent. Defaults to false." }),
+		),
 		cost: Type.Optional(ModelOverrideCostSchema),
 		contextWindow: Type.Optional(Type.Number({ minimum: 1, description: "Context window in tokens." })),
 		maxTokens: Type.Optional(Type.Number({ minimum: 1, description: "Output token limit per request." })),
 		samplingParams: Type.Optional(
 			Type.Record(Type.String(), Type.Unknown(), { description: "Extra request fields for this model." }),
 		),
+		cacheRetention: Type.Optional(CacheRetentionSchema),
 		headers: Type.Optional(
 			Type.Record(Type.String(), Type.String(), { description: "Headers added to requests for this model." }),
 		),
@@ -267,7 +287,8 @@ const ProviderConfigSchema = Type.Object(
 		api: Type.Optional(
 			Type.String({
 				minLength: 1,
-				description: 'Default request dialect: "openai-completions", "openai-responses", or "anthropic-messages".',
+				description:
+					'Default request dialect: "openai-completions", "openai-responses", "anthropic-messages", or "google-generative-ai".',
 			}),
 		),
 		headers: Type.Optional(
@@ -276,6 +297,7 @@ const ProviderConfigSchema = Type.Object(
 			}),
 		),
 		compat: Type.Optional(ProviderCompatSchema),
+		cacheRetention: Type.Optional(CacheRetentionSchema),
 		authHeader: Type.Optional(
 			Type.Boolean({
 				description: "Send the credential as an Authorization header (default true for most dialects).",
@@ -303,6 +325,19 @@ export const ModelsConfigSchema = Type.Object({
 	providers: Type.Record(Type.String(), ProviderConfigSchema, { description: "Providers keyed by provider id." }),
 });
 const validateModelsConfig = Compile(ModelsConfigSchema);
+const validateProviderConfig = Compile(ProviderConfigSchema);
+
+/**
+ * Schema errors of one `providers.<id>` declaration, empty when it is valid.
+ *
+ * Exported so a configuration surface validates through the same schema this
+ * loader enforces: a declaration it writes must not make the next load fail,
+ * and duplicating the schema to check it would let the two drift.
+ */
+export function validateModelsJsonProvider(value: unknown): string[] {
+	if (validateProviderConfig.Check(value)) return [];
+	return validateProviderConfig.Errors(value).map((error) => `${formatValidationPath(error)}: ${error.message}`);
+}
 
 export type ModelsJsonModel = Static<typeof ModelDefinitionSchema>;
 export type ModelsJsonModelOverride = Static<typeof ModelOverrideSchema>;
@@ -338,7 +373,10 @@ export class ModelConfig {
 		this.error = error;
 	}
 
-	static async load(modelsJsonPath: string | undefined): Promise<ModelConfig> {
+	static async load(
+		modelsJsonPath: string | undefined,
+		ignoredProviders: ReadonlySet<string> = new Set(),
+	): Promise<ModelConfig> {
 		if (!modelsJsonPath) return new ModelConfig(new Map());
 		const path = normalizePath(modelsJsonPath);
 		let content: string;
@@ -374,6 +412,7 @@ export class ModelConfig {
 		const config = parsed as ModelsJson;
 		const providers = new Map<string, ModelsJsonProvider>();
 		for (const [providerId, provider] of Object.entries(config.providers)) {
+			if (ignoredProviders.has(providerId)) continue;
 			providers.set(providerId, deepFreeze(structuredClone(provider)));
 		}
 		return new ModelConfig(providers);

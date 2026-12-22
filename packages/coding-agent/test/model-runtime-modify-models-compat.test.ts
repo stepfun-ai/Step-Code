@@ -2,14 +2,18 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	type Context,
 	createAssistantMessageEventStream,
 	type DeferredCancelOptions,
 	type DeferredFetchOptions,
+	fauxAssistantMessage,
+	type ImageContent,
 	InMemoryModelsStore,
 	type Model,
 	type Provider,
+	setImageAttachmentResolver,
 } from "@step-harness/providers";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ModelRegistry } from "../src/core/model-registry.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
@@ -262,6 +266,151 @@ describe("extension provider model lifecycle", () => {
 
 			expect(runtime.getModel("extension-native", "native")?.contextWindow).toBe(4242);
 		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("resolves attachment bytes for native providers under a models.json overlay", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "pi-native-provider-images-"));
+		const modelsPath = join(tempDir, "models.json");
+		writeFileSync(
+			modelsPath,
+			JSON.stringify({ providers: { "extension-native": { baseUrl: "https://overlay.test/v1" } } }),
+		);
+		const restore = setImageAttachmentResolver(() => "Ynl0ZXM=");
+		try {
+			const runtime = await ModelRuntime.create({
+				credentials: AuthStorage.inMemory(),
+				modelsStore: new InMemoryModelsStore(),
+				modelsPath,
+				allowModelNetwork: false,
+			});
+			const nativeModel = {
+				...model("native"),
+				provider: "extension-native",
+				baseUrl: "https://native.test/v1",
+			};
+			let seen: Context | undefined;
+			runtime.registerNativeProvider({
+				id: "extension-native",
+				name: "Extension Native",
+				auth: {
+					apiKey: { name: "Native key", resolve: async () => ({ auth: { apiKey: "key" }, source: "native" }) },
+				},
+				getModels: () => [nativeModel],
+				stream: () => {
+					throw new Error("unused");
+				},
+				streamSimple: (_model, context) => {
+					seen = context;
+					const stream = createAssistantMessageEventStream();
+					const message = fauxAssistantMessage("ok");
+					stream.push({ type: "done", reason: "stop", message });
+					stream.end(message);
+					return stream;
+				},
+			});
+			const attached: ImageContent = {
+				type: "image",
+				mimeType: "image/png",
+				attachment: { id: "sha256:aa", bytes: 3, occurrence: "one" },
+			};
+			const result = await runtime
+				.getProvider("extension-native")!
+				.streamSimple(
+					runtime.getModel("extension-native", "native")!,
+					{
+						messages: [{ role: "user", content: [attached], timestamp: 1 }],
+					},
+					{ apiKey: "key" },
+				)
+				.result();
+			expect(result.stopReason).toBe("stop");
+			const sent = seen?.messages[0]?.content;
+			expect(Array.isArray(sent) && sent[0]?.type === "image" && sent[0].data).toBe("Ynl0ZXM=");
+		} finally {
+			restore();
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("skips attachment resolution when a native overlay falls back to a built-in API", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "pi-native-provider-image-fallback-"));
+		const modelsPath = join(tempDir, "models.json");
+		writeFileSync(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					"extension-native": {
+						models: [{ id: "native", api: "openai-completions", input: ["text"] }],
+					},
+				},
+			}),
+		);
+		const read = vi.fn(() => {
+			throw new Error("built-in text-only requests must not read image attachments");
+		});
+		const restore = setImageAttachmentResolver(read);
+		try {
+			const runtime = await ModelRuntime.create({
+				credentials: AuthStorage.inMemory(),
+				modelsStore: new InMemoryModelsStore(),
+				modelsPath,
+				allowModelNetwork: false,
+			});
+			const nativeModel = {
+				...model("native"),
+				api: "anthropic-messages" as const,
+				provider: "extension-native",
+				baseUrl: "https://native.test/v1",
+			};
+			runtime.registerNativeProvider({
+				id: "extension-native",
+				name: "Extension Native",
+				auth: {
+					apiKey: { name: "Native key", resolve: async () => ({ auth: { apiKey: "key" }, source: "native" }) },
+				},
+				getModels: () => [nativeModel],
+				stream: () => {
+					throw new Error("native stream must not be used");
+				},
+				streamSimple: () => {
+					throw new Error("native stream must not be used");
+				},
+			});
+			const attached: ImageContent = {
+				type: "image",
+				mimeType: "image/png",
+				attachment: { id: "sha256:aa", bytes: 3, occurrence: "one" },
+			};
+			let requestBody = "";
+			const result = await runtime
+				.getProvider("extension-native")!
+				.streamSimple(
+					runtime.getModel("extension-native", "native")!,
+					{
+						messages: [{ role: "user", content: [attached], timestamp: 1 }],
+					},
+					{
+						apiKey: "key",
+						fetch: async (_input, init) => {
+							requestBody = String(init?.body ?? "");
+							return new Response(
+								`data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "native", choices: [{ index: 0, delta: { role: "assistant", content: "ok" }, finish_reason: null }] })}\n\n` +
+									`data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 1, model: "native", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n` +
+									"data: [DONE]\n\n",
+								{ status: 200, headers: { "content-type": "text/event-stream" } },
+							);
+						},
+					},
+				)
+				.result();
+			expect(result.stopReason).toBe("stop");
+			expect(read).not.toHaveBeenCalled();
+			expect(requestBody).toContain("(image omitted: model does not support images)");
+			expect(requestBody).not.toContain("image_url");
+		} finally {
+			restore();
 			rmSync(tempDir, { recursive: true, force: true });
 		}
 	});

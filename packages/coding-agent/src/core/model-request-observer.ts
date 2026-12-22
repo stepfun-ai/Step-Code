@@ -5,6 +5,7 @@ import {
 	type AssistantMessageEventStream,
 	createAssistantMessageEventStream,
 	type Model,
+	type ProviderResponse,
 	type Usage,
 } from "@step-harness/providers";
 
@@ -34,6 +35,13 @@ export interface ModelRequestCompleted extends ModelRequestStarted {
 	readonly completedAt: number;
 	readonly durationMs: number;
 	readonly ttftMs: number | null;
+	/**
+	 * Time to the first visible token: the first non-empty text or thinking
+	 * delta, or the tool call's start (where its name arrives). Unlike `ttftMs`
+	 * this excludes the wait for the HTTP response headers, which is the start
+	 * the decode rate needs.
+	 */
+	readonly firstTokenMs?: number | null;
 	readonly statusCode: number;
 	readonly outcome: ModelRequestOutcome;
 	readonly stopReason: AssistantMessage["stopReason"];
@@ -55,14 +63,112 @@ export interface ModelRequestUsage {
 }
 
 /**
+ * One upstream HTTP response to a model request, successful or not.
+ *
+ * Reported per attempt: a request the provider retries yields one per response.
+ */
+export interface ModelRequestResponse {
+	/** Step session that owns the request; empty when the call has no session. */
+	readonly sessionId: string;
+	readonly provider: string;
+	readonly model: string;
+	/** For endpoint classification only; reporters must not send it. */
+	readonly baseUrl: string;
+	readonly statusCode: number;
+	/** One-based HTTP response count within this logical request. */
+	readonly attempt: number;
+}
+
+/** A {@link ModelRequestResponse} that carried a gateway trace id (`x-trace-id`). */
+export interface ModelRequestTrace extends ModelRequestResponse {
+	readonly traceId: string;
+}
+
+/**
  * Minimal observer seam for product integrations.
  *
- * Both callbacks are best effort: the caller never awaits them and an observer
+ * All callbacks are best effort: the caller never awaits them and an observer
  * failure cannot alter provider streaming or agent-loop settlement.
  */
 export interface ModelRequestObserver {
 	onRequestStarted?(request: ModelRequestStarted): void | Promise<void>;
 	onRequestCompleted?(request: ModelRequestCompleted): void | Promise<void>;
+	/** Every HTTP response, whether or not the upstream sent a trace id. */
+	onModelResponse?(response: ModelRequestResponse): void | Promise<void>;
+	onTraceId?(trace: ModelRequestTrace): void | Promise<void>;
+}
+
+const TRACE_ID_HEADER = "x-trace-id";
+const MAX_TRACE_ID_LENGTH = 128;
+const PRINTABLE_TOKEN = /^[\x21-\x7e]+$/u;
+
+/**
+ * Read the gateway trace id from a provider response.
+ *
+ * Built-in adapters lowercase header names; extension providers may not, so
+ * the lookup is case-insensitive. A value that is not a short printable token
+ * is ignored rather than forwarded.
+ */
+export function readResponseTraceId(headers: Readonly<Record<string, string>> | undefined): string | undefined {
+	// Extension providers build this object themselves, so do not trust its shape.
+	if (!headers || typeof headers !== "object") return undefined;
+	let raw: unknown = headers[TRACE_ID_HEADER];
+	if (raw === undefined) {
+		for (const [name, value] of Object.entries(headers)) {
+			if (name.toLowerCase() === TRACE_ID_HEADER) {
+				raw = value;
+				break;
+			}
+		}
+	}
+	if (typeof raw !== "string") return undefined;
+	const value = raw.trim();
+	return value && value.length <= MAX_TRACE_ID_LENGTH && PRINTABLE_TOKEN.test(value) ? value : undefined;
+}
+
+/**
+ * Response callbacks that turn provider responses into {@link ModelRequestResponse}
+ * and {@link ModelRequestTrace} reports.
+ */
+export interface ModelRequestTraceCapture {
+	onResponse(response: ProviderResponse, model: Model<Api>): void;
+	onErrorResponse(response: ProviderResponse, model: Model<Api>): void;
+}
+
+/**
+ * Create the per-request response capture, or undefined when nobody listens.
+ *
+ * One capture belongs to one logical request so its attempt counter covers
+ * every response that request receives, including provider retries.
+ */
+export function createModelRequestTraceCapture(
+	observer: ModelRequestObserver | undefined,
+	sessionId: string,
+): ModelRequestTraceCapture | undefined {
+	if (!observer?.onTraceId && !observer?.onModelResponse) return undefined;
+	let attempt = 0;
+	const report = (response: ProviderResponse, model: Model<Api>): void => {
+		attempt += 1;
+		// Capturing runs inside the provider's response callback: a malformed
+		// response from an extension provider must not fail the request.
+		try {
+			const observed: ModelRequestResponse = {
+				sessionId,
+				provider: model.provider,
+				model: model.id,
+				baseUrl: model.baseUrl,
+				// The collector stores an integer; an extension provider may hand over anything.
+				statusCode: Number.isInteger(response?.status) ? response.status : 0,
+				attempt,
+			};
+			const traceId = readResponseTraceId(response?.headers);
+			if (traceId) notify(() => observer.onTraceId?.({ ...observed, traceId }));
+			notify(() => observer.onModelResponse?.(observed));
+		} catch {
+			// Response capture is diagnostic only.
+		}
+	};
+	return { onResponse: report, onErrorResponse: report };
 }
 
 export interface ObserveModelRequestStreamOptions {
@@ -163,6 +269,7 @@ export function observeModelRequestStream(
 	// terminal semantics. The factory is the stable Pi contract.
 	const target = createAssistantMessageEventStream();
 	let firstEventAt: number | undefined;
+	let firstTokenAt: number | undefined;
 	let finalMessage: AssistantMessage | undefined;
 	let settled = false;
 
@@ -186,6 +293,7 @@ export function observeModelRequestStream(
 			completedAt,
 			durationMs: Math.max(0, completedAt - startedAt),
 			ttftMs: firstEventAt === undefined ? null : Math.max(0, firstEventAt - startedAt),
+			firstTokenMs: firstTokenAt === undefined ? null : Math.max(0, firstTokenAt - startedAt),
 			statusCode,
 			outcome: classifyOutcome(statusCode, message, unexpectedError),
 			stopReason: message.stopReason,
@@ -211,6 +319,7 @@ export function observeModelRequestStream(
 				// event, not a terminal done/error marker. A provider that returns an
 				// HTTP error without a body therefore reports null, rather than 0ms.
 				if (isStreamProgressEvent(event)) firstEventAt ??= Date.now();
+				if (isFirstTokenEvent(event)) firstTokenAt ??= Date.now();
 				if (event.type === "done") {
 					finalMessage = event.message;
 					// Resolve the observer before forwarding the terminal event. The
@@ -293,6 +402,14 @@ function notifyCompleted(observer: ModelRequestObserver, request: ModelRequestCo
 	}
 }
 
+function notify(callback: () => void | Promise<void>): void {
+	try {
+		void Promise.resolve(callback()).catch(() => undefined);
+	} catch {
+		// Observability must never affect the provider response path.
+	}
+}
+
 function readStatusCode(read: (() => number) | undefined): number {
 	if (!read) return 0;
 	try {
@@ -316,6 +433,16 @@ function isStreamProgressEvent(event: AssistantMessageEvent): boolean {
 	// every non-terminal event, including provider-specific end markers, so a
 	// minimal extension that emits only one content event still gets a TTFT.
 	return event.type !== "done" && event.type !== "error";
+}
+
+/**
+ * The first visible token: a non-empty text or thinking delta, or the tool
+ * call's start, where its name arrives. Merely announcing a block with no
+ * content does not count.
+ */
+function isFirstTokenEvent(event: AssistantMessageEvent): boolean {
+	if (event.type === "text_delta" || event.type === "thinking_delta") return event.delta !== "";
+	return event.type === "toolcall_start";
 }
 
 function copyUsage(usage: Usage): ModelRequestUsage {

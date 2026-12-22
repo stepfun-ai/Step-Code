@@ -14,6 +14,12 @@ import { SettingsManager } from "../src/core/settings-manager.ts";
 
 const BASE = "https://api.example.test/v1";
 const IDLE_TIMEOUT_MS = 300;
+/**
+ * The idle bound for the tests about the hook itself, not the watchdog. On a
+ * loaded machine (the whole suite in parallel) a 300 ms budget for the first
+ * byte decided those tests instead of what they assert.
+ */
+const HOOK_ONLY_IDLE_TIMEOUT_MS = 30_000;
 /** Longer than the idle bound: only a hold keeps the stream alive through it. */
 const HELD_WAIT_MS = IDLE_TIMEOUT_MS * 2 + 200;
 
@@ -47,14 +53,18 @@ describe("model fetch hook", () => {
 		if (tempDir && existsSync(tempDir)) rmSync(tempDir, { recursive: true, force: true });
 	});
 
-	async function runPrompt(modelFetch: ModelFetchFactory, events?: AgentSessionEvent[]) {
+	async function runPrompt(
+		modelFetch: ModelFetchFactory,
+		events?: AgentSessionEvent[],
+		idleTimeoutMs = IDLE_TIMEOUT_MS,
+	) {
 		tempDir = join(tmpdir(), `pi-model-fetch-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 		const agentDir = join(tempDir, "agent");
 		mkdirSync(agentDir, { recursive: true });
 		const settingsManager = SettingsManager.inMemory({
-			retry: { enabled: false, provider: { streamIdleTimeoutMs: IDLE_TIMEOUT_MS, maxRetries: 0 } },
+			retry: { enabled: false, provider: { streamIdleTimeoutMs: idleTimeoutMs, maxRetries: 0 } },
 		});
-		expect(settingsManager.getProviderRetrySettings().streamIdleTimeoutMs).toBe(IDLE_TIMEOUT_MS);
+		expect(settingsManager.getProviderRetrySettings().streamIdleTimeoutMs).toBe(idleTimeoutMs);
 		// In memory: a file-backed store can persist after the test removed its directory.
 		const authStorage = AuthStorage.inMemory();
 		await authStorage.modify("hook-test", async () => ({ type: "api_key", key: "sk-test" }));
@@ -136,13 +146,17 @@ describe("model fetch hook", () => {
 	it("routes every model request through the host fetch", async () => {
 		const seen: ModelFetchRequest[] = [];
 		const urls: string[] = [];
-		const last = await runPrompt((request) => {
-			seen.push(request);
-			return async (input, init) => {
-				urls.push(new Request(input, init).url);
-				return sse("wrapped answer");
-			};
-		});
+		const last = await runPrompt(
+			(request) => {
+				seen.push(request);
+				return async (input, init) => {
+					urls.push(new Request(input, init).url);
+					return sse("wrapped answer");
+				};
+			},
+			undefined,
+			HOOK_ONLY_IDLE_TIMEOUT_MS,
+		);
 		expect(last.stopReason).toBe("stop");
 		expect(last.content).toEqual([{ type: "text", text: "wrapped answer" }]);
 		expect(seen).toHaveLength(1);
@@ -160,7 +174,7 @@ describe("model fetch hook", () => {
 			return sse("plain answer");
 		};
 		try {
-			const last = await runPrompt(() => undefined);
+			const last = await runPrompt(() => undefined, undefined, HOOK_ONLY_IDLE_TIMEOUT_MS);
 			expect(last.content).toEqual([{ type: "text", text: "plain answer" }]);
 			expect(urls).toEqual([`${BASE}/chat/completions`]);
 		} finally {
@@ -204,6 +218,7 @@ describe("model fetch hook", () => {
 				return sse("reported");
 			},
 			events,
+			HOOK_ONLY_IDLE_TIMEOUT_MS,
 		);
 		expect(last.stopReason).toBe("stop");
 		expect(events.filter((event) => event.type === "model_queue")).toEqual([

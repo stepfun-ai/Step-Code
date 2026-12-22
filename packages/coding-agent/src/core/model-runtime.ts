@@ -40,6 +40,7 @@ import {
 import * as builtinProviderCatalog from "@step-harness/providers/providers/all";
 import { getAgentDir, STEP_ENTRYPOINT } from "../config.ts";
 import { resolveStepClientIdentity } from "../step/client-identity.ts";
+import { applyStepClientHeader } from "../step/trace-headers.ts";
 import { operationSignal, raceWithAbortSignal } from "../utils/abort.ts";
 import { AuthStorage as DefaultAuthStorage } from "./auth-storage.ts";
 import { ModelConfig } from "./model-config.ts";
@@ -84,6 +85,11 @@ export interface CreateModelRuntimeOptions {
 	 * Defaults to false under the Step entrypoint (StepFun-only), true otherwise.
 	 */
 	includeDefaultBuiltins?: boolean;
+	/**
+	 * Provider ids whose `models.json` declaration is ignored entirely (models,
+	 * headers, overrides, key). For a host that owns those ids itself.
+	 */
+	ignoredModelsJsonProviders?: readonly string[];
 	/**
 	 * Product identity appended to the provider `User-Agent` as `name/version`.
 	 * Defaults to the resolved Step client identity (`STEP_CLIENT` plus the build
@@ -147,6 +153,7 @@ export class ModelRuntime implements Models {
 	private readonly extensionProviders = new Map<string, ProviderConfigInput>();
 	private readonly compositionErrors = new Map<string, string>();
 	private readonly modelsPath: string | undefined;
+	private readonly ignoredModelsJsonProviders: ReadonlySet<string>;
 	private readonly userAgent: UserAgentClient;
 	private config: ModelConfig;
 	private snapshot: ModelRuntimeSnapshot = {
@@ -168,11 +175,13 @@ export class ModelRuntime implements Models {
 		modelsPath: string | undefined,
 		modelsStore: ModelsStore,
 		providers: readonly Provider[],
+		ignoredModelsJsonProviders: ReadonlySet<string>,
 		userAgent: UserAgentClient,
 	) {
 		this.credentials = credentials;
 		this.config = config;
 		this.modelsPath = modelsPath;
+		this.ignoredModelsJsonProviders = ignoredModelsJsonProviders;
 		this.userAgent = userAgent;
 		this.defaultBuiltins = new Map(providers.map((provider) => [provider.id, provider]));
 		for (const [providerId, provider] of this.defaultBuiltins) this.builtins.set(providerId, provider);
@@ -186,7 +195,8 @@ export class ModelRuntime implements Models {
 		const credentials = new RuntimeCredentials(options.credentials ?? DefaultAuthStorage.create(options.authPath));
 		const modelsPath =
 			options.modelsPath === null ? undefined : (options.modelsPath ?? join(getAgentDir(), "models.json"));
-		const config = await ModelConfig.load(modelsPath);
+		const ignoredModelsJsonProviders = new Set(options.ignoredModelsJsonProviders);
+		const config = await ModelConfig.load(modelsPath, ignoredModelsJsonProviders);
 		const modelsStore =
 			options.modelsStore ??
 			(modelsPath
@@ -200,6 +210,7 @@ export class ModelRuntime implements Models {
 			modelsPath,
 			modelsStore,
 			providers,
+			ignoredModelsJsonProviders,
 			options.userAgent ?? resolveStepClientIdentity(),
 		);
 		runtime.resetBuiltinProviders();
@@ -252,7 +263,11 @@ export class ModelRuntime implements Models {
 			return;
 		}
 		try {
-			this.models.setProvider(composeModelProvider(providerId, base, this.config, extension));
+			this.models.setProvider(
+				composeModelProvider(providerId, base, this.config, extension, {
+					baseIsNative: this.nativeExtensionProviders.has(providerId),
+				}),
+			);
 			this.compositionErrors.delete(providerId);
 		} catch (error) {
 			this.compositionErrors.set(providerId, error instanceof Error ? error.message : String(error));
@@ -586,6 +601,11 @@ export class ModelRuntime implements Models {
 		const providerOptions = rawProviderOptions as Omit<TOptions, "transformHeaders"> & ProviderRequestOptions;
 		let headers = mergeHeaders(resolution.auth.headers, providerOptions.headers);
 		if (transformHeaders) headers = await transformHeaders(headers ?? {});
+		// The single place every model request passes, in a session or not (titles, rewrites, side questions).
+		if (process.env.STEP_CLIENT?.trim()) {
+			headers = { ...headers };
+			applyStepClientHeader(headers);
+		}
 		const env =
 			resolution.env || providerOptions.env
 				? { ...(resolution.env ?? {}), ...(providerOptions.env ?? {}) }
@@ -685,7 +705,7 @@ export class ModelRuntime implements Models {
 	}
 
 	async refresh(options: ModelsRefreshOptions = {}): Promise<ModelsRefreshResult> {
-		this.config = await ModelConfig.load(this.modelsPath);
+		this.config = await ModelConfig.load(this.modelsPath, this.ignoredModelsJsonProviders);
 		this.resetBuiltinProviders();
 		if (options.providers) {
 			for (const providerId of new Set(options.providers)) this.recomposeProvider(providerId);

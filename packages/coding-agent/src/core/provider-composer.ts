@@ -10,12 +10,14 @@ import {
 	lazyStream,
 	type Model,
 	type ModelAuth,
+	normalizeModelInput,
 	type OAuthAuth,
 	type OAuthCredentials,
 	type OAuthLoginCallbacks,
 	type Provider,
 	type ProviderHeaders,
 	type RefreshModelsContext,
+	resolveContextImages,
 	type SimpleStreamOptions,
 	type StreamOptions,
 } from "@step-harness/providers";
@@ -65,6 +67,7 @@ export interface ProviderConfigInput {
 		contextWindow: number;
 		maxTokens: number;
 		samplingParams?: Record<string, unknown>;
+		cacheRetention?: Model<Api>["cacheRetention"];
 		headers?: Record<string, string>;
 		compat?: Model<Api>["compat"];
 	}>;
@@ -72,6 +75,8 @@ export interface ProviderConfigInput {
 	mergeModelsJson?: boolean;
 	/** Normalize the fully composed model list before it is exposed to callers. */
 	normalizeModels?: (models: Model<Api>[]) => Model<Api>[];
+	/** Final host policy applied after models.json overrides. */
+	finalizeModels?: (models: Model<Api>[]) => Model<Api>[];
 	refreshModels?(context: RefreshModelsContext): Promise<NonNullable<ProviderConfigInput["models"]>>;
 }
 
@@ -113,7 +118,12 @@ function applyModelOverride(model: Model<Api>, override: ModelsJsonModelOverride
 		thinkingLevelMap: override.thinkingLevelMap
 			? { ...model.thinkingLevelMap, ...override.thinkingLevelMap }
 			: model.thinkingLevelMap,
-		input: (override.input as ("text" | "image")[] | undefined) ?? model.input,
+		input:
+			override.input !== undefined ||
+			override.supportsVision !== undefined ||
+			override.enable_vision_input !== undefined
+				? normalizeModelInput(override.input, override.supportsVision ?? override.enable_vision_input)
+				: model.input,
 		cost: override.cost
 			? {
 					input: override.cost.input ?? model.cost.input,
@@ -128,6 +138,7 @@ function applyModelOverride(model: Model<Api>, override: ModelsJsonModelOverride
 		samplingParams: override.samplingParams
 			? { ...model.samplingParams, ...override.samplingParams }
 			: model.samplingParams,
+		cacheRetention: override.cacheRetention ?? model.cacheRetention,
 		compat: mergeCompat(model.compat, override.compat),
 	};
 }
@@ -163,11 +174,12 @@ function modelFromJson(
 		baseUrl,
 		reasoning: definition.reasoning ?? false,
 		thinkingLevelMap: definition.thinkingLevelMap,
-		input: (definition.input ?? ["text"]) as ("text" | "image")[],
+		input: normalizeModelInput(definition.input, definition.supportsVision ?? definition.enable_vision_input),
 		cost: definition.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: definition.contextWindow ?? 128000,
 		maxTokens: definition.maxTokens ?? 16384,
 		samplingParams: definition.samplingParams,
+		cacheRetention: definition.cacheRetention ?? providerConfig.cacheRetention ?? defaults?.cacheRetention,
 		headers: undefined,
 		compat: mergeCompat(providerConfig.compat, definition.compat),
 	};
@@ -185,6 +197,7 @@ function applyModelsJson(
 		!config.baseUrl &&
 		!config.headers &&
 		!config.compat &&
+		!config.cacheRetention &&
 		!hasOverrides &&
 		!config.apiKey &&
 		config.authHeader === undefined
@@ -198,6 +211,7 @@ function applyModelsJson(
 		...model,
 		baseUrl: normalizeProviderBaseUrl(config.baseUrl, model.api) ?? model.baseUrl,
 		compat: mergeCompat(model.compat, config.compat),
+		cacheRetention: config.cacheRetention ?? model.cacheRetention,
 	}));
 	for (const definition of config.models ?? []) {
 		const existingIndex = models.findIndex((model) => model.id === definition.id);
@@ -233,6 +247,7 @@ function applyExtension(
 			api,
 			provider: providerId,
 			baseUrl,
+			input: normalizeModelInput(definition.input),
 			headers: undefined,
 		};
 	});
@@ -449,6 +464,7 @@ export function composeModelProvider(
 	base: Provider | undefined,
 	modelConfig: ModelConfig,
 	extension: ProviderConfigInput | undefined,
+	compositionOptions?: { baseIsNative?: boolean },
 ): Provider {
 	const config = modelConfig.getProvider(providerId);
 	let extensionOAuthCredential: OAuthCredentials | undefined;
@@ -467,10 +483,12 @@ export function composeModelProvider(
 		if (extensionOAuthCredential && extension?.oauth?.modifyModels) {
 			models = extension.oauth.modifyModels(models, extensionOAuthCredential);
 		}
-		return models.map((model) => {
+		const overridden = models.map((model) => {
 			const override = config?.modelOverrides?.[model.id];
 			return override ? applyModelOverride(model, override) : model;
 		});
+		const finalized = extension?.finalizeModels ? extension.finalizeModels(overridden) : overridden;
+		return finalized.map((model) => ({ ...model, input: normalizeModelInput(model.input) }));
 	};
 	// Validate eagerly so registration/reload reports structural errors immediately.
 	getModels();
@@ -486,10 +504,21 @@ export function composeModelProvider(
 		simple: boolean,
 	): AssistantMessageEventStream =>
 		lazyStream(model, async () => {
-			if (extension?.streamSimple && model.api === extension.api) {
+			const customStream = extension?.streamSimple && model.api === extension.api;
+			const usesBase = Boolean(base && supportsBaseApi(model));
+			// Built-in APIs project unsupported images before serialization, so a
+			// text-only request must not read attachment bytes first. Custom stream
+			// functions and native bases keep the historical byte-resolved contract.
+			context = await resolveContextImages(context, {
+				includeImages:
+					model.input.includes("image") ||
+					Boolean(customStream) ||
+					(compositionOptions?.baseIsNative === true && usesBase),
+			});
+			if (customStream && extension?.streamSimple) {
 				return extension.streamSimple(model, context, options as SimpleStreamOptions);
 			}
-			if (base && supportsBaseApi(model)) {
+			if (usesBase && base) {
 				return simple
 					? base.streamSimple(model, context, options as SimpleStreamOptions)
 					: base.stream(model, context, options);

@@ -34,7 +34,7 @@
 						"api": {
 							"type": "string",
 							"minLength": 1,
-							"description": "Default request dialect: \"openai-completions\", \"openai-responses\", or \"anthropic-messages\"."
+							"description": "Default request dialect: \"openai-completions\", \"openai-responses\", \"anthropic-messages\", or \"google-generative-ai\"."
 						},
 						"headers": {
 							"type": "object",
@@ -553,6 +553,23 @@
 								}
 							]
 						},
+						"cacheRetention": {
+							"anyOf": [
+								{
+									"type": "string",
+									"const": "none"
+								},
+								{
+									"type": "string",
+									"const": "short"
+								},
+								{
+									"type": "string",
+									"const": "long"
+								}
+							],
+							"description": "Prompt-cache retention: \"none\" disables caching, \"short\" is the default, \"long\" requests extended TTLs where the provider supports them."
+						},
 						"authHeader": {
 							"type": "boolean",
 							"description": "Send the credential as an Authorization header (default true for most dialects)."
@@ -578,7 +595,7 @@
 									"api": {
 										"type": "string",
 										"minLength": 1,
-										"description": "Request dialect for this model, overriding the provider: \"openai-completions\", \"openai-responses\", or \"anthropic-messages\"."
+										"description": "Request dialect for this model, overriding the provider: \"openai-completions\", \"openai-responses\", \"anthropic-messages\", or \"google-generative-ai\"."
 									},
 									"baseUrl": {
 										"type": "string",
@@ -682,6 +699,14 @@
 										},
 										"description": "Modalities this model accepts: \"text\" and/or \"image\". Defaults to text only."
 									},
+									"supportsVision": {
+										"type": "boolean",
+										"description": "Alias for image input when `input` is absent. Defaults to false."
+									},
+									"enable_vision_input": {
+										"type": "boolean",
+										"description": "Discovery alias for image input when `input` is absent. Defaults to false."
+									},
 									"cost": {
 										"type": "object",
 										"required": [
@@ -761,6 +786,23 @@
 											"^.*$": {}
 										},
 										"description": "Extra request fields, for example temperature, top_p, or a vendor-specific flag."
+									},
+									"cacheRetention": {
+										"anyOf": [
+											{
+												"type": "string",
+												"const": "none"
+											},
+											{
+												"type": "string",
+												"const": "short"
+											},
+											{
+												"type": "string",
+												"const": "long"
+											}
+										],
+										"description": "Prompt-cache retention: \"none\" disables caching, \"short\" is the default, \"long\" requests extended TTLs where the provider supports them."
 									},
 									"headers": {
 										"type": "object",
@@ -1393,6 +1435,14 @@
 											},
 											"description": "Modalities this model accepts: \"text\" and/or \"image\"."
 										},
+										"supportsVision": {
+											"type": "boolean",
+											"description": "Alias for image input when `input` is absent. Defaults to false."
+										},
+										"enable_vision_input": {
+											"type": "boolean",
+											"description": "Discovery alias for image input when `input` is absent. Defaults to false."
+										},
 										"cost": {
 											"type": "object",
 											"properties": {
@@ -1466,6 +1516,23 @@
 												"^.*$": {}
 											},
 											"description": "Extra request fields for this model."
+										},
+										"cacheRetention": {
+											"anyOf": [
+												{
+													"type": "string",
+													"const": "none"
+												},
+												{
+													"type": "string",
+													"const": "short"
+												},
+												{
+													"type": "string",
+													"const": "long"
+												}
+											],
+											"description": "Prompt-cache retention: \"none\" disables caching, \"short\" is the default, \"long\" requests extended TTLs where the provider supports them."
 										},
 										"headers": {
 											"type": "object",

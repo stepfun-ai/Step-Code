@@ -263,6 +263,51 @@ describe("ModelRegistry", () => {
 			expect(model?.baseUrl).toBe("https://api.openai.com/v1");
 		});
 
+		test("custom models default omitted input to text and honor supportsVision", async () => {
+			writeRawModelsJson({
+				demo: {
+					baseUrl: "https://example.com/v1",
+					apiKey: "DEMO_KEY",
+					api: "openai-completions",
+					models: [
+						{ id: "omitted" },
+						{ id: "vision", supportsVision: true },
+						{ id: "discovered-vision", enable_vision_input: true },
+					],
+				},
+			});
+
+			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			expect(registry.find("demo", "omitted")?.input).toEqual(["text"]);
+			expect(registry.find("demo", "vision")?.input).toEqual(["text", "image"]);
+			expect(registry.find("demo", "discovered-vision")?.input).toEqual(["text", "image"]);
+		});
+
+		test("model overrides normalize empty input and honor supportsVision", async () => {
+			writeRawModelsJson({
+				demo: {
+					baseUrl: "https://example.com/v1",
+					apiKey: "DEMO_KEY",
+					api: "openai-completions",
+					models: [
+						{ id: "one", input: ["text", "image"] },
+						{ id: "two", input: ["text"] },
+						{ id: "three", input: ["text"] },
+					],
+					modelOverrides: {
+						one: { input: [] },
+						two: { supportsVision: true },
+						three: { enable_vision_input: true },
+					},
+				},
+			});
+
+			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			expect(registry.find("demo", "one")?.input).toEqual(["text"]);
+			expect(registry.find("demo", "two")?.input).toEqual(["text", "image"]);
+			expect(registry.find("demo", "three")?.input).toEqual(["text", "image"]);
+		});
+
 		test("non-built-in provider custom models still require baseUrl", async () => {
 			writeRawModelsJson({
 				"my-custom-provider": {
@@ -743,6 +788,53 @@ describe("ModelRegistry", () => {
 			// Models without sampling config keep it unset.
 			const opus = models.find((m) => m.id === "gpt-5-mini");
 			expect(opus?.samplingParams).toBeUndefined();
+		});
+
+		test("cacheRetention applies at provider level with model-level and override precedence", async () => {
+			writeRawModelsJson({
+				"custom-anthropic": {
+					baseUrl: "https://my-proxy.example.com",
+					api: "anthropic-messages",
+					apiKey: "test-key",
+					cacheRetention: "long",
+					models: [
+						{ id: "claude-inherits" },
+						{ id: "claude-short", cacheRetention: "short" },
+						{ id: "claude-overridden" },
+					],
+					modelOverrides: {
+						"claude-overridden": { cacheRetention: "none" },
+					},
+				},
+				"plain-provider": {
+					baseUrl: "https://other.example.com/v1",
+					api: "openai-completions",
+					apiKey: "test-key",
+					models: [{ id: "plain-model" }],
+				},
+			});
+
+			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			const models = getModelsForProvider(registry, "custom-anthropic");
+			expect(models.find((m) => m.id === "claude-inherits")?.cacheRetention).toBe("long");
+			expect(models.find((m) => m.id === "claude-short")?.cacheRetention).toBe("short");
+			expect(models.find((m) => m.id === "claude-overridden")?.cacheRetention).toBe("none");
+			expect(getModelsForProvider(registry, "plain-provider")[0]?.cacheRetention).toBeUndefined();
+		});
+
+		test("rejects an unknown cacheRetention value", async () => {
+			writeRawModelsJson({
+				"custom-anthropic": {
+					baseUrl: "https://my-proxy.example.com",
+					api: "anthropic-messages",
+					apiKey: "test-key",
+					cacheRetention: "forever",
+					models: [{ id: "claude-x" }],
+				},
+			});
+
+			const registry = await createModelRegistry(authStorage, modelsJsonPath);
+			expect(registry.getError()).toContain("cacheRetention");
 		});
 
 		test("model override with compat.openRouterRouting", async () => {

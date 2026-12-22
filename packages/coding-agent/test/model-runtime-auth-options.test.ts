@@ -1,5 +1,5 @@
 import { type AuthType, type CredentialStore, InMemoryCredentialStore } from "@step-harness/providers";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 
@@ -50,6 +50,8 @@ function registerTestAuthProvider(runtime: ModelRuntime, providerId = "test-prov
 }
 
 describe("ModelRuntime auth options", () => {
+	// Header assertions below are exact; the host marker is covered by its own case.
+	beforeEach(() => vi.stubEnv("STEP_CLIENT", ""));
 	it("accepts a pi-ai CredentialStore", async () => {
 		const credentials = new InMemoryCredentialStore();
 		await credentials.modify("test-provider", async () => ({ type: "api_key", key: "stored-key" }));
@@ -290,6 +292,42 @@ describe("ModelRuntime auth options", () => {
 			"x-explicit": "explicit",
 			"x-transformed": "yes",
 		});
+	});
+
+	it("marks every model request with the host's x-step-client, in a session or not", async () => {
+		const runtime = await ModelRuntime.create({ credentials: AuthStorage.inMemory(), modelsPath: null });
+		const captured: (Record<string, string | null> | undefined)[] = [];
+		runtime.registerProvider("client-provider", {
+			baseUrl: "https://example.test/v1",
+			apiKey: "generated-key",
+			api: "openai-completions",
+			streamSimple: (_model, _context, options) => {
+				captured.push(options?.headers);
+				throw new Error("captured");
+			},
+			models: [testModel("client-model")],
+		});
+		const model = runtime.getModel("client-provider", "client-model");
+		expect(model).toBeDefined();
+
+		// A one-off call (title, rewrite, side question) has no session header hook.
+		vi.stubEnv("STEP_CLIENT", "custom-client");
+		await runtime.completeSimple(model!, { messages: [] });
+		// A session's transform cannot replace the host marker.
+		await runtime.completeSimple(
+			model!,
+			{ messages: [] },
+			{ transformHeaders: async () => ({ "X-Step-Client": "x" }) },
+		);
+		vi.stubEnv("STEP_CLIENT", "");
+		await runtime.completeSimple(model!, { messages: [] });
+
+		expect(captured.map((headers) => headers?.["x-step-client"])).toEqual([
+			"custom-client",
+			"custom-client",
+			undefined,
+		]);
+		expect(captured[1]).not.toHaveProperty("X-Step-Client");
 	});
 
 	it("forwards cancellation to extension OAuth refresh", async () => {
