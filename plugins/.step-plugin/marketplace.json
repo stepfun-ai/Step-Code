@@ -3,6 +3,11 @@
   "description": "Plugins that ship inside the StepCode binary. Updated with the CLI itself, not fetched.",
   "plugins": [
     {
+      "name": "extension-creators",
+      "description": "Built-in skills for creating plugins and skills in Step Code.",
+      "source": "./extension-creators"
+    },
+    {
       "name": "playwright",
       "description": "Browser automation and end-to-end testing MCP server by Microsoft.",
       "source": "./playwright"
