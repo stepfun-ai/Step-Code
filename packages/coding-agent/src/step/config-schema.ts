@@ -136,6 +136,27 @@ const SubagentTableSchema = Type.Object(
 	{ additionalProperties: false, description: "Subagent concurrency and background lanes." },
 );
 
+const AcpAgentTableSchema = Type.Object(
+	{
+		description: Type.Optional(
+			Type.String({ description: "Human-readable description shown in the subagent agent catalog." }),
+		),
+		command: Type.String({ description: "Executable spawned for each delegated task." }),
+		args: Type.Optional(Type.Array(Type.String(), { description: "Arguments passed to `command`." })),
+		env: Type.Optional(
+			Type.Record(Type.String(), Type.String(), {
+				description: "Extra environment variables layered over the cleaned parent environment.",
+			}),
+		),
+		permission: Type.Optional(
+			Type.Union([Type.Literal("allow"), Type.Literal("reject")], {
+				description: 'How child session/request_permission prompts are answered (default "reject").',
+			}),
+		),
+	},
+	{ additionalProperties: false, description: "One external ACP agent addressable through the subagent tool." },
+);
+
 const SearchTableSchema = Type.Object(
 	{
 		provider: Type.Optional(
@@ -337,6 +358,16 @@ const StepProductProperties = {
 		),
 	),
 	subagent: Type.Optional(SubagentTableSchema),
+	acpAgents: Type.Optional(
+		Type.Record(Type.String(), AcpAgentTableSchema, {
+			description: "Flat alias of `[acp_agents]`; prefer the table.",
+		}),
+	),
+	acp_agents: Type.Optional(
+		Type.Record(Type.String(), AcpAgentTableSchema, {
+			description: "External ACP agents addressable through the subagent tool, keyed by agent name.",
+		}),
+	),
 	skills: Type.Optional(
 		Type.Union(
 			[Type.Array(Type.String(), { description: "Local skill files or directories." }), LegacySkillsTableSchema],

@@ -289,7 +289,7 @@ export type SubagentExecutionOptions = Required<
 		"agentDir" | "configDirName" | "includeBuiltinAgents" | "maxParallelTasks" | "maxConcurrency"
 	>
 > &
-	Pick<StepSubagentExtensionOptions, "maxConcurrencySettings"> & {
+	Pick<StepSubagentExtensionOptions, "maxConcurrencySettings" | "acpAgents"> & {
 		worktreeManager: StepWorktreeManager;
 		runner: StepSubagentRunner;
 		telemetry?: StepTelemetryReporter;
@@ -343,6 +343,7 @@ export async function prepareSubagentRun(
 		configDirName: options.configDirName,
 		includeBuiltin: options.includeBuiltinAgents,
 		scope,
+		acpAgents: options.acpAgents?.(),
 	});
 	const parallelInput = params.tasks;
 	const chainInput = params.chain;
@@ -409,7 +410,11 @@ export async function prepareSubagentRun(
 		ctx.model !== undefined ? { provider: ctx.model.provider, model: ctx.model.id } : undefined;
 	const catalog = availableModels(ctx);
 	for (const [index, task] of tasks.entries()) {
-		const declared = resolveStepAgent(discovery.agents, task.agent)?.model;
+		const definition = resolveStepAgent(discovery.agents, task.agent);
+		// External ACP agents own their model configuration; the parent's route
+		// catalog does not apply to them.
+		if (definition?.backend === "acp") continue;
+		const declared = definition?.model;
 		// An explicit call parameter wins over the definition's default, matching how
 		// the CLI's own `--model` behaves: the definition supplies a default, and a
 		// caller that names a route gets it.

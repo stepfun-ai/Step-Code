@@ -19,6 +19,7 @@ import type { ExtensionAPI, ExtensionContext, ExtensionFactory, InlineExtension 
 import type { ModelQueueState } from "../core/model-fetch.ts";
 import type { AgentRunFailure } from "../core/run-failure.ts";
 import type { NewSessionOptions } from "../core/session-manager.ts";
+import type { StepAcpAgentsConfig } from "../step/acp-agents.ts";
 import { resolveStepAgentDir, resolveStepConfigDir } from "../step/environment.ts";
 import {
 	isValidSubagentBackgroundTimeout,
@@ -37,6 +38,7 @@ import {
 	type StepGoalStatus,
 } from "./step-schedule.ts";
 import type { StepAgentConfig, StepAgentScope } from "./step-subagent-agents.ts";
+import { runAcpSubagent } from "./subagent/acp-runner.ts";
 import {
 	executeSubagent,
 	prepareSubagentRun,
@@ -383,6 +385,8 @@ export interface StepSubagentExtensionOptions {
 	 * the built-in default; it may exceed the default.
 	 */
 	maxConcurrencySettings?: () => StepSubagentConcurrencySettings | undefined;
+	/** Host-supplied external ACP agent declarations (`[acp_agents]` in config.toml). */
+	acpAgents?: () => StepAcpAgentsConfig | undefined;
 }
 
 export interface StepSubagentBackgroundSettings {
@@ -1070,15 +1074,18 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
 		},
 		runner: withChildRoute(
 			options.runner ??
-				((input: StepSubagentRunInput) =>
-					runStepSubagentProcess({
+				((input: StepSubagentRunInput) => {
+					if (input.agent.backend === "acp") return runAcpSubagent(input);
+					return runStepSubagentProcess({
 						...input,
 						...(options.cliPath === undefined ? {} : { cliPath: options.cliPath }),
 						...(options.requestApproval === undefined ? {} : { requestApproval: options.requestApproval }),
-					})),
+					});
+				}),
 			options.childRoute,
 		),
 		maxConcurrencySettings: options.maxConcurrencySettings,
+		acpAgents: options.acpAgents,
 	};
 	return (pi: ExtensionAPI): void => {
 		// The child process inherits this marker. It still gets Step's provider and

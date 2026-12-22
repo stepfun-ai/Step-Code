@@ -6,6 +6,8 @@
  * (print/rpc/json) stay in this package.
  */
 
+export type { RunAcpModeOptions } from "./acp/index.ts";
+export { runAcpMode } from "./acp/index.ts";
 export type { JsonAgentSessionEvent } from "./json-event.ts";
 export { type PrintModeOptions, runPrintMode } from "./print-mode.ts";
 export { type ModelInfo, RpcClient, type RpcClientOptions, type RpcEventListener } from "./rpc/rpc-client.ts";

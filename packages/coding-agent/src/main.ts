@@ -154,7 +154,7 @@ export function resolveAppMode(parsed: Args, stdinIsTTY: boolean, stdoutIsTTY: b
 		// headless mode so normal piped-prompt handling never consumes the stream.
 		return "rpc";
 	}
-	if (parsed.mode === "rpc") {
+	if (parsed.mode === "rpc" || parsed.mode === "acp") {
 		return "rpc";
 	}
 	if (parsed.mode === "json") {
@@ -166,7 +166,7 @@ export function resolveAppMode(parsed: Args, stdinIsTTY: boolean, stdoutIsTTY: b
 	return "interactive";
 }
 
-export function toPrintOutputMode(appMode: AppMode): Exclude<Mode, "rpc"> {
+export function toPrintOutputMode(appMode: AppMode): Exclude<Mode, "rpc" | "acp"> {
 	return appMode === "json" ? "json" : "text";
 }
 
@@ -724,6 +724,15 @@ async function promptForMissingSessionCwd(
 	);
 }
 
+/** Context handed to `MainOptions.acpModeFactory` for the ACP stdio host. */
+export interface AcpModeFactoryOptions {
+	runtimeHost: AgentSessionRuntimeHost;
+	createRuntime: CreateAgentSessionRuntimeFactory;
+	agentDir: string;
+	configDirName: string;
+	sessionManagerFactory?: SessionManagerFactory;
+}
+
 export interface MainOptions {
 	extensionFactories?: InlineExtension[];
 	/**
@@ -785,6 +794,8 @@ export interface MainOptions {
 	>;
 	/** Run a product-owned framed stdio host after Pi creates the runtime. */
 	stdioModeFactory?: (runtimeHost: AgentSessionRuntimeHost) => Promise<void>;
+	/** Run the ACP stdio server with the runtime factory exposed for per-session hosts. */
+	acpModeFactory?: (options: AcpModeFactoryOptions) => Promise<void>;
 	/**
 	 * Startup UI selectors injected by the product shell (dependency inversion).
 	 * The interactive selectors live in @step-harness/cli; `prepareMain` calls
@@ -1032,8 +1043,8 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
 		takeOverStdout();
 	}
 
-	if (parsed.mode === "rpc" && parsed.fileArgs.length > 0) {
-		console.error(chalk.red("Error: @file arguments are not supported in RPC mode"));
+	if ((parsed.mode === "rpc" || parsed.mode === "acp") && parsed.fileArgs.length > 0) {
+		console.error(chalk.red(`Error: @file arguments are not supported in ${parsed.mode.toUpperCase()} mode`));
 		return { kind: "completed", exitCode: 1 };
 	}
 
@@ -1413,6 +1424,21 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
 		await options.stdioModeFactory(runtimeHost);
 		// The shell must not force-exit this path: the framed host owns its own
 		// lifetime and its final length-prefixed frames on stdout must drain naturally.
+		return { kind: "completed", drainNaturally: true };
+	}
+
+	if (parsed.mode === "acp") {
+		if (!options?.acpModeFactory) {
+			console.error(chalk.red("Error: --mode acp is only available from the step entrypoint"));
+			return { kind: "completed", exitCode: 1 };
+		}
+		await options.acpModeFactory({
+			runtimeHost,
+			createRuntime,
+			agentDir,
+			configDirName,
+			sessionManagerFactory: options.sessionManagerFactory,
+		});
 		return { kind: "completed", drainNaturally: true };
 	}
 

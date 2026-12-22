@@ -88,6 +88,7 @@ import { parseArgs, resolveAppMode, toPrintOutputMode } from "#args/index";
 import { loadStepStartupConfig } from "#bootstrap/config";
 import { createStepExtensionFactories } from "#bootstrap/extensions";
 import { captureRawStdout, sdkStdioRequested } from "#bootstrap/stdout-capture";
+import { createAcpMode } from "#modes/acp";
 import { InteractiveMode, runPrintMode, runRpcMode } from "#modes/index";
 import { createSdkStdioMode } from "#modes/sdk-stdio";
 import {
@@ -247,6 +248,7 @@ const stepMainOptions: MainOptions = {
 		return createStepCode(runtime);
 	},
 	stdioModeFactory: sdkStdio ? createSdkStdioMode({ writeFrame: rawStdoutWrite }) : undefined,
+	acpModeFactory: createAcpMode(),
 	interactiveModeOptions: {
 		showChangelog: false,
 		tuiStyle: "step" as const,

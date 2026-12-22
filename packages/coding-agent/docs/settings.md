@@ -233,6 +233,24 @@ The same three values are also accepted as `subagentBackground`,
 root, which is the shape the older StepCode JSON config used. Prefer the
 `[subagent]` table.
 
+### External ACP agents
+
+| Setting | Type | Default | Description |
+|---------|------|---------|-------------|
+| `acp_agents` | table | `{}` | External ACP agents keyed by agent name; each entry has `command`, optional `args`, `env`, `description`, and `permission` (`"reject"` default or `"allow"`). A trusted project's entries over the global ones. Also accepted as the flat JSON alias `acpAgents` |
+| `acpAgents` | table | - | Flat alias of `acp_agents`; prefer `[acp_agents]` |
+
+```toml
+[acp_agents.opencode]
+description = "Delegate to OpenCode over ACP"
+command = "/path/to/opencode"
+args = ["acp"]
+permission = "allow"
+```
+
+Each delegated task starts a fresh child ACP agent process and keeps the child's own
+model configuration. See [ACP support](../../docs/acp.md) for the full contract.
+
 ### Subagent models
 
 A `subagent` call may name the model its child runs on through an optional `model` parameter, written as `provider/modelId` or as a bare model id on the calling session's provider. `tasks` and `chain` entries take the same field.

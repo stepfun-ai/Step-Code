@@ -739,6 +739,7 @@ export * from "./features/workflow/index.ts";
 export { createUltraloopOptInExtension } from "./features/workflow/ultraloop-opt-in.ts";
 // Main entry point
 export {
+	type AcpModeFactoryOptions,
 	type MainOptions,
 	type MainPreparation,
 	main,
@@ -759,6 +760,8 @@ export {
 	type RpcExtensionUIResponse,
 	type RpcResponse,
 	type RpcSessionState,
+	type RunAcpModeOptions,
+	runAcpMode,
 	runPrintMode,
 	runRpcMode,
 } from "./modes/index.ts";

@@ -268,13 +268,14 @@ describe("Step permission presets", () => {
 			expect(confirm).toHaveBeenCalledWith(
 				expect.stringMatching(new RegExp(`run_command.*${toolCallId.slice(-8)}`, "u")),
 				expect.stringContaining(toolCallId),
-				{ signal, overlay: true, mirror: true },
+				{ signal, overlay: true, mirror: true, toolCallId },
 			);
 		}
 		expect(confirm).toHaveBeenCalledWith(expect.any(String), expect.stringContaining("separately"), {
 			signal,
 			overlay: true,
 			mirror: true,
+			toolCallId: expect.any(String),
 		});
 	});
 

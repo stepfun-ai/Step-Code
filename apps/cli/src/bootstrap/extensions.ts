@@ -61,6 +61,7 @@ export function createStepExtensionFactories(deps: StepExtensionFactoryDeps): In
 					const settings = deps.stepSettings?.()?.getStepSettings();
 					return settings ? { maxConcurrency: settings.subagentMaxConcurrency } : undefined;
 				},
+				acpAgents: () => deps.stepSettings?.()?.getStepSettings().acpAgents,
 			},
 		}),
 		createStepCronExtension(),

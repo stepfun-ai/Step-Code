@@ -5,6 +5,7 @@ an external model vendor or imports an external package.
 
 | Material | Decision | Provenance / license | Review owner |
 | --- | --- | --- | --- |
+| `packages/coding-agent` ACP server mode and subagent client (`@agentclientprotocol/sdk`) | Retained | `@agentclientprotocol/sdk` 1.4.0 (Apache-2.0, `https://github.com/agentclientprotocol/typescript-sdk`), registry-pinned external dependency for the public Agent Client Protocol adapter; no vendor code is copied into this repository. | Step Harness maintainers |
 | `packages/providers` Google Generative AI adapter (`@google/genai`) | Retained | `@google/genai` 2.32.0 (Apache-2.0), registry-pinned external dependency for the public Google Generative AI wire protocol adapter; no vendor code is copied into this repository. | Step Harness maintainers |
 | `plugins/extension-creators/` and `packages/coding-agent/src/step/builtin-creator-skills.ts` | Retained | Adapted from `zai-org/ZCode` (`a9fe401eede6e6e5e01be9048679c206fe6f02d9`, MIT / Apache-2.0); upstream copyright, provenance, and both license texts are retained in `plugins/extension-creators/NOTICE.md`, `LICENSE-MIT.txt`, and `LICENSE-APACHE-2.0.txt`. | Step Harness maintainers |
 | `packages/coding-agent/examples/extensions/sandbox/` | Retained | The example is project-authored glue code. Its declared `@anthropic-ai/sandbox-runtime` dependency is Apache-2.0 as recorded in the checked-in lockfile; the dependency remains external and is not copied into this repository. | Step Harness maintainers |

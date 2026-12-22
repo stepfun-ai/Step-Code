@@ -313,6 +313,41 @@ confirms the child's actual route after it starts, rejecting CLI fuzzy matches o
 falls back to a different model. A background lane keeps the route it was launched with
 when a reply respawns its child.
 
+#### External ACP agents
+
+The `acp_agents` table (also accepted as the flat JSON alias `acpAgents`) registers
+external ACP agents that the `subagent` tool can delegate to over the Agent Client
+Protocol. Entries in a trusted project's `config.toml`
+are merged over the global table; the same agent name in both overrides the
+global declaration.
+
+```toml
+[acp_agents.opencode]
+description = "Delegate to OpenCode over ACP"   # optional; shown in the agent catalog
+command = "/path/to/opencode"
+args = ["acp"]
+permission = "reject"                          # "reject" (default) | "allow"
+
+[acp_agents.dsh]
+command = "/path/to/dsh"
+args = ["--profile", "acp"]
+permission = "allow"
+env = { DEEPSEEK_API_KEY = "..." }             # optional; layered over the cleaned parent env
+```
+
+Each delegated task spawns a fresh child process, performs `initialize` →
+`session/new` → `session/prompt`, and tears the child down through a bounded
+stdin-EOF → SIGTERM → SIGKILL ladder. The child keeps its own model, tools, and
+session; the `model` parameter of a `subagent` call does not apply to ACP
+agents. `permission = "reject"` answers every child
+`session/request_permission` with `cancelled`; `"allow"` selects the first
+`allow_once` or `allow_always` option when the child offers one. A host-supplied
+`requestApproval` handler takes precedence when it can show the question. The
+child environment starts from `childEnvironment()` with StepCode's subagent
+markers and routing variables removed, then applies the explicit `env` table.
+An invalid entry is skipped with a settings warning; `step config check`
+reports it. See [ACP support](acp.md) for the full client and server contract.
+
 ### Model request queue
 
 When Step's model pool is busy, the server can keep a model request sent to
@@ -412,6 +447,21 @@ The free providers are called without a credential. They have no configured key
 and do not accept a Step credential, so their free allowance is the ceiling.
 Their order is shuffled per call, which spreads traffic across the per-provider
 allowances rather than always spending the first provider's.
+
+## ACP server mode
+
+`step --mode acp` runs StepCode as an ACP v1 agent over ndjson stdio, for
+example from an editor or another harness. `step --mode acp` inherits StepCode's
+normal model, permission-preset, trust, and extension configuration; stdout
+carries only JSON-RPC frames and diagnostics go to stderr. The server supports
+`initialize`, `authenticate`, `session/new`, `session/list`, `session/resume`,
+`session/close`, `session/set_config_option` (`model` and `thinking_level`),
+`session/prompt`, `session/cancel`, `session/update`, and
+`session/request_permission`. Each session gets an independent runtime; an
+untrusted working directory does not load project configuration or extensions.
+Session-level `mcpServers` declarations, `session/load`, and live token deltas
+are not supported. See [ACP support](acp.md) for the method matrix, prompt
+admission, update mapping, and stop-reason contract.
 
 ## MCP startup in the terminal
 

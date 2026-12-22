@@ -10,6 +10,7 @@ import type { Dirent } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
+import type { StepAcpAgentConfig, StepAcpAgentsConfig } from "../step/acp-agents.ts";
 import { parseFrontmatter } from "../utils/frontmatter.ts";
 
 export type StepAgentScope = "user" | "project" | "both";
@@ -24,6 +25,10 @@ export interface StepAgentConfig {
 	source: StepAgentSource;
 	/** Undefined for an embedded built-in definition. */
 	filePath?: string;
+	/** Execution backend; absent or "step" runs a StepCode child process. */
+	backend?: "step" | "acp";
+	/** External ACP agent declaration when `backend === "acp"`. */
+	acp?: StepAcpAgentConfig;
 }
 
 export interface StepAgentDiscoveryResult {
@@ -41,6 +46,8 @@ export interface StepAgentDiscoveryOptions {
 	scope?: StepAgentScope;
 	/** Include the four safe, built-in role definitions. */
 	includeBuiltin?: boolean;
+	/** External ACP agents declared by trusted `[acp_agents]` configuration. */
+	acpAgents?: StepAcpAgentsConfig;
 }
 
 type AgentFrontmatter = {
@@ -179,6 +186,16 @@ export async function discoverStepAgents(
 
 	const definitions: StepAgentConfig[] = [];
 	if (includeBuiltin) definitions.push(...BUILTIN_AGENTS);
+	for (const [name, acp] of Object.entries(options.acpAgents ?? {})) {
+		definitions.push({
+			name,
+			description: acp.description ?? `ACP agent (${acp.command})`,
+			systemPrompt: "",
+			source: "user",
+			backend: "acp",
+			acp,
+		});
+	}
 	// User and project files remain independently discoverable even when the
 	// caller later filters by scope.
 	definitions.push(...(await loadAgentsFromDirectory(userAgentsDir, "user")));

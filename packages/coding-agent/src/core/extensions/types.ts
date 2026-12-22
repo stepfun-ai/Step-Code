@@ -107,6 +107,14 @@ export interface ExtensionUIDialogOptions {
 	/** Timeout in milliseconds. Dialog auto-dismisses with live countdown display. */
 	timeout?: number;
 	/**
+	 * Tool call this dialog asks about, when the dialog is a tool approval.
+	 *
+	 * ACP hosts forward it as `session/request_permission`'s `toolCall.toolCallId`
+	 * so the permission prompt correlates with the tool call already streamed to
+	 * the client.
+	 */
+	toolCallId?: string;
+	/**
 	 * Render the dialog over the transcript instead of inside it. Interactive mode only.
 	 *
 	 * An inline dialog replaces the editor within the rendered document, so the document

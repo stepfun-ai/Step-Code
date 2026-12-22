@@ -1606,6 +1606,112 @@
 			"additionalProperties": false,
 			"description": "Subagent concurrency and background lanes."
 		},
+		"acpAgents": {
+			"type": "object",
+			"patternProperties": {
+				"^.*$": {
+					"type": "object",
+					"required": [
+						"command"
+					],
+					"properties": {
+						"description": {
+							"type": "string",
+							"description": "Human-readable description shown in the subagent agent catalog."
+						},
+						"command": {
+							"type": "string",
+							"description": "Executable spawned for each delegated task."
+						},
+						"args": {
+							"type": "array",
+							"items": {
+								"type": "string"
+							},
+							"description": "Arguments passed to `command`."
+						},
+						"env": {
+							"type": "object",
+							"patternProperties": {
+								"^.*$": {
+									"type": "string"
+								}
+							},
+							"description": "Extra environment variables layered over the cleaned parent environment."
+						},
+						"permission": {
+							"anyOf": [
+								{
+									"type": "string",
+									"const": "allow"
+								},
+								{
+									"type": "string",
+									"const": "reject"
+								}
+							],
+							"description": "How child session/request_permission prompts are answered (default \"reject\")."
+						}
+					},
+					"additionalProperties": false,
+					"description": "One external ACP agent addressable through the subagent tool."
+				}
+			},
+			"description": "Flat alias of `[acp_agents]`; prefer the table."
+		},
+		"acp_agents": {
+			"type": "object",
+			"patternProperties": {
+				"^.*$": {
+					"type": "object",
+					"required": [
+						"command"
+					],
+					"properties": {
+						"description": {
+							"type": "string",
+							"description": "Human-readable description shown in the subagent agent catalog."
+						},
+						"command": {
+							"type": "string",
+							"description": "Executable spawned for each delegated task."
+						},
+						"args": {
+							"type": "array",
+							"items": {
+								"type": "string"
+							},
+							"description": "Arguments passed to `command`."
+						},
+						"env": {
+							"type": "object",
+							"patternProperties": {
+								"^.*$": {
+									"type": "string"
+								}
+							},
+							"description": "Extra environment variables layered over the cleaned parent environment."
+						},
+						"permission": {
+							"anyOf": [
+								{
+									"type": "string",
+									"const": "allow"
+								},
+								{
+									"type": "string",
+									"const": "reject"
+								}
+							],
+							"description": "How child session/request_permission prompts are answered (default \"reject\")."
+						}
+					},
+					"additionalProperties": false,
+					"description": "One external ACP agent addressable through the subagent tool."
+				}
+			},
+			"description": "External ACP agents addressable through the subagent tool, keyed by agent name."
+		},
 		"queueMode": {
 			"anyOf": [
 				{

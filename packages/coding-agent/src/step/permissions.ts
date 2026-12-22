@@ -788,7 +788,7 @@ export class StepPermissionController {
 		const approved = await context.ui.confirm(
 			`${decision.hazardous ? "Dangerous" : "Approve"} ${event.toolName} [${event.toolCallId.slice(-8)}]`,
 			`Call: ${event.toolCallId}\n${decision.reason}\n\n${summarizeToolInput(event.toolName, input)}\n\nBatch calls may ask separately\nbefore approved tools begin running.`,
-			{ signal: context.signal, overlay: true, mirror: true },
+			{ signal: context.signal, overlay: true, mirror: true, toolCallId: event.toolCallId },
 		);
 		if (approved) return undefined;
 		// `user`: someone saw the prompt and refused it, which the trace records as a denial.

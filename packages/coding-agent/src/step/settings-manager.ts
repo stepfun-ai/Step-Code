@@ -13,6 +13,7 @@ import { dirname, join, resolve } from "node:path";
 import lockfile from "proper-lockfile";
 import { SettingsManager, type SettingsManagerCreateOptions } from "../core/settings-manager.ts";
 import { stripBom } from "../utils/text.ts";
+import { normalizeAcpAgents, type StepAcpAgentsConfig } from "./acp-agents.ts";
 import { readStepConfig, StepTomlSettingsStorage, writeStepConfig } from "./config-toml.ts";
 import { resolveStepAgentDir, resolveStepConfigDir } from "./environment.ts";
 import {
@@ -70,6 +71,8 @@ export interface StepSettings {
 	subagentBackgroundTimeoutSeconds?: number;
 	/** `[subagent] max_concurrency`: default number of child processes a parallel subagent batch runs at once. */
 	subagentMaxConcurrency?: number;
+	/** `[acp_agents]`: external ACP agents addressable through the subagent tool. */
+	acpAgents?: StepAcpAgentsConfig;
 }
 
 type JsonObject = Record<string, unknown>;
@@ -301,6 +304,8 @@ function normalizeSettings(value: JsonObject, resetLegacy = true): StepSettings 
 		isValidSubagentMaxConcurrency,
 	);
 	if (subagentConcurrency !== undefined) result.subagentMaxConcurrency = subagentConcurrency;
+	const acpAgents = normalizeAcpAgents(value.acpAgents ?? value.acp_agents);
+	if (acpAgents && Object.keys(acpAgents.agents).length > 0) result.acpAgents = acpAgents.agents;
 	if (resetLegacy) resetLegacyPermissionSettings(result, winningPresetCandidate, winningModeCandidate);
 	return result;
 }
@@ -344,6 +349,7 @@ export const STEP_SETTING_ALIASES: Record<keyof StepSettings, readonly string[]>
 	subagentBackground: [],
 	subagentBackgroundTimeoutSeconds: [],
 	subagentMaxConcurrency: [],
+	acpAgents: ["acp_agents"],
 };
 
 /** Nested table spellings each product setting also answers to. */
@@ -379,6 +385,7 @@ export const STEP_SETTING_NESTED_ALIASES: Record<keyof StepSettings, readonly (r
 	subagentBackground: [["subagent", "background"]],
 	subagentBackgroundTimeoutSeconds: [["subagent", "background_timeout_seconds"]],
 	subagentMaxConcurrency: [["subagent", "max_concurrency"]],
+	acpAgents: [],
 };
 
 function deleteNestedAlias(root: JsonObject, path: readonly string[]): void {
@@ -454,6 +461,12 @@ function validatePatch(settings: Partial<StepSettings>): Partial<StepSettings> {
 		throw new Error(
 			`Invalid Step subagentMaxConcurrency setting: ${String(settings.subagentMaxConcurrency)} (expected a positive integer)`,
 		);
+	}
+	if (
+		settings.acpAgents !== undefined &&
+		(typeof settings.acpAgents !== "object" || settings.acpAgents === null || Array.isArray(settings.acpAgents))
+	) {
+		throw new Error("Invalid Step acpAgents setting: expected a table");
 	}
 	const normalized = { ...settings };
 	if (settings.permissionPreset !== undefined) {
@@ -569,6 +582,10 @@ class StepSettingsStore {
 			if (isValidSubagentMaxConcurrency(concurrency)) continue;
 			this.errors.push({ scope, path, error: new Error(invalidSubagentMaxConcurrencyMessage(concurrency)) });
 		}
+		const acpAgents = normalizeAcpAgents(value.acpAgents ?? value.acp_agents);
+		for (const message of acpAgents?.errors ?? []) {
+			this.errors.push({ scope, path, error: new Error(message) });
+		}
 		return value;
 	}
 
@@ -676,7 +693,12 @@ class StepSettingsDecorator {
 		// (`feedback.enabled`) during normalization.
 		const global = this.store.getGlobal();
 		const project = this.store.getProject();
-		const settings = { ...normalizeSettings(global, false), ...normalizeSettings(project, false) };
+		const normalizedGlobal = normalizeSettings(global, false);
+		const normalizedProject = normalizeSettings(project, false);
+		const settings = { ...normalizedGlobal, ...normalizedProject };
+		if (normalizedGlobal.acpAgents || normalizedProject.acpAgents) {
+			settings.acpAgents = { ...normalizedGlobal.acpAgents, ...normalizedProject.acpAgents };
+		}
 		const localPolicy = savedPermissionSelection(project);
 		const policy =
 			localPolicy.preset !== undefined || localPolicy.mode !== undefined
