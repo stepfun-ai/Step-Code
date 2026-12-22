@@ -2,6 +2,7 @@ import assert from "node:assert";
 import { describe, it, mock } from "node:test";
 import { setKittyProtocolActive } from "../src/keys.ts";
 import {
+	keyboardProtocolQuery,
 	normalizeAppleTerminalInput,
 	normalizeNativeShiftEnterInput,
 	ProcessTerminal,
@@ -138,12 +139,18 @@ describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 	it("queries Kitty mode before enabling modifyOtherKeys fallback", () => {
 		const harness = setupNegotiation();
 		try {
-			assert.equal(harness.writes[0], "\x1b[>7u\x1b[?u\x1b[c");
+			assert.equal(harness.writes[0], keyboardProtocolQuery());
 			assert.equal(harness.writes.includes("\x1b[>4;2m"), false);
 			assert.equal(harness.terminal.kittyProtocolActive, false);
 		} finally {
 			harness.cleanup();
 		}
+	});
+
+	it("omits Kitty key release reporting on Windows", () => {
+		assert.equal(keyboardProtocolQuery("win32"), "\x1b[>5u\x1b[?u\x1b[c");
+		assert.equal(keyboardProtocolQuery("linux"), "\x1b[>7u\x1b[?u\x1b[c");
+		assert.equal(keyboardProtocolQuery("darwin"), "\x1b[>7u\x1b[?u\x1b[c");
 	});
 
 	it("activates Kitty mode for non-zero negotiated flags", () => {

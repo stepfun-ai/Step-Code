@@ -36,6 +36,11 @@
 	],
 	"author": "Mario Zechner",
 	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/stepfun-ai/Step-Code.git",
+		"directory": "packages/tui"
+	},
 	"engines": {
 		"node": ">=22.19.0"
 	},

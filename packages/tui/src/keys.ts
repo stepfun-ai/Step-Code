@@ -1354,6 +1354,11 @@ export function decodeKittyPrintable(data: string): string | undefined {
 	// CSI-u groups: <codepoint>[:<shifted>[:<base>]];<mod>[:<event>]u
 	const codepoint = Number.parseInt(match[1] ?? "", 10);
 	if (!Number.isFinite(codepoint)) return undefined;
+	// Kitty event types (flag 2): 1 = press, 2 = repeat, 3 = release. A release
+	// carries the key's codepoint but is not typed text, so never decode one
+	// into a character if it reaches the editor.
+	const eventType = match[5] ? Number.parseInt(match[5], 10) : 1;
+	if (eventType === 3) return undefined;
 
 	const shiftedKey = match[2] && match[2].length > 0 ? Number.parseInt(match[2], 10) : undefined;
 	const modValue = match[4] ? Number.parseInt(match[4], 10) : 1;

@@ -11,9 +11,20 @@ const TERMINAL_PROGRESS_KEEPALIVE_MS = 1000;
 const TERMINAL_PROGRESS_ACTIVE_SEQUENCE = "\x1b]9;4;3\x07";
 const TERMINAL_PROGRESS_CLEAR_SEQUENCE = "\x1b]9;4;0\x07";
 const NATIVE_SHIFT_ENTER_SEQUENCE = "\x1b[13;2u";
+// 1 = disambiguate escape codes, 2 = report event types, 4 = report alternate keys.
 const DESIRED_KITTY_KEYBOARD_PROTOCOL_FLAGS = 7;
+// Windows Terminal keeps the requested keyboard flags when a process exits
+// without popping them (native crash, forced kill). Flag 2 makes plain keys
+// emit release events (`...:3u`) that the parent shell then receives as text.
+// Without flag 2 plain keys keep their legacy encoding, leaving only modified
+// and special keys as CSI-u, so the shell stays usable after a crash.
+const WINDOWS_KITTY_KEYBOARD_PROTOCOL_FLAGS = 5;
 const KEYBOARD_PROTOCOL_RESPONSE_FRAGMENT_TIMEOUT_MS = 150;
-const KITTY_KEYBOARD_PROTOCOL_QUERY = `\x1b[>${DESIRED_KITTY_KEYBOARD_PROTOCOL_FLAGS}u\x1b[?u\x1b[c`;
+
+export function keyboardProtocolQuery(platform: NodeJS.Platform = process.platform): string {
+	const flags = platform === "win32" ? WINDOWS_KITTY_KEYBOARD_PROTOCOL_FLAGS : DESIRED_KITTY_KEYBOARD_PROTOCOL_FLAGS;
+	return `\x1b[>${flags}u\x1b[?u\x1b[c`;
+}
 
 export type KeyboardProtocolNegotiationSequence =
 	| { type: "kitty-flags"; flags: number }
@@ -163,6 +174,9 @@ export class ProcessTerminal implements Terminal {
 
 		// Enable bracketed paste mode - terminal will wrap pastes in \x1b[200~ ... \x1b[201~
 		process.stdout.write("\x1b[?2004h");
+		// Report window focus (CSI I / CSI O) so hosts can tell whether the person
+		// is looking at the terminal. Terminals that do not implement it ignore it.
+		process.stdout.write("\x1b[?1004h");
 
 		// Set up resize handler immediately
 		process.stdout.on("resize", this.resizeHandler);
@@ -232,7 +246,8 @@ export class ProcessTerminal implements Terminal {
 	 *
 	 * The requested flags are:
 	 * - 1 = disambiguate escape codes
-	 * - 2 = report event types (press/repeat/release)
+	 * - 2 = report event types (press/repeat/release); omitted on Windows (see
+	 *       WINDOWS_KITTY_KEYBOARD_PROTOCOL_FLAGS)
 	 * - 4 = report alternate keys (shifted key, base layout key)
 	 */
 	private queryAndEnableKittyProtocol(): void {
@@ -240,7 +255,7 @@ export class ProcessTerminal implements Terminal {
 		process.stdin.on("data", this.stdinDataHandler!);
 		this.keyboardProtocolPushed = true;
 		this.clearKeyboardProtocolNegotiationBuffer();
-		process.stdout.write(KITTY_KEYBOARD_PROTOCOL_QUERY);
+		process.stdout.write(keyboardProtocolQuery());
 	}
 
 	private handleKeyboardProtocolNegotiationSequence(
@@ -423,6 +438,7 @@ export class ProcessTerminal implements Terminal {
 
 		// Disable bracketed paste mode
 		process.stdout.write("\x1b[?2004l");
+		process.stdout.write("\x1b[?1004l");
 
 		const shouldDisableKittyProtocol = this.keyboardProtocolPushed || this._kittyProtocolActive;
 		this.clearKeyboardProtocolNegotiationBuffer();

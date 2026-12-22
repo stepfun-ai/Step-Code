@@ -130,6 +130,7 @@ export {
 	type OverlayUnfocusOptions,
 	type SizeValue,
 	setIncrementalRenderDisabled,
+	type TerminalFocusState,
 	type TUI,
 	type TuiInputListener,
 	type TuiInputListenerResult,
