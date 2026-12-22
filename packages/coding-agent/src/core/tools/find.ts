@@ -9,6 +9,7 @@ import path from "path";
 import { type Static, Type } from "typebox";
 import { keyHint } from "../../render/keybinding-hints.ts";
 import type { Theme } from "../../theme/theme.ts";
+import { gitRunEnv } from "../../utils/git-env.ts";
 import { commandExists, ensureTool } from "../../utils/tools-manager.ts";
 import type { ToolDefinition, ToolRenderResultOptions } from "../extensions/types.ts";
 import { pathExists, resolveToCwd } from "./path-utils.ts";
@@ -161,6 +162,10 @@ async function selectFileListBackend(searchPath: string, options: { agentDir?: s
 function isInsideGitWorkTree(cwd: string): boolean {
 	const result = spawnSync("git", ["-C", cwd, "rev-parse", "--is-inside-work-tree"], {
 		stdio: ["ignore", "pipe", "ignore"],
+		// This decides whether the listing hands off to `git ls-files`, which reads
+		// the repository at `cwd`. Inheriting a redirect makes every answer "true"
+		// and lists the outer repository instead.
+		env: childEnvironment(gitRunEnv()),
 	});
 	return result.status === 0 && result.stdout.toString().trim() === "true";
 }
@@ -271,6 +276,7 @@ function runNullSeparatedListing(
 	args: string[],
 	options: {
 		cwd?: string;
+		env?: NodeJS.ProcessEnv;
 		params: { limit: number; signal?: AbortSignal; searchPath: string; pattern: string };
 		accept: (relativeOrAbsolute: string) => string | null;
 	},
@@ -282,7 +288,7 @@ function runNullSeparatedListing(
 		}
 		const child = spawn(command, args, {
 			cwd: options.cwd,
-			env: childEnvironment(),
+			env: childEnvironment(options.env),
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 		let buffer = Buffer.alloc(0);
@@ -372,6 +378,9 @@ function createGitListBackend(): FileListBackend {
 
 			return runNullSeparatedListing("git-ls", "git", args, {
 				cwd,
+				// The listing is pinned to `cwd`; an inherited redirect would make this
+				// list the outer repository the host was launched from.
+				env: childEnvironment(gitRunEnv()),
 				params,
 				accept: (relative) => {
 					if (!relative) return null;

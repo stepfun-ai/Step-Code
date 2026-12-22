@@ -85,6 +85,116 @@ export async function boundToolResultContent(
 	return bounded;
 }
 
+/** Upper bound on one tool result's `details`, in characters of its JSON form. */
+export const MAX_TOOL_DETAILS_CHARS = 1_000_000;
+
+/**
+ * Detail fields hosts rebuild state from (turn revert and replay read the
+ * recorded `patch` and the replaced file's `previous` line ending). Their
+ * producers bound them, and dropping one would silently disable an undo.
+ */
+const PROTECTED_DETAIL_KEYS: ReadonlySet<string> = new Set(["patch", "previous"]);
+
+/** What {@link boundToolResultDetails} left out of a payload, recorded in `details.detailsOmitted`. */
+export interface OmittedToolDetails {
+	/** The cap the payload exceeded. */
+	readonly maxChars: number;
+	/** Top-level fields that were dropped, largest first, with their measured size (capped at `maxChars + 1`). */
+	readonly fields?: readonly { readonly key: string; readonly chars: number }[];
+	/** Measured size of a non-object payload that was replaced as a whole (capped at `maxChars + 1`). */
+	readonly chars?: number;
+}
+
+/**
+ * Characters of `value`'s JSON form, counting stops once `limit` is passed.
+ * String escapes are not counted, so it can undercount; it never walks more of
+ * a large payload than the budget needs.
+ */
+function jsonChars(value: unknown, limit: number, ancestors: Set<object> = new Set()): number {
+	if (value === null) return 4;
+	switch (typeof value) {
+		case "string":
+			return value.length + 2;
+		case "number":
+		case "bigint":
+			return String(value).length;
+		case "boolean":
+			return value ? 4 : 5;
+		case "object":
+			break;
+		default:
+			// undefined, functions and symbols are omitted (or become null in arrays).
+			return 4;
+	}
+	const object = value as object;
+	if (ancestors.has(object)) return 0;
+	const toJSON = (object as { toJSON?: unknown }).toJSON;
+	if (typeof toJSON === "function") return jsonChars(toJSON.call(object), limit, ancestors);
+	ancestors.add(object);
+	let total = 2;
+	try {
+		if (Array.isArray(object)) {
+			for (const item of object) {
+				total += jsonChars(item, limit - total, ancestors) + 1;
+				if (total > limit) break;
+			}
+		} else {
+			for (const [key, item] of Object.entries(object)) {
+				if (item === undefined || typeof item === "function" || typeof item === "symbol") continue;
+				total += key.length + 3 + jsonChars(item, limit - total, ancestors) + 1;
+				if (total > limit) break;
+			}
+		}
+	} finally {
+		ancestors.delete(object);
+	}
+	return total;
+}
+
+/**
+ * Keep a final result's `details` within {@link MAX_TOOL_DETAILS_CHARS}.
+ * Details are never sent to the model but are persisted with the session and
+ * re-read by hosts, so a producer that copied raw data into them (a search
+ * keeping every matched line in full) must not grow a session by hundreds of
+ * megabytes. Over the cap, the largest top-level fields are dropped until the
+ * rest fits and listed in `detailsOmitted`; {@link PROTECTED_DETAIL_KEYS} are
+ * kept even when the rest still does not fit. A non-object payload over the
+ * cap becomes `{ detailsOmitted }`. Payloads within the cap are returned as is.
+ */
+export function boundToolResultDetails(details: unknown, maxChars: number = MAX_TOOL_DETAILS_CHARS): unknown {
+	if (details === undefined) return details;
+	const measure = (value: unknown) => Math.min(jsonChars(value, maxChars + 1), maxChars + 1);
+	const total = measure(details);
+	if (total <= maxChars) return details;
+	const record =
+		typeof details === "object" &&
+		details !== null &&
+		!Array.isArray(details) &&
+		typeof (details as { toJSON?: unknown }).toJSON !== "function"
+			? (details as Record<string, unknown>)
+			: undefined;
+	if (!record) {
+		const omitted: OmittedToolDetails = { maxChars, chars: total };
+		return { detailsOmitted: omitted };
+	}
+	const sizes = Object.entries(record).map(([key, value]) => ({ key, chars: measure(value) }));
+	let remaining = 2 + sizes.reduce((sum, field) => sum + field.key.length + 4 + field.chars, 0);
+	const fields: { key: string; chars: number }[] = [];
+	for (const field of sizes
+		.filter((candidate) => !PROTECTED_DETAIL_KEYS.has(candidate.key))
+		.sort((left, right) => right.chars - left.chars)) {
+		if (remaining <= maxChars) break;
+		fields.push(field);
+		remaining -= field.key.length + 4 + field.chars;
+	}
+	// Only protected fields are large: keep the payload whole rather than mark nothing as omitted.
+	if (fields.length === 0) return details;
+	const dropped = new Set(fields.map((field) => field.key));
+	const kept = Object.fromEntries(Object.entries(record).filter(([key]) => !dropped.has(key)));
+	const omitted: OmittedToolDetails = { maxChars, fields };
+	return { ...kept, detailsOmitted: omitted };
+}
+
 /** Inspect a bounded part of this module's own namespace; cleanup never fails the tool. */
 async function cleanupExpiredOutput(directory: string, signal?: AbortSignal): Promise<void> {
 	try {

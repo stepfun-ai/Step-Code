@@ -9,6 +9,7 @@ import path from "path";
 import { type Static, Type } from "typebox";
 import { keyHint } from "../../render/keybinding-hints.ts";
 import type { Theme } from "../../theme/theme.ts";
+import { gitRunEnv } from "../../utils/git-env.ts";
 import { commandExists, ensureTool } from "../../utils/tools-manager.ts";
 import type { ToolDefinition, ToolRenderResultOptions } from "../extensions/types.ts";
 import { resolveToCwd } from "./path-utils.ts";
@@ -56,6 +57,7 @@ export interface GrepToolDetails {
 	 * this they were flattened into `path:line: text` and had to be parsed back
 	 * out, which silently mis-reads any row whose path or text itself contains a
 	 * `:<digits>:` shape. Never sent to the LLM (details are local metadata).
+	 * Step `search_files` reads these during the call and does not persist them.
 	 */
 	matchRows?: GrepMatchRow[];
 }
@@ -65,6 +67,7 @@ export interface GrepMatchRow {
 	/** Path relative to the search root, using forward slashes. */
 	path: string;
 	line: number;
+	/** The matched line, truncated to `GREP_MAX_LINE_LENGTH` characters like the rendered output. */
 	text: string;
 }
 
@@ -218,6 +221,10 @@ interface SearchBackend {
 function isInsideGitWorkTree(cwd: string): boolean {
 	const result = spawnSync("git", ["-C", cwd, "rev-parse", "--is-inside-work-tree"], {
 		stdio: ["ignore", "pipe", "ignore"],
+		// This decides whether the search hands off to `git grep`, which reads the
+		// repository at `cwd`. Inheriting a redirect makes every answer "true" and
+		// searches the outer repository instead.
+		env: childEnvironment(gitRunEnv()),
 	});
 	return result.status === 0 && result.stdout.toString().trim() === "true";
 }
@@ -371,6 +378,7 @@ function runLinePrefixedSearch(
 	args: string[],
 	options: {
 		cwd?: string;
+		env?: NodeJS.ProcessEnv;
 		resolvePath: (raw: string) => string;
 		params: GrepSearchParams;
 		globFilter?: (relative: string) => boolean;
@@ -383,7 +391,7 @@ function runLinePrefixedSearch(
 		}
 		const child = spawn(command, args, {
 			cwd: options.cwd,
-			env: childEnvironment(),
+			env: childEnvironment(options.env),
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 		const rl = createInterface({ input: child.stdout });
@@ -487,6 +495,9 @@ function createGitGrepBackend(): SearchBackend {
 
 			return runLinePrefixedSearch("git-grep", "git", args, {
 				cwd,
+				// The search is pinned to `cwd`; an inherited redirect would make this
+				// read the outer repository the host was launched from.
+				env: childEnvironment(gitRunEnv()),
 				resolvePath: (raw) => path.resolve(cwd, raw),
 				params,
 			});
@@ -676,11 +687,10 @@ export function createGrepToolDefinition(
 				} else {
 					const block = await formatBlock(match.filePath, match.lineNumber);
 					outputLines.push(...block);
-					matchRows.push({
-						path: relativePath,
-						line: match.lineNumber,
-						text: match.lineText !== undefined ? match.lineText.replace(/\r/g, "").replace(/\n$/, "") : "",
-					});
+					// Rows are persisted with the result: keep them as bounded as the
+					// rendered line, or one minified/base64 line costs megabytes per row.
+					const rowText = match.lineText !== undefined ? match.lineText.replace(/\r/g, "").replace(/\n$/, "") : "";
+					matchRows.push({ path: relativePath, line: match.lineNumber, text: truncateLine(rowText).text });
 				}
 			}
 

@@ -29,33 +29,51 @@ async function getMutationQueueKey(filePath: string): Promise<string> {
  * Serialize file mutation operations targeting the same file.
  * Operations for different files still run in parallel.
  */
-export async function withFileMutationQueue<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
+export function withFileMutationQueue<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
+	return withFileMutationQueues([filePath], fn);
+}
+
+/**
+ * Run `fn` while holding the mutation queue of every file in `filePaths`.
+ *
+ * A change that spans several files must not interleave with a write to any of
+ * them. Taking the queues one by one could deadlock two such changes that name
+ * the same files in a different order. All of them are joined in one
+ * registration step instead; registrations run one at a time, so every pair of
+ * callers waits in the same direction on each file they share.
+ */
+export async function withFileMutationQueues<T>(filePaths: readonly string[], fn: () => Promise<T>): Promise<T> {
 	const registration = registrationQueue.then(async () => {
-		const key = await getMutationQueueKey(filePath);
-		const currentQueue = fileMutationQueues.get(key) ?? Promise.resolve();
+		const keys = [...new Set(await Promise.all(filePaths.map(getMutationQueueKey)))];
 
 		let releaseNext!: () => void;
 		const nextQueue = new Promise<void>((resolveQueue) => {
 			releaseNext = resolveQueue;
 		});
-		const chainedQueue = currentQueue.then(() => nextQueue);
-		fileMutationQueues.set(key, chainedQueue);
+		const joined = keys.map((key) => {
+			const currentQueue = fileMutationQueues.get(key) ?? Promise.resolve();
+			const chainedQueue = currentQueue.then(() => nextQueue);
+			fileMutationQueues.set(key, chainedQueue);
+			return { key, currentQueue, chainedQueue };
+		});
 
-		return { key, currentQueue, chainedQueue, releaseNext };
+		return { joined, releaseNext };
 	});
 	registrationQueue = registration.then(
 		() => undefined,
 		() => undefined,
 	);
 
-	const { key, currentQueue, chainedQueue, releaseNext } = await registration;
-	await currentQueue;
+	const { joined, releaseNext } = await registration;
+	await Promise.all(joined.map((queue) => queue.currentQueue));
 	try {
 		return await fn();
 	} finally {
 		releaseNext();
-		if (fileMutationQueues.get(key) === chainedQueue) {
-			fileMutationQueues.delete(key);
+		for (const { key, chainedQueue } of joined) {
+			if (fileMutationQueues.get(key) === chainedQueue) {
+				fileMutationQueues.delete(key);
+			}
 		}
 	}
 }

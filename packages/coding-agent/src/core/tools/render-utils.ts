@@ -58,7 +58,17 @@ export function normalizeDisplayText(text: string): string {
 }
 
 export function getTextOutput(
-	result: { content: Array<{ type: string; text?: string; data?: string; mimeType?: string }> } | undefined,
+	result:
+		| {
+				content: Array<{
+					type: string;
+					text?: string;
+					data?: string;
+					mimeType?: string;
+					attachment?: { width?: number; height?: number };
+				}>;
+		  }
+		| undefined,
 	showImages: boolean,
 ): string {
 	if (!result) return "";
@@ -75,8 +85,14 @@ export function getTextOutput(
 		const imageIndicators = imageBlocks
 			.map((img) => {
 				const mimeType = img.mimeType ?? "image/unknown";
+				// A stored image carries its size in the reference, so describing it needs no read.
+				const stored = img.attachment;
 				const dims =
-					img.data && img.mimeType ? (getImageDimensions(img.data, img.mimeType) ?? undefined) : undefined;
+					img.data && img.mimeType
+						? (getImageDimensions(img.data, img.mimeType) ?? undefined)
+						: stored?.width !== undefined && stored.height !== undefined
+							? { widthPx: stored.width, heightPx: stored.height }
+							: undefined;
 				return imageFallback(mimeType, dims);
 			})
 			.join("\n");

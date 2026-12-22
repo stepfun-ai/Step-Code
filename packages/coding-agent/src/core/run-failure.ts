@@ -9,8 +9,16 @@ import type { IncompleteTurnReason } from "@step-harness/providers";
  * that map a settled run to an exit code, a lane status, or a goal status read
  * this instead of inferring success from the transcript.
  */
-export interface AgentRunFailure {
-	kind: "incomplete_turn";
-	reason: IncompleteTurnReason;
-	message: string;
-}
+export type GuardStopReason = "single_turn_loop" | "repeated_reasoning_no_progress" | "repeated_tool_calls";
+
+export type AgentRunFailure =
+	| {
+			kind: "incomplete_turn";
+			reason: IncompleteTurnReason;
+			message: string;
+	  }
+	| {
+			kind: "guard_stop";
+			reason: GuardStopReason;
+			message: string;
+	  };

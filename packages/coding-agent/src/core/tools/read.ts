@@ -12,10 +12,11 @@ import { processImage } from "../../utils/image-process.ts";
 import { detectSupportedImageMimeTypeFromFile } from "../../utils/mime.ts";
 import { formatPathRelativeToCwdOrAbsolute } from "../../utils/paths.ts";
 import type { ToolDefinition, ToolRenderResultOptions } from "../extensions/types.ts";
+import { fileTextChunks, scanLines } from "./line-scan.ts";
 import { resolveReadPathAsync, resolveToCwd } from "./path-utils.ts";
 import { getTextOutput, renderToolPath, replaceTabs, str } from "./render-utils.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
-import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult } from "./truncate.ts";
 
 const readSchema = Type.Object({
 	path: Type.String({ description: "Path to the file to read (relative or absolute)" }),
@@ -87,6 +88,127 @@ function trimTrailingEmptyLines(lines: string[]): string[] {
 		end--;
 	}
 	return lines.slice(0, end);
+}
+
+function isInteger(value: number | undefined): boolean {
+	return value === undefined || Number.isInteger(value);
+}
+
+/** A file's line count and its window's head truncation, from one streamed pass. */
+interface HeadWindow {
+	/** Lines in the file, counted as `text.split("\n")` does. */
+	readonly totalFileLines: number;
+	/** UTF-8 size of the window's first line (0 for an empty window). */
+	readonly firstLineBytes: number;
+	/** `truncateHead(selected.join("\n"))` for the window's lines. */
+	readonly truncation: TruncationResult;
+}
+
+/**
+ * Scan `chunks` once and compute what `truncateHead` returns for the lines
+ * `[startLine, startLine + limit)` (0-based; to the end without `limit`)
+ * joined by newlines. Of those lines only the ones the head can output are
+ * kept (at most `DEFAULT_MAX_LINES + 1`, each cut to the bytes left in the
+ * `DEFAULT_MAX_BYTES` budget); the rest only add to the counts.
+ */
+async function readHeadWindow(
+	chunks: AsyncIterable<string> | Iterable<string>,
+	startLine: number,
+	limit: number | undefined,
+): Promise<HeadWindow> {
+	const maxLines = DEFAULT_MAX_LINES;
+	const maxBytes = DEFAULT_MAX_BYTES;
+	const end = limit === undefined ? Number.POSITIVE_INFINITY : startLine + limit;
+	const head: { text: string; bytes: number }[] = [];
+	let selected = 0;
+	let selectedBytes = 0;
+	let firstLineBytes = 0;
+	let lastSelectedEmpty = false;
+	// Bytes the head has taken by the line being kept: earlier lines and the separators before it.
+	let consumed = 0;
+	const inWindow = (number: number) => number - 1 >= startLine && number - 1 < end;
+	const totalFileLines = await scanLines(chunks, {
+		numbering: "raw",
+		countBytes: true,
+		keep: (number) =>
+			inWindow(number) && head.length <= maxLines && consumed <= maxBytes ? maxBytes - consumed + 1 : 0,
+		onLine: ({ number, text, length, bytes }) => {
+			if (!inWindow(number)) return;
+			if (selected === 0) firstLineBytes = bytes;
+			selectedBytes += bytes + (selected > 0 ? 1 : 0);
+			selected += 1;
+			lastSelectedEmpty = length === 0;
+			if (head.length <= maxLines) {
+				head.push({ text, bytes });
+				consumed += bytes + 1;
+			}
+		},
+	});
+
+	// truncateHead counts the lines of the joined text: none when it is empty,
+	// and not the empty one a final newline leaves.
+	const joinedEmpty = selected === 0 || (selected === 1 && lastSelectedEmpty);
+	const totalLines = joinedEmpty ? 0 : selected - (selected >= 2 && lastSelectedEmpty ? 1 : 0);
+	const totalBytes = selectedBytes;
+	const base = { totalLines, totalBytes, lastLinePartial: false, maxLines, maxBytes };
+	if (totalLines <= maxLines && totalBytes <= maxBytes) {
+		const content = head.map((line) => line.text).join("\n");
+		return {
+			totalFileLines,
+			firstLineBytes,
+			truncation: {
+				...base,
+				content,
+				truncated: false,
+				truncatedBy: null,
+				outputLines: totalLines,
+				outputBytes: totalBytes,
+				firstLineExceedsLimit: false,
+			},
+		};
+	}
+	if (firstLineBytes > maxBytes) {
+		return {
+			totalFileLines,
+			firstLineBytes,
+			truncation: {
+				...base,
+				content: "",
+				truncated: true,
+				truncatedBy: "bytes",
+				outputLines: 0,
+				outputBytes: 0,
+				firstLineExceedsLimit: true,
+			},
+		};
+	}
+	const output: string[] = [];
+	let outputBytes = 0;
+	let truncatedBy: "lines" | "bytes" = "lines";
+	for (let index = 0; index < totalLines && index < maxLines; index++) {
+		const line = head[index];
+		const lineBytes = line.bytes + (index > 0 ? 1 : 0);
+		if (outputBytes + lineBytes > maxBytes) {
+			truncatedBy = "bytes";
+			break;
+		}
+		output.push(line.text);
+		outputBytes += lineBytes;
+	}
+	if (output.length >= maxLines && outputBytes <= maxBytes) truncatedBy = "lines";
+	return {
+		totalFileLines,
+		firstLineBytes,
+		truncation: {
+			...base,
+			content: output.join("\n"),
+			truncated: true,
+			truncatedBy,
+			outputLines: output.length,
+			outputBytes,
+			firstLineExceedsLimit: false,
+		},
+	};
 }
 
 function getNonVisionImageNote(model: Model<Api> | undefined): string | undefined {
@@ -267,34 +389,31 @@ export function createReadToolDefinition(
 									];
 								}
 							} else {
-								// Read text content.
-								const buffer = await ops.readFile(absolutePath);
-								const textContent = buffer.toString("utf-8");
-								const allLines = textContent.split("\n");
-								const totalFileLines = allLines.length;
-								// Apply offset if specified. Convert from 1-indexed input to 0-indexed array access.
+								// Read text content. A local file streams; only what truncateHead can output is kept.
+								if (!isInteger(offset) || !isInteger(limit) || (limit !== undefined && limit < 0)) {
+									throw new Error("offset must be an integer and limit a non-negative integer");
+								}
+								const chunks = options?.operations
+									? [(await ops.readFile(absolutePath)).toString("utf-8")]
+									: fileTextChunks(absolutePath, signal);
+								// Apply offset if specified. Convert from 1-indexed input to 0-indexed line index.
 								const startLine = offset ? Math.max(0, offset - 1) : 0;
 								const startLineDisplay = startLine + 1;
+								const window = await readHeadWindow(chunks, startLine, limit);
+								const totalFileLines = window.totalFileLines;
 								// Check if offset is out of bounds.
-								if (startLine >= allLines.length) {
-									throw new Error(`Offset ${offset} is beyond end of file (${allLines.length} lines total)`);
+								if (startLine >= totalFileLines) {
+									throw new Error(`Offset ${offset} is beyond end of file (${totalFileLines} lines total)`);
 								}
-								let selectedContent: string;
-								let userLimitedLines: number | undefined;
-								// If limit is specified by the user, honor it first. Otherwise truncateHead decides.
-								if (limit !== undefined) {
-									const endLine = Math.min(startLine + limit, allLines.length);
-									selectedContent = allLines.slice(startLine, endLine).join("\n");
-									userLimitedLines = endLine - startLine;
-								} else {
-									selectedContent = allLines.slice(startLine).join("\n");
-								}
+								// If limit is specified by the user, it was honored first; otherwise truncation decides.
+								const userLimitedLines =
+									limit !== undefined ? Math.min(limit, totalFileLines - startLine) : undefined;
 								// Apply truncation, respecting both line and byte limits.
-								const truncation = truncateHead(selectedContent);
+								const truncation = window.truncation;
 								let outputText: string;
 								if (truncation.firstLineExceedsLimit) {
 									// First line alone exceeds the byte limit. Point the model at a bash fallback.
-									const firstLineSize = formatSize(Buffer.byteLength(allLines[startLine], "utf-8"));
+									const firstLineSize = formatSize(window.firstLineBytes);
 									outputText = `[Line ${startLineDisplay} is ${firstLineSize}, exceeds ${formatSize(DEFAULT_MAX_BYTES)} limit. Use bash: sed -n '${startLineDisplay}p' ${path} | head -c ${DEFAULT_MAX_BYTES}]`;
 									details = { truncation };
 								} else if (truncation.truncated) {
@@ -308,9 +427,9 @@ export function createReadToolDefinition(
 										outputText += `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines} (${formatSize(DEFAULT_MAX_BYTES)} limit). Use offset=${nextOffset} to continue.]`;
 									}
 									details = { truncation };
-								} else if (userLimitedLines !== undefined && startLine + userLimitedLines < allLines.length) {
+								} else if (userLimitedLines !== undefined && startLine + userLimitedLines < totalFileLines) {
 									// User-specified limit stopped early, but the file still has more content.
-									const remaining = allLines.length - (startLine + userLimitedLines);
+									const remaining = totalFileLines - (startLine + userLimitedLines);
 									const nextOffset = startLine + userLimitedLines + 1;
 									outputText = `${truncation.content}\n\n[${remaining} more lines in file. Use offset=${nextOffset} to continue.]`;
 								} else {

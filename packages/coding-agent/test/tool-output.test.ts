@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, relative } from "node:path";
 import type { ImageContent, TextContent } from "@step-harness/providers";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { boundToolResultContent } from "../src/core/tools/tool-output.ts";
+import { boundToolResultContent, boundToolResultDetails } from "../src/core/tools/tool-output.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "../src/core/tools/truncate.ts";
 
 type Content = (TextContent | ImageContent)[];
@@ -160,4 +160,44 @@ it("still bounds output that exceeds the room left for a producer trailer", asyn
 	const result = await boundToolResultContent([{ type: "text", text: original }], root);
 	expect(text(result).split("\n").length).toBeLessThanOrEqual(DEFAULT_MAX_LINES);
 	expect(await readFile(artifact(result), "utf8")).toBe(original);
+});
+
+describe("tool result details bound", () => {
+	it("returns details within the cap unchanged", () => {
+		const details = { matchRows: [{ path: "a.ts", line: 1, text: "x" }], patch: "@@ -1 +1 @@" };
+		expect(boundToolResultDetails(details)).toBe(details);
+		expect(boundToolResultDetails(undefined)).toBeUndefined();
+	});
+
+	it("drops the largest fields first and records what was omitted", () => {
+		// A search once kept 300 untruncated matched lines (188 MB) here while the model saw 1.2 KB.
+		const details = {
+			backend: "ripgrep",
+			matchRows: Array.from({ length: 300 }, (_, line) => ({ path: "font.py", line, text: "A".repeat(10_000) })),
+			truncation: { content: "B".repeat(400) },
+			matches: 2,
+		};
+		const bounded = boundToolResultDetails(details, 100_000) as Record<string, unknown>;
+		expect(bounded).toMatchObject({ backend: "ripgrep", truncation: { content: "B".repeat(400) }, matches: 2 });
+		expect(bounded.matchRows).toBeUndefined();
+		expect(bounded.detailsOmitted).toEqual({ maxChars: 100_000, fields: [{ key: "matchRows", chars: 100_001 }] });
+		expect(JSON.stringify(bounded).length).toBeLessThanOrEqual(100_000);
+	});
+
+	it("keeps the fields turn revert reads even when they are the largest", () => {
+		const patch = `@@ -1 +1 @@\n-${"o".repeat(60_000)}\n+${"n".repeat(60_000)}`;
+		const details = { patch, previous: { lineEnding: "\n", bom: false }, raw: "r".repeat(50_000) };
+		const bounded = boundToolResultDetails(details, 100_000) as Record<string, unknown>;
+		expect(bounded.patch).toBe(patch);
+		expect(bounded.previous).toEqual({ lineEnding: "\n", bom: false });
+		expect(bounded.raw).toBeUndefined();
+		expect(bounded.detailsOmitted).toMatchObject({ fields: [{ key: "raw" }] });
+		// Nothing else to drop: the protected payload stays whole and unmarked.
+		expect(boundToolResultDetails({ patch }, 100_000)).toEqual({ patch });
+	});
+
+	it("replaces an oversized non-object payload", () => {
+		expect(boundToolResultDetails("x".repeat(200), 100)).toEqual({ detailsOmitted: { maxChars: 100, chars: 101 } });
+		expect(boundToolResultDetails(["x".repeat(200)], 100)).toEqual({ detailsOmitted: { maxChars: 100, chars: 101 } });
+	});
 });

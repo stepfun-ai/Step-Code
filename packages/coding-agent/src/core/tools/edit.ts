@@ -1,12 +1,13 @@
 import type { AgentTool } from "@step-harness/agent-core";
 import { Box, Container, Spacer, Text } from "@step-harness/pi-tui";
 import { constants } from "fs";
-import { access as fsAccess, readFile as fsReadFile, writeFile as fsWriteFile } from "fs/promises";
+import { access as fsAccess, readFile as fsReadFile } from "fs/promises";
 import { type Static, Type } from "typebox";
 import { renderDiff } from "../../render/diff.ts";
 import type { Theme } from "../../theme/theme.ts";
 import { splitBom } from "../../utils/text.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
+import { writeFileAtomic } from "./atomic-write.ts";
 import {
 	applyEditsToNormalizedContent,
 	computeEditsDiff,
@@ -103,7 +104,7 @@ export interface EditOperations {
 
 const defaultEditOperations: EditOperations = {
 	readFile: (path) => fsReadFile(path),
-	writeFile: (path, content) => fsWriteFile(path, content, "utf-8"),
+	writeFile: (path, content) => writeFileAtomic(path, content),
 	access: (path) => fsAccess(path, constants.R_OK | constants.W_OK),
 };
 
@@ -170,6 +171,7 @@ type EditCallRenderComponent = Box & {
 	previewArgsKey?: string;
 	previewPending?: boolean;
 	settledError?: boolean;
+	settled?: boolean;
 };
 
 function createEditCallRenderComponent(): EditCallRenderComponent {
@@ -178,6 +180,7 @@ function createEditCallRenderComponent(): EditCallRenderComponent {
 		previewArgsKey: undefined as string | undefined,
 		previewPending: false,
 		settledError: false,
+		settled: false,
 	});
 }
 
@@ -394,13 +397,20 @@ export function createEditToolDefinition(
 				component.previewArgsKey = argsKey;
 				component.previewPending = false;
 				component.settledError = false;
+				component.settled = false;
 			}
 
-			if (context.argsComplete && previewInput && !component.preview && !component.previewPending) {
+			if (
+				context.argsComplete &&
+				previewInput &&
+				!component.settled &&
+				!component.preview &&
+				!component.previewPending
+			) {
 				component.previewPending = true;
 				const requestKey = argsKey;
 				void computeEditsDiff(previewInput.path, previewInput.edits, context.cwd).then((preview) => {
-					if (component.previewArgsKey === requestKey) {
+					if (component.previewArgsKey === requestKey && !component.settled) {
 						setEditPreview(component, preview, requestKey);
 						context.invalidate();
 					}
@@ -409,7 +419,7 @@ export function createEditToolDefinition(
 
 			return buildEditCallComponent(component, args, theme, context.cwd);
 		},
-		renderResult(result, _options, theme, context) {
+		renderResult(result, options, theme, context) {
 			const callComponent = context.state.callComponent;
 			const previewInput = getRenderablePreviewInput(context.args as RenderableEditArgs | undefined);
 			const argsKey = previewInput
@@ -418,10 +428,14 @@ export function createEditToolDefinition(
 			const typedResult = result as EditToolResultLike;
 			// A call can fail after its edit already landed (a cancelled `then_run`, a
 			// result-preparation failure). Its details still describe the change, so show
-			// them like any applied edit; a failure before the write carries no diff.
+			// them like any applied edit; a failure before the write carries no diff and
+			// invalidates any pre-execution preview so only the settled error renders.
 			const resultDiff = typedResult.details?.diff;
 			let changed = false;
 			if (callComponent) {
+				if (!options.isPartial) {
+					callComponent.settled = true;
+				}
 				if (typeof resultDiff === "string") {
 					changed =
 						setEditPreview(
@@ -429,6 +443,10 @@ export function createEditToolDefinition(
 							{ diff: resultDiff, firstChangedLine: typedResult.details?.firstChangedLine },
 							argsKey,
 						) || changed;
+				} else if (context.isError && callComponent.preview !== undefined) {
+					callComponent.preview = undefined;
+					callComponent.previewPending = false;
+					changed = true;
 				}
 				if (callComponent.settledError !== context.isError) {
 					callComponent.settledError = context.isError;
