@@ -351,7 +351,7 @@ Response:
   "command": "get_available_thinking_levels",
   "success": true,
   "data": {
-    "levels": ["off", "minimal", "low", "medium", "high"]
+    "levels": ["off", "low", "medium", "high"]
   }
 }
 ```
@@ -901,6 +901,7 @@ Events are streamed to stdout as JSON lines during agent operation. Events do no
 | `agent_start` | Agent begins processing |
 | `agent_end` | One low-level agent run completes (may still be followed by retry, compaction, or queued continuations); carries `willRetry` and a message count, not the messages |
 | `agent_settled` | Agent run is fully settled; no automatic retry, compaction retry, or queued continuation remains. Carries `failure` when the run produced no usable answer |
+| `task_stop` | A runtime guard stopped new task work; carries the guard reason and an optional persistence error |
 | `turn_start` | New turn begins |
 | `turn_end` | Turn completes; carries the message role and a tool-result count, not the messages |
 | `message_start` | Message begins |
@@ -928,6 +929,11 @@ Emitted when the agent begins processing a prompt.
 ```json
 {"type": "agent_start"}
 ```
+
+Images in tool results (and, once recorded, in prompts) arrive as attachment references, not base64:
+`{"type":"image","mimeType":"image/png","attachment":{"id":"sha256:…","bytes":1234,"occurrence":"…"}}`. The bytes
+are under the session's agent directory (see [Image Attachments](session-format.md#image-attachments)). Images a
+client sends in `prompt`, `steer` and `follow_up` stay inline base64.
 
 ### agent_end
 
@@ -962,6 +968,19 @@ Emitted after the full session-level run settles. At this point Step will not co
 
 A run that produced no usable answer carries `failure` here. It is not reported by rewriting the assistant message: an incomplete turn keeps the provider's own `stopReason`, and a client that inferred success from the transcript would be wrong. Provider errors and cancellations keep using `stopReason`.
 
+`failure` has one of two shapes:
+
+```typescript
+type AgentRunFailure =
+  | { kind: "incomplete_turn"; reason: "no_visible_output" | "missing_tool_call" | "truncated_without_output"; message: string }
+  | { kind: "guard_stop"; reason: GuardStopReason; message: string };
+
+type GuardStopReason =
+  | "single_turn_loop"
+  | "repeated_reasoning_no_progress"
+  | "repeated_tool_calls";
+```
+
 ```json
 {"type": "agent_settled"}
 ```
@@ -976,6 +995,33 @@ A run that produced no usable answer carries `failure` here. It is not reported 
   }
 }
 ```
+
+A guard stop uses the same boundary even when the assistant produced text:
+
+```json
+{
+  "type": "agent_settled",
+  "failure": {
+    "kind": "guard_stop",
+    "reason": "single_turn_loop",
+    "message": "The task was stopped because the assistant repeated one turn without making progress."
+  }
+}
+```
+
+Wait for `agent_settled` and inspect `failure`; neither `agent_end` nor the assistant message's `stopReason` is the run's success verdict.
+
+### task_stop
+
+Emitted when a runtime guard latches a task stop. This is a durable fact, not a live frame, so clients receive it without `--include-live-events`.
+
+```json
+{"type": "task_stop", "reason": "single_turn_loop"}
+```
+
+`reason` is one of the `GuardStopReason` values above. If the stop could not be written to the session branch, the event additionally carries `persistenceError`; the in-memory latch still stops new work.
+
+Stop does not abort the active task stream or tools, but it cancels independent CLM/compaction maintenance requests. It blocks subsequent tools, turns, provider retries, length recovery, automatic compaction recovery, incomplete-turn recovery, Goal continuation, cron delivery, background wake-ups, and model-error auto-resume. A real user `prompt` clears the stop before that prompt runs. `/goal resume` also calls `resumeTask` before reactivating a resumable goal. Extension-generated continuations do not clear it. The stop and resume markers are described in [Session Format](session-format.md#task-stop-markers).
 
 ### turn_start / turn_end
 
@@ -1620,6 +1666,7 @@ Created by the `bash` RPC command (not by LLM tool calls):
 ```python
 import subprocess
 import json
+import sys
 
 proc = subprocess.Popen(
     ["step", "--mode", "rpc", "--include-live-events", "--no-session"],
@@ -1646,7 +1693,11 @@ for event in read_events():
         if delta.get("type") == "text_delta":
             print(delta["delta"], end="", flush=True)
     
-    if event.get("type") == "agent_end":
+    if event.get("type") == "agent_settled":
+        failure = event.get("failure")
+        if failure:
+            print(failure["message"], file=sys.stderr)
+            raise SystemExit(1)
         print()
         break
 ```

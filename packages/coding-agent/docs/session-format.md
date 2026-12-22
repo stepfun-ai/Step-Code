@@ -2,6 +2,13 @@
 
 Sessions are stored as JSONL (JSON Lines) files. Each line is a JSON object with a `type` field. Session entries form a tree structure via `id`/`parentId` fields, enabling in-place branching without creating new files.
 
+Imported history may carry optional `imported` provenance on entries. It is
+excluded from native usage totals and source model selection; historical tools
+are projected as text evidence with explicit completed, failed or unknown
+outcomes for new requests. Imported compaction attachments use provenance-marked
+`custom_message` entries (`stepcode.imported-compaction-attachments`) so images
+and captions survive context projection without adding source user turns.
+
 ## File Location
 
 ```
@@ -9,6 +16,15 @@ Sessions are stored as JSONL (JSON Lines) files. Each line is a JSON object with
 ```
 
 Where `<path>` is the working directory with `/` replaced by `-`.
+
+The file is created with the first entry a reader would miss: the first user
+prompt, or the first assistant reply when a prompt is absent. Session settings
+(`model_change`, `thinking_level_change`, `active_tools_change`, custom entries)
+alone do not create it, and neither does a branch that only holds a tool result,
+a bash execution, a compaction or a branch summary — they are written with the
+first prompt or reply. A cancelled or interrupted turn therefore still has a
+transcript: the prompt, and an assistant message with `stopReason: "aborted"`
+carrying whatever had streamed.
 
 ## Deleting Sessions
 
@@ -32,13 +48,46 @@ an existing field must bump the version instead: an older build reads a session
 whose version is at or above its own without migrating it, so adding fields is
 the only change that stays compatible in both directions.
 
+## Unreadable Lines
+
+A session file is user-owned and may be truncated or corrupted. Loading skips every non-blank line that is not
+an entry: invalid JSON, a JSON value that is not an object with a string `type`, a `message` entry without a
+`message` object with a string `role`, message/custom-message `content` that is not a string or an array of
+objects, or a non-string `session_info.name` / `label.label` (`isStructurallyValidEntry` in
+`src/core/session-entry-shape.ts`). A line longer than 256 Mi characters is dropped up to its newline instead of
+buffered. Skipped lines are neither repaired nor removed; `SessionManager.getLoadDiagnostics().skippedLines`
+counts them. The session list summary and the session index apply the same check, so a skipped `message` line
+is never counted as a message.
+
+When a file with skipped lines also needs a version migration, the migration rewrite would drop them; the
+original file is first copied to `<file>.<epoch ms>.unreadable.bak` beside it.
+
+## Image Attachments
+
+Sessions created through the Step session API (`createStepSessionManager`, `openStepSession`, the factory, and
+everything that wraps managers with `wrapStepSessionManager`) keep image bytes out of the
+file. Each image is written once to `<agentDir>/attachments/v1/<aa>/<sha256>.<ext>` (decoded bytes, content
+addressed, atomic write) and its block keeps only `attachment` (see `ImageContent` above). Tool results are moved
+when the tool returns, prompt and custom-message images when they are recorded; in memory, the session, the agent
+state and later events hold the reference. A model request reads the bytes per request through the attachment
+resolver and drops them afterwards. Renderers that draw images (TUI, HTML export) read them
+back with `imageDataSync` / `imageData`.
+
+Files written before this change, or by a plain `SessionManager` without a store, keep inline `data`. A Step
+manager that opens such a file moves the inline images to the store in memory, naming each occurrence
+`<entry id>:<content index>` so every load names it the same way; the file itself is not rewritten. Inline
+images keep working everywhere.
+
+Compatibility: a build that predates attachments reads a newer file's image blocks without `data` and cannot send
+or draw those images. The text of such a session is unaffected.
+
 ## Source Files
 
-Source on GitHub ([step-harness](https://github.com/stepfun-ai/step-harness)):
-- [`packages/coding-agent/src/core/session-manager.ts`](https://github.com/stepfun-ai/step-harness/blob/main/packages/coding-agent/src/core/session-manager.ts) - Session entry types and SessionManager
-- [`packages/coding-agent/src/core/messages.ts`](https://github.com/stepfun-ai/step-harness/blob/main/packages/coding-agent/src/core/messages.ts) - Extended message types (BashExecutionMessage, CustomMessage, etc.)
-- [`packages/providers/src/types.ts`](https://github.com/stepfun-ai/step-harness/blob/main/packages/providers/src/types.ts) - Base message types (UserMessage, AssistantMessage, ToolResultMessage)
-- [`packages/agent/src/types.ts`](https://github.com/stepfun-ai/step-harness/blob/main/packages/agent/src/types.ts) - AgentMessage union type
+Source on GitHub ([step-harness](https://github.com/stepfun-ai/Step-Code)):
+- [`packages/coding-agent/src/core/session-manager.ts`](https://github.com/stepfun-ai/Step-Code/blob/main/packages/coding-agent/src/core/session-manager.ts) - Session entry types and SessionManager
+- [`packages/coding-agent/src/core/messages.ts`](https://github.com/stepfun-ai/Step-Code/blob/main/packages/coding-agent/src/core/messages.ts) - Extended message types (BashExecutionMessage, CustomMessage, etc.)
+- [`packages/providers/src/types.ts`](https://github.com/stepfun-ai/Step-Code/blob/main/packages/providers/src/types.ts) - Base message types (UserMessage, AssistantMessage, ToolResultMessage)
+- [`packages/agent/src/types.ts`](https://github.com/stepfun-ai/Step-Code/blob/main/packages/agent/src/types.ts) - AgentMessage union type
 
 `BashExecutionMessage` now lives in [`packages/agent-core/src/harness/messages.ts`](https://github.com/stepfun-ai/step-harness/blob/main/packages/agent-core/src/harness/messages.ts); the coding-agent module re-exports it.
 
@@ -47,6 +96,8 @@ For TypeScript definitions in your project, inspect `node_modules/@step-harness/
 ## Message Types
 
 Session entries contain `AgentMessage` objects. Understanding these types is essential for parsing sessions and writing extensions.
+
+A `custom_message` entry stores `customType`, `content`, `display` and `details`; the message a session projects from it also carries `entryId`, the entry's own id. That identity exists only in memory: it is how the live message, the rebuilt transcript and a request made from them are recognized as the same message. It is not written to the file, so it is absent when you construct a `CustomMessage` yourself.
 
 ### Content Blocks
 
@@ -60,8 +111,15 @@ interface TextContent {
 
 interface ImageContent {
   type: "image";
-  data: string;      // base64 encoded
+  data?: string;     // base64 encoded; absent when `attachment` names the bytes
   mimeType: string;  // e.g., "image/jpeg", "image/png"
+  attachment?: {
+    id: string;          // "sha256:<64 hex>", content address of the stored bytes
+    bytes: number;       // decoded size
+    occurrence: string;  // identity of this occurrence in history
+    width?: number;      // pixel size, when the header could be read
+    height?: number;
+  };
 }
 
 interface ThinkingContent {
@@ -227,6 +285,7 @@ interface CustomMessage {
   display: boolean;              // Show in TUI
   details?: any;                 // Extension-specific metadata
   timestamp: number;
+  entryId?: string;              // Runtime only: the entry this message was written as
 }
 
 interface BranchSummaryMessage {
@@ -241,6 +300,7 @@ interface CompactionSummaryMessage {
   summary: string;
   tokensBefore: number;
   timestamp: number;
+  transcriptPath?: string;       // Persisted session JSONL path, set dynamically when flushed to disk
 }
 ```
 
@@ -292,7 +352,18 @@ A session created by a child agent (a subagent lane or workflow agent, spawned w
 {"type":"session","version":3,"id":"subagent-uuid","timestamp":"2024-12-03T14:00:00.000Z","cwd":"/path/to/project","origin":"subagent","parentSessionId":"uuid"}
 ```
 
+The parent links forward to its children through structured tool-result details: each record in a `subagent` result's `details.results` carries the child's `sessionId`, and a `workflow` result (and its progress updates) carries `runId`, whose agents are the sessions `workflow-<runId>-<agentId>`. `readSessionBranch(path)` reads a child's current branch without writing to the file, so a host can show a transcript the child may still be appending to.
+
 New sessions carry `dateContext: "runtime"`. Their calendar date is sampled into request-local runtime-context snapshots instead of the cached system prompt. Sessions without this field retain the legacy system-prompt date, but still receive the current date through an appended v2 runtime-context snapshot that explicitly overrides the older prompt value. Legacy sessions may carry `systemPromptDate` to freeze that prompt date across rebuilds; when it is absent, the original session-header timestamp supplies the date. Export and fork operations preserve both fields, so upgrading does not rewrite an existing session's prompt prefix and forks inherit the source session's mode.
+
+Product configurations opt into this mode with `runtimeDateContext: true` and mount the
+runtime-context extension. For these hosts, new sessions have no date in the cached system prompt; crossing midnight
+updates the appended runtime snapshot without changing that prefix, including after a tool-catalog rebuild.
+The session-header flag alone does not remove the date for a generic SDK product that has not opted in.
+App sessions created before the App product opted in may already carry `dateContext: "runtime"` while their old
+system prompt still contained a date. Reopening those sessions with the corrected product removes that date once;
+the first request can miss the old cached prefix. The session file is not rewritten. Legacy sessions without the
+header flag keep their fixed date as described above.
 
 ```json
 {"type":"session","version":3,"id":"uuid","timestamp":"2026-12-07T06:00:00.000Z","cwd":"/path/to/project","dateContext":"runtime"}
@@ -368,6 +439,50 @@ Extension state persistence. Does NOT participate in LLM context.
 
 Use `customType` to identify your extension's entries on reload. Interactive mode can render custom entries via `pi.registerEntryRenderer(customType, renderer)`, but they still do not participate in LLM context.
 
+`step.image-offload` (`data: { version: 1, occurrences: string[] }`) records image occurrences taken out of model
+requests. When the images a request carries exceed the budget (`DEFAULT_IMAGE_OFFLOAD_BUDGET` in
+`src/core/image-offload.ts`: 50 images or 20 MiB), the oldest are recorded until the request is at half of it, and
+every later request on the branch sends each recorded occurrence as a text note naming its stored file (the model
+can `read_file` it, which is a new occurrence). The newest image is never chosen; inline images count but cannot be
+recorded. The transcript keeps every image.
+
+#### Task stop markers
+
+`AgentSession.stopTask(reason)` records a `step-task-stop` custom entry. `resumeTask()` records a `step-task-resume` entry before clearing the in-memory latch. Neither entry participates in LLM context.
+
+```json
+{"type":"custom","id":"j1k2l3m4","parentId":"i9j0k1l2","timestamp":"2024-12-03T14:26:00.000Z","customType":"step-task-stop","data":{"version":1,"reason":"single_turn_loop"}}
+{"type":"custom","id":"k2l3m4n5","parentId":"j1k2l3m4","timestamp":"2024-12-03T14:27:00.000Z","customType":"step-task-resume","data":{"version":1}}
+```
+
+The stop reason is `single_turn_loop`, `repeated_reasoning_no_progress`, or `repeated_tool_calls`. Stop is idempotent while latched. If persisting the stop marker fails, the current runtime remains stopped and the `task_stop` event reports `persistenceError`; reload retries the marker only while the active branch still contains its source leaf. If persisting the resume marker fails, the latch remains set.
+
+On construction, reload, and tree navigation, Step replays only the active branch from its root to its leaf. The latest valid marker wins, so switching to a stopped branch restores its stop and switching to a sibling resumed branch clears it. Invalid marker versions or reasons are ignored, the last valid state is retained, and the problem is reported as a `task_stop_restore` extension error.
+
+#### Prompt input and undo markers
+
+`/undo` needs the prompt as the user typed it (a skill prompt is recorded
+expanded) and a durable record of the branch cut. Both are custom entries and
+never enter model context:
+
+```json
+{"type":"custom","customType":"prompt-input","data":{"entryId":"a1b2c3","text":"/skill:demo fix it"}}
+{"type":"custom","customType":"prompt-undo","data":{"operationId":"…","entryId":"a1b2c3","scope":"files","text":"/skill:demo fix it","previousLeafId":"…","files":[{"path":"/w/a.txt","content":"before\n"}]}}
+{"type":"custom","customType":"prompt-undo-committed","data":{"operationId":"…"}}
+{"type":"custom","customType":"prompt-undo-acked","data":{"operationId":"…"}}
+```
+
+`prompt-input` is written after the user message it names is persisted, so
+`entryId` links the two. `prompt-undo` is the first entry after the branch cut;
+it carries the journal of every file the undo restores (final text, or
+`deleted: true`), so a process that dies before the commit marker is finished
+from the journal on the next undo or reopen. `prompt-undo-committed` says the
+files were written; `prompt-undo-acked` says a host put the text back. A
+committed undo without its ack is returned again instead of undoing a second
+turn.
+
+A real user message writes the resume marker at `message_start`, before new model work. `/goal resume` calls `resumeTask()` before reactivating the goal. Internal continuation messages do not resume the task. The markers persist the stopped state, not the run-level failure verdict; `agent_settled.failure` remains a live event.
+
 ### CustomMessageEntry
 
 Extension-injected messages that DO participate in LLM context.
@@ -386,6 +501,8 @@ Step uses a hidden `step-incomplete-turn-recovery` custom message when a normal 
 The recovery message carries `details.recoversEntryId`, the session entry of the turn it answers. A reader pairs the two by identity: a session also writes usage provenance, compaction, and session-state entries in between, so their positions never imply a pairing. A recovery message without it was written by an older build and should be read as an unpaired follow-up rather than guessed at.
 
 The run-level outcome is not a session entry. `agent_settled.failure` exists only in the live event stream, because a message the transcript already holds must not change after it is written: reload a session and the per-turn `incomplete` classification and its diagnostic are still there, but "did this run end without an answer" is reconstructed from the last turn. A recorder that needs the run's own verdict has to capture the event.
+
+`failure` is either `{ kind: "incomplete_turn", reason, message }` or `{ kind: "guard_stop", reason, message }`. A guard stop uses `single_turn_loop`, `repeated_reasoning_no_progress`, or `repeated_tool_calls` as its reason and can follow an assistant message that contains visible text. The message keeps the provider's `stopReason`; the preceding `task_stop` event and the settled `failure` carry the task-level decision.
 
 ### LabelEntry
 
@@ -508,6 +625,7 @@ Key methods for working with sessions programmatically.
 - `newSession(options?)` - Start a new session (options: `{ id?, parentSession?, origin?, parentSessionId? }`)
 - `setSessionFile(path)` - Switch to a different session file
 - `createBranchedSession(leafId)` - Extract branch to new session file
+- `getLoadDiagnostics()` - `{ skippedLines }` left out when the current file was loaded (see Unreadable Lines)
 
 ### Instance Methods - Appending (all return entry ID)
 - `appendMessage(message)` - Add message

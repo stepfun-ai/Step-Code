@@ -1,11 +1,11 @@
 # Development
 
-See [AGENTS.md](https://github.com/stepfun-ai/step-harness/blob/main/AGENTS.md) for additional guidelines.
+See [AGENTS.md](https://github.com/stepfun-ai/Step-Code/blob/main/AGENTS.md) for additional guidelines.
 
 ## Setup
 
 ```bash
-git clone https://github.com/stepfun-ai/step-harness
+git clone https://github.com/stepfun-ai/Step-Code
 cd step-harness
 npm install
 npm run build

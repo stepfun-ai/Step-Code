@@ -8,6 +8,7 @@ Step supports subscription-based providers via OAuth and API key providers via e
 - [API Keys](#api-keys)
 - [Auth File](#auth-file)
 - [Cloud Providers](#cloud-providers)
+- [Google AI Studio (Gemini)](#google-ai-studio-gemini)
 - [llama.cpp](#llamacpp)
 - [Custom Providers](#custom-providers)
 - [Resolution Order](#resolution-order)
@@ -98,7 +99,7 @@ step
 | Xiaomi MiMo Token Plan (Amsterdam) | `XIAOMI_TOKEN_PLAN_AMS_API_KEY` | `xiaomi-token-plan-ams` |
 | Xiaomi MiMo Token Plan (Singapore) | `XIAOMI_TOKEN_PLAN_SGP_API_KEY` | `xiaomi-token-plan-sgp` |
 
-Reference for environment variables and `auth.json` keys: [`const envMap`](https://github.com/stepfun-ai/step-harness/blob/main/packages/providers/src/env-api-keys.ts) in [`packages/providers/src/env-api-keys.ts`](https://github.com/stepfun-ai/step-harness/blob/main/packages/providers/src/env-api-keys.ts).
+Reference for environment variables and `auth.json` keys: [`const envMap`](https://github.com/stepfun-ai/Step-Code/blob/main/packages/providers/src/env-api-keys.ts) in [`packages/providers/src/env-api-keys.ts`](https://github.com/stepfun-ai/Step-Code/blob/main/packages/providers/src/env-api-keys.ts).
 
 #### Auth File
 
@@ -288,6 +289,30 @@ export GOOGLE_CLOUD_LOCATION=us-central1
 ```
 
 Or set `GOOGLE_APPLICATION_CREDENTIALS` to a service account key file.
+
+### Google AI Studio (Gemini)
+
+API-key access to Gemini and Gemma goes through the `google-generative-ai` protocol, which is a
+separate path from Vertex above: this one authenticates with a key, Vertex with Application Default
+Credentials. Set the key and pick a Gemini model:
+
+```bash
+export GEMINI_API_KEY=...            # or /login google
+step --provider google --model gemini-3.1-pro-preview
+```
+
+A bare base URL defaults to `/v1beta`, so `https://generativelanguage.googleapis.com` and
+`https://generativelanguage.googleapis.com/v1beta` name the same root. To use a model the catalog does
+not list — a Gemma release, or a gateway in front of Gemini — declare it in `models.json` with
+`"api": "google-generative-ai"`; see [Google AI Studio Example](models.md#google-ai-studio-example).
+
+Thinking is controlled by the model family, not by one setting: Gemini 3 and later and Gemma 4 take a
+discrete `thinkingLevel` (`minimal` through `high`), while Gemini 2.5 takes a token `thinkingBudget`.
+Declare a `thinkingLevelMap` with `xhigh` and `max` set to `null` for these models, because Gemini
+rejects both. The model settings page fills that in when you add a Google provider.
+
+Prompt caching is server-managed and reported back as `cacheRead` from the cached-token count; there
+is no cache-write knob, and no cache-retention setting has any effect on this protocol.
 
 ## llama.cpp
 

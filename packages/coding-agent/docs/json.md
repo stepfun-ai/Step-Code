@@ -9,7 +9,7 @@ Outputs all session events as JSON lines to stdout. Useful for integrating step 
 ## Event Types
 
 Wire events use `JsonAgentSessionEvent`. It matches
-[`AgentSessionEvent`](https://github.com/stepfun-ai/step-harness/blob/main/packages/coding-agent/src/core/agent-session.ts)
+[`AgentSessionEvent`](https://github.com/stepfun-ai/Step-Code/blob/main/packages/coding-agent/src/core/agent-session.ts)
 except that streaming message updates omit cumulative snapshots, oversized tool
 updates may omit arguments, and the two boundary events carry structure instead
 of the messages they close over:
@@ -39,13 +39,15 @@ type JsonAgentSessionEvent =
 `queue_update` emits the full pending steering and follow-up queues whenever they change. `model_queue` is a live frame (written only with `--include-live-events`): a model request waits in the model request queue (`{ queueId, queue: { state: "waiting", position? } }`), is admitted and about to run (`queue: { state: "ready" }`), then `queue: null` (with `closedReason` when the server closed its place) when it leaves the line. Text mode (`-p`) writes each change to stderr instead. `compaction_start` and `compaction_end` cover both manual and automatic compaction.
 
 Other events are the session loop's own
-[`AgentSessionEvent`](https://github.com/stepfun-ai/step-harness/blob/main/packages/coding-agent/src/core/agent-session.ts),
+[`AgentSessionEvent`](https://github.com/stepfun-ai/Step-Code/blob/main/packages/coding-agent/src/core/agent-session.ts),
 passed through unchanged except where the two sections below say otherwise:
 
 ```typescript
 type AgentEvent =
   | { type: "agent_start" }
   | { type: "agent_end"; messages: AgentMessage[]; willRetry: boolean }
+  | { type: "agent_settled"; failure?: AgentRunFailure }
+  | { type: "task_stop"; reason: GuardStopReason; persistenceError?: string }
   | { type: "turn_start" }
   | { type: "turn_end"; message: AgentMessage; toolResults: ToolResultMessage[] }
   | { type: "message_start"; message: AgentMessage }
@@ -88,6 +90,15 @@ is the record's answer to "did this run produce anything". That covers a repeate
 empty turn, and an empty turn that also overflowed the context window when
 compaction could not complete or is disabled.
 
+A guard stop uses the same settled boundary even when the assistant produced
+text. `task_stop` records `single_turn_loop`, `repeated_reasoning_no_progress`,
+or `repeated_tool_calls`, and `agent_settled.failure` carries
+`{ kind: "guard_stop", reason, message }`. The assistant message is not rewritten.
+Both events are durable facts and are written without `--include-live-events`.
+The stop survives reload and branch restoration through the session's
+[task stop markers](session-format.md#task-stop-markers); a real user message or
+`/goal resume` clears it.
+
 What the record still repeats, deliberately:
 
 - a **user** message is written on both `message_start` and `message_end` — that
@@ -119,15 +130,15 @@ for why the two are separated.
 
 ## Message Types
 
-Base messages from [`packages/providers/src/types.ts`](https://github.com/stepfun-ai/step-harness/blob/main/packages/providers/src/types.ts#L134):
+Base messages from [`packages/providers/src/types.ts`](https://github.com/stepfun-ai/Step-Code/blob/main/packages/providers/src/types.ts#L134):
 - `UserMessage` (line 134)
 - `AssistantMessage` (line 140)
 - `ToolResultMessage` (line 152)
 
-Canonical shell messages from [`packages/agent-core/src/harness/messages.ts`](../../agent-core/src/harness/messages.ts):
+Canonical shell messages from [`packages/agent-core/src/harness/messages.ts`](https://github.com/stepfun-ai/Step-Code/blob/main/packages/agent-core/src/harness/messages.ts):
 - `BashExecutionMessage`, including optional structured execution facts
 
-Product messages from [`packages/coding-agent/src/core/messages.ts`](../src/core/messages.ts):
+Product messages from [`packages/coding-agent/src/core/messages.ts`](https://github.com/stepfun-ai/Step-Code/blob/main/packages/coding-agent/src/core/messages.ts):
 - `CustomMessage`
 - `BranchSummaryMessage`
 - `CompactionSummaryMessage`
@@ -158,6 +169,11 @@ the latest cumulative provider-reported usage and may remain zero when a provide
 usage at completion. Use `contentIndex` and `delta` to assemble live text, thinking, or tool-call
 arguments if needed. A `toolcall_start` event also includes the constant-sized `id` and `toolName`
 fields. `message_end` contains the final authoritative message.
+
+Print mode uses the same settled failure for its exit status. A failed run,
+including a guard stop, returns exit code 1 and writes the failure message to
+stderr. In text mode it does not print the final assistant text after a settled
+failure; JSON mode keeps the event stream on stdout.
 
 ## Example
 

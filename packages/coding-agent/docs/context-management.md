@@ -288,10 +288,13 @@ are custom entries on the current branch. Resume, fork, and tree navigation only
 use a revision whose source history matches that branch. The known distinction
 between persisted failed provider responses and the live retry context is
 reconciled without skipping user messages, tool results, or successful responses.
-Custom-message persistence timestamps are normalized for source matching while
-their content and control metadata remain part of the identity. An incomplete
-turn stays in canonical history when it is recovered in place, so later edits
-and resume still use the same source history.
+Custom-message persistence timestamps are normalized for source matching. When
+both sides of a comparison carry the entry a custom message was written as
+(`entryId`), that identity decides the match; content and control metadata
+decide it only for messages without one, such as a message constructed by hand.
+Two blocks that say the same thing are therefore still two messages. An
+incomplete turn stays in canonical history when it is recovered in place, so
+later edits and resume still use the same source history.
 Malformed saved message bodies, source hashes, or source-index lists are ignored
 before activation, allowing recovery from a previous valid revision or canonical
 context.

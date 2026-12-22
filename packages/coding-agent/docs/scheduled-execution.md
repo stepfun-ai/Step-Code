@@ -26,8 +26,10 @@ Each `fire` delivery carries a fresh `runId`, also recorded as the job's
    `agent_settled` (full settlement, after retries and compaction recovery) or
    `session_shutdown`. The idle gate admits a job only when no run is active
    and no user input or decision is pending, so the message starts a new run.
-   If sending throws or the session is still idle afterwards (the message was
-   queued behind a decision), the scope is released at once.
+   A runtime task stop counts as a pending decision: due work stays deferred
+   rather than being fired into the stopped session. If sending throws or the
+   session is still idle afterwards (the message was queued behind a decision),
+   the scope is released at once.
 
 While the scope is held, `cron_create`, `cron_update` and `cron_delete` reject
 in that session. Input the user sends during the fired run joins that run and is
@@ -42,8 +44,8 @@ A host that admits saved tasks itself passes its own scope as
 enter or release it; the host owns both.
 
 1. Wait for session startup and admit the scheduled input only while idle, with
-   no pending user messages or user decisions. Do not apply this scope to a
-   user run already in progress.
+   no pending user messages or user decisions, and while `isTaskStopped()` is
+   false. Do not apply this scope to a user run already in progress.
 2. Call `scope.begin(session.sessionId, runId)` and retain its release function.
 3. Append `renderCronExecution(job, runId, discoveredSkills)` as the scheduled
    message, using the normal session execution path.
@@ -61,6 +63,11 @@ failure and retried. Cleanup is idempotent: an old release function cannot
 unlock a later execution. The scope is runtime authorization, not persisted
 session state; resuming history does not re-enter it merely because an old
 message contains the execution wrapper.
+
+A guard stop still releases an admitted execution's scope at settlement or
+cancellation. It does not authorize the next delivery: the session remains
+stopped, so due work waits until a real user message or `/goal resume` clears
+the task stop.
 
 ## Stable prefix, enforced writes
 
