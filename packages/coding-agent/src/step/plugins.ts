@@ -9,21 +9,34 @@
  */
 
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
+import { isDeepStrictEqual } from "node:util";
+import { childEnvironment } from "@step-harness/agent-core";
 import { BorderedLoader } from "../components/bordered-loader.ts";
-import type { ExtensionAPI, ExtensionCommandContext, ExtensionFactory } from "../core/extensions/types.ts";
+import type {
+	ExtensionAPI,
+	ExtensionCommandContext,
+	ExtensionContext,
+	ExtensionFactory,
+} from "../core/extensions/types.ts";
+import type { SourceInfo } from "../core/source-info.ts";
+import { execFileText } from "../utils/child-process.ts";
+import { gitRunEnv } from "../utils/git-env.ts";
+import { BUILTIN_CREATOR_FILES } from "./builtin-creator-skills.ts";
+import { readGlobalStepConfig } from "./config-toml.ts";
 import { resolveStepConfigDir } from "./environment.ts";
 import { resolveStepMcpEnvironment, STEP_LOGIN_SUPPLIED_ENV } from "./mcp-environment.ts";
 import { isPathContained } from "./path-containment.ts";
+import { isStepPluginEnabled } from "./plugin-state.ts";
+import { publishResourceDirectory, removePath } from "./resource-install.ts";
 import { ensureStepPageReady, stepPageInstallerUrl } from "./steppage-provision.ts";
+import { STEPPAGE_SITE_SKILL_MD } from "./steppage-site-skill.ts";
 import { resolveStepStorageRoot } from "./storage-root.ts";
 import { type StepTelemetryReporter, trackStepTelemetry } from "./telemetry.ts";
-
-const execFileAsync = promisify(execFile);
 
 export const STEP_PLUGIN_MANIFEST_FILE = "step.plugin.json";
 export const PLUGIN_MANIFEST_FILE_NAME = STEP_PLUGIN_MANIFEST_FILE;
@@ -36,22 +49,38 @@ export const MARKETPLACE_MANIFEST_RELATIVE_PATH = MARKETPLACE_MANIFEST_CANDIDATE
 export const BUILTIN_MARKETPLACE_NAME = "builtin";
 
 const BUILTIN_FINGERPRINT_FILE = ".stepcode-builtin-fingerprint";
-/** Records which built-in plugins have already been auto-installed, so a plugin
- * the user later uninstalls is not silently resurrected on the next launch. */
+/** Records which optional built-in plugins have already been auto-installed, so
+ * a plugin the user later uninstalls is not silently resurrected on the next launch.
+ * {@link ALWAYS_INSTALLED_BUILTIN_PLUGINS} is deliberately outside this marker. */
 const PREINSTALL_MARKER_FILE = ".stepcode-preinstalled";
+/**
+ * Written inside an installed built-in plugin: the fingerprint of the embedded
+ * files it holds and their paths. A build whose embedded files differ refreshes
+ * the copy (see `refreshInstalledBuiltinPlugin`); the paths let it remove a file
+ * an earlier build shipped and this one dropped.
+ */
+const BUILTIN_PLUGIN_MARKER_FILE = ".stepcode-builtin.json";
 /** Built-in plugins provisioned into a fresh install without an explicit
  * `/plugin install`, so StepPage deployment tools are available out of the box. */
-export const PREINSTALLED_BUILTIN_PLUGINS: readonly string[] = ["steppage"];
+export const PREINSTALLED_BUILTIN_PLUGINS: readonly string[] = ["steppage", "extension-creators"];
+/** Site publishing is a product feature, so its runtime plugin is mandatory. */
+export const ALWAYS_INSTALLED_BUILTIN_PLUGINS: readonly string[] = ["steppage"];
 const SAFE_NAME = /^[a-z0-9][a-z0-9._-]*$/iu;
 const MAX_MANIFEST_BYTES = 512 * 1024;
 
 /** The declarations shipped in the Step binary/source tree. */
 export const BUILTIN_MARKETPLACE_FILES: Readonly<Record<string, string>> = {
+	...BUILTIN_CREATOR_FILES,
 	".step-plugin/marketplace.json": JSON.stringify(
 		{
 			name: BUILTIN_MARKETPLACE_NAME,
 			description: "Plugins that ship inside the StepCode binary. Updated with the CLI itself, not fetched.",
 			plugins: [
+				{
+					name: "extension-creators",
+					description: "Built-in skills for creating plugins and skills in Step Code.",
+					source: "./extension-creators",
+				},
 				{
 					name: "playwright",
 					description: "Browser automation and end-to-end testing MCP server by Microsoft.",
@@ -85,7 +114,8 @@ export const BUILTIN_MARKETPLACE_FILES: Readonly<Record<string, string>> = {
 			name: "StepPage",
 			description:
 				"Deploy and manage static sites on StepFun's Page hosting product. Publishes a local directory or .zip, lists sites and versions, promotes or rolls back a release, and mints shareable preview links.",
-			version: "1.0.0",
+			version: "1.1.0",
+			skills: ["skills"],
 			mcpServers: {
 				steppage: { command: "steppage-mcp" },
 			},
@@ -97,6 +127,8 @@ export const BUILTIN_MARKETPLACE_FILES: Readonly<Record<string, string>> = {
 		},
 		null,
 	),
+	// The 站点 composer pick and prompt-triggered site work both run this skill.
+	"steppage/skills/steppage-site/SKILL.md": STEPPAGE_SITE_SKILL_MD,
 };
 
 export interface StepPluginProvision {
@@ -143,10 +175,12 @@ export interface StepPluginDiagnostics {
 
 export interface InstalledStepPlugin {
 	id: string;
+	enabled: boolean;
 	name: string;
 	version?: string;
 	description?: string;
 	rootPath: string;
+	provision?: StepPluginProvision;
 	source: "user" | "project";
 	mcpServers: string[];
 	warnings: string[];
@@ -512,22 +546,25 @@ export async function installMarketplacePlugin(
 	const target = path.resolve(pluginsDir, entry.name);
 	if (!isPathContained(pluginsDir, target) || path.basename(target) !== entry.name)
 		throw new Error(`'${entry.name}' is not an installed plugin name.`);
-	if (await pathExists(target))
-		throw new Error(`Plugin '${entry.name}' is already installed at ${target}. Remove it first.`);
 	if (!(await pathExists(entry.sourcePath)))
 		throw new Error(`Marketplace source for '${entry.name}' is missing at ${entry.sourcePath}.`);
-	await fs.mkdir(pluginsDir, { recursive: true, mode: 0o700 });
-	try {
-		await fs.cp(entry.sourcePath, target, {
-			recursive: true,
-			force: false,
-			errorOnExist: true,
-			verbatimSymlinks: true,
-		});
-	} catch (error) {
-		await fs.rm(target, { recursive: true, force: true }).catch(() => undefined);
-		throw new Error(`Could not install plugin '${entry.name}': ${describe(error)}`);
-	}
+	await publishResourceDirectory({
+		root: pluginsDir,
+		id: entry.name,
+		kind: "Plugin",
+		write: async (directory) => {
+			try {
+				await fs.cp(entry.sourcePath, directory, {
+					recursive: true,
+					force: false,
+					errorOnExist: true,
+					verbatimSymlinks: true,
+				});
+			} catch (error) {
+				throw new Error(`Could not install plugin '${entry.name}': ${describe(error)}`);
+			}
+		},
+	});
 	const warnings: string[] = [];
 	const ownManifest = await readStepPluginManifest(target);
 	if (ownManifest.errors.length === 0 && !ownManifest.manifest && !(await hasOwnPluginManifest(target))) {
@@ -551,6 +588,12 @@ export async function installMarketplacePlugin(
 			`Marketplace entry '${entry.name}' declares lspServers, which StepCode does not host; that contribution was not installed.`,
 		);
 	}
+	// A built-in install is this build's own copy: record it, so a later build with
+	// different embedded files refreshes it instead of leaving it behind.
+	if (entry.marketplace === BUILTIN_MARKETPLACE_NAME) {
+		const refreshed = await refreshInstalledBuiltinPlugin(pluginsDir, entry.name, { owned: true });
+		if (refreshed.warning) warnings.push(refreshed.warning);
+	}
 	if (
 		entry.marketplace === BUILTIN_MARKETPLACE_NAME &&
 		options.provision !== false &&
@@ -573,14 +616,17 @@ export function resolveProvisionInstallerUrl(env: NodeJS.ProcessEnv = process.en
 export function provisionInstallCommand(
 	provision: StepPluginProvision,
 	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
 ): string | undefined {
 	if (provision.installer !== "steppageInstaller") return undefined;
+	// The POSIX installer cannot set up Windows; Step installs the bundle itself there.
+	if (platform === "win32") return "step mcp prepare";
 	return `curl -fsSL ${shellQuote(resolveProvisionInstallerUrl(env))} | sh`;
 }
 
 /** Install the executable declared by a built-in plugin, when it is missing. */
 export async function provisionBuiltinPlugin(provision: StepPluginProvision): Promise<string | undefined> {
-	if (provision.command !== "steppage-mcp" || process.platform === "win32") {
+	if (provision.command !== "steppage-mcp") {
 		return undefined;
 	}
 	const install = provisionInstallCommand(provision);
@@ -603,7 +649,24 @@ export async function uninstallPlugin(pluginsDir: string, name: string): Promise
 		throw new Error(`'${name}' is not an installed plugin name.`);
 	const stat = await fs.lstat(target).catch(() => undefined);
 	if (!stat?.isDirectory()) throw new Error(`Plugin '${name}' is not installed in ${root}.`);
-	await fs.rm(target, { recursive: true, force: true });
+	if (
+		name.trim() === "steppage" &&
+		((await readBuiltinPluginMarker(target)) || (await isUnmarkedBuiltinCopy(target, name)))
+	)
+		throw new Error("StepPage is a built-in plugin and cannot be removed; disable it instead.");
+
+	// Some managed environments install a safe-delete shim that rejects one
+	// recursive removal above a file-count threshold. Rename the plugin out of
+	// the discovery root first, then remove files one at a time; a failed cleanup
+	// must not leave a half-plugin visible in the marketplace or management.
+	const staged = path.join(path.dirname(root), `.uninstall-${path.basename(target)}-${randomUUID()}`);
+	await fs.rename(target, staged);
+	try {
+		await removePath(staged);
+	} catch {
+		// The plugin is already gone from the discovery root. A hidden staging copy
+		// may remain if the environment refuses one of the individual deletions.
+	}
 	return { removedPath: target };
 }
 
@@ -642,7 +705,9 @@ export async function diagnoseStepPlugin(
 		}
 	}
 	if (mcpServers.length > 0) {
-		warnings.push(`MCP declarations saved for ${mcpServers.join(", ")}; the server starts after Step restarts.`);
+		warnings.push(
+			`MCP declarations saved for ${mcpServers.join(", ")}; running sessions start the server before their next request.`,
+		);
 	}
 	if (read.manifest.entry)
 		warnings.push("Executable plugin entries are recorded but not loaded by the Step marketplace facade.");
@@ -696,7 +761,6 @@ function provisionedServerEnvironments(manifest: StepPluginManifest): Array<Reco
 	});
 	return declared.length > 0 ? declared : [undefined];
 }
-
 /**
  * Resolve the skill and command directories contributed by installed plugins.
  *
@@ -711,10 +775,55 @@ function provisionedServerEnvironments(manifest: StepPluginManifest): Array<Reco
  * `commands/` directories are used when present. This mirrors how
  * `readPluginManifestAtPath` fills those fields in for Claude-style manifests.
  */
-const pluginSkillOwners = new WeakMap<object, Map<string, string>>();
+type PluginResourceKind = "skills" | "commands";
+interface PluginResourceLocation {
+	readonly declaredRoot: string;
+	readonly manifestPath: string;
+}
+interface PluginResourceOwner extends PluginResourceLocation {
+	readonly id: string;
+}
+const pluginResourceOwners = new WeakMap<object, Record<PluginResourceKind, Map<string, PluginResourceOwner>>>();
+
 export function getStepPluginSkillOwner(filePath: string, session: object): string | undefined {
-	for (const [root, owner] of pluginSkillOwners.get(session) ?? []) if (isPathContained(root, filePath)) return owner;
+	return getStepPluginResourceOwner(filePath, session, "skills");
+}
+
+export function getStepPluginCommandOwner(filePath: string, session: object): string | undefined {
+	return getStepPluginResourceOwner(filePath, session, "commands");
+}
+
+function getStepPluginResourceOwner(filePath: string, session: object, kind: PluginResourceKind): string | undefined {
+	for (const [root, owner] of pluginResourceOwners.get(session)?.[kind] ?? [])
+		if (isPathContained(root, filePath)) return owner.id;
 	return undefined;
+}
+
+/** Selector projection only: keep native name precedence and the loaded session unchanged. */
+export function filterEnabledStepPluginResources<T extends { name: string; filePath: string; sourceInfo: SourceInfo }>(
+	resources: readonly T[],
+	session: object,
+	kind: PluginResourceKind,
+): T[] {
+	const config = readGlobalStepConfig();
+	const seen = new Set<string>();
+	const enabled = new Map<string, boolean>();
+	const owners = [...(pluginResourceOwners.get(session)?.[kind].values() ?? [])];
+	return resources.filter((resource) => {
+		if (seen.has(resource.name)) return false;
+		seen.add(resource.name);
+		const source = resource.sourceInfo;
+		if (source.scope !== "temporary" || !source.source.startsWith("extension:")) return true;
+		// Canonical containment alone could claim a project winner reached through a plugin's symlink.
+		const owner = owners.find((candidate) => isPathContained(candidate.declaredRoot, source.path));
+		if (!owner) return true;
+		let available = enabled.get(owner.manifestPath);
+		if (available === undefined) {
+			available = isStepPluginEnabled(owner.id, config) && existsSync(owner.manifestPath);
+			enabled.set(owner.manifestPath, available);
+		}
+		return available;
+	});
 }
 
 export async function discoverStepPluginResourcePaths(input: {
@@ -722,8 +831,12 @@ export async function discoverStepPluginResourcePaths(input: {
 	projectDir?: string;
 	/** Project plugins are read only when the project is trusted, as MCP discovery does. */
 	projectTrusted?: boolean;
-	onSkillOwner?: (root: string, owner: string) => void;
+	onSkillOwner?: (root: string, owner: string, location: PluginResourceLocation) => void;
+	onPromptOwner?: (root: string, owner: string, location: PluginResourceLocation) => void;
+	/** Metadata-only hosts may list contributions from disabled plugins. */
+	includeDisabled?: boolean;
 }): Promise<{ skillPaths: string[]; promptPaths: string[]; warnings: string[] }> {
+	const config = readGlobalStepConfig();
 	const warnings: string[] = [];
 	const seenByKind = { skills: new Set<string>(), commands: new Set<string>() };
 	const collected = { skills: [] as string[], commands: [] as string[] };
@@ -740,6 +853,7 @@ export async function discoverStepPluginResourcePaths(input: {
 			const read = await readStepPluginManifest(pluginDir);
 			if (!read.manifest) continue;
 			const manifest = read.manifest;
+			if (!input.includeDisabled && !isStepPluginEnabled(manifest.id, config)) continue;
 			for (const key of ["skills", "commands"] as const) {
 				const declared = manifest[key];
 				// A declared empty array means "this plugin contributes none": honor
@@ -764,7 +878,11 @@ export async function discoverStepPluginResourcePaths(input: {
 					if (seenByKind[key].has(canonical)) continue;
 					seenByKind[key].add(canonical);
 					collected[key].push(canonical);
-					if (key === "skills") input.onSkillOwner?.(await fs.realpath(canonical), manifest.id);
+					// Both kinds name their owner: a skill load and a command run are each
+					// attributed to the plugin that contributed them.
+					const location = { declaredRoot: canonical, manifestPath: read.path };
+					if (key === "skills") input.onSkillOwner?.(await fs.realpath(canonical), manifest.id, location);
+					else input.onPromptOwner?.(await fs.realpath(canonical), manifest.id, location);
 				}
 			}
 		}
@@ -776,6 +894,7 @@ export async function listInstalledStepPlugins(
 	input: { userDir?: string; projectDir?: string } = {},
 ): Promise<{ plugins: InstalledStepPlugin[]; warnings: string[] }> {
 	const warnings: string[] = [];
+	const config = readGlobalStepConfig();
 	const byId = new Map<string, InstalledStepPlugin>();
 	const userDir = input.userDir ?? defaultStepPluginsDir();
 	const [userRoot, projectRoot] = await Promise.all([
@@ -799,10 +918,12 @@ export async function listInstalledStepPlugins(
 			const diagnostics = await diagnoseStepPlugin(pluginDir);
 			const plugin: InstalledStepPlugin = {
 				id: read.manifest.id,
+				enabled: isStepPluginEnabled(read.manifest.id, config),
 				name: read.manifest.name ?? read.manifest.id,
 				version: read.manifest.version,
 				description: read.manifest.description,
 				rootPath: pluginDir,
+				...(read.manifest.provision ? { provision: read.manifest.provision } : {}),
 				source: root.source,
 				mcpServers: diagnostics.mcpServers,
 				warnings: diagnostics.warnings,
@@ -869,63 +990,293 @@ export interface PreinstalledPlugin {
 export interface EnsureBuiltinPluginsResult {
 	/** Plugins whose manifest was copied into the plugin root during this call. */
 	installed: PreinstalledPlugin[];
+	/** Installed built-in plugins whose files were brought up to this build's copies during this call. */
+	refreshed: string[];
 	warnings: string[];
 }
+
+/** Calls in flight per plugin/marketplace root pair; concurrent callers share one pass. */
+const builtinPluginPasses = new Map<string, Promise<EnsureBuiltinPluginsResult>>();
 
 /**
  * Provision the built-in plugins listed in {@link PREINSTALLED_BUILTIN_PLUGINS}
  * into a fresh install so their MCP servers are discovered without an explicit
- * `/plugin install`. Idempotent and once-only per plugin: a marker file records
+ * `/plugin install`. Optional built-ins are once-only: a marker file records
  * every plugin already handled, so one the user later uninstalls is not silently
- * reinstalled on the next launch.
+ * reinstalled on the next launch. {@link ALWAYS_INSTALLED_BUILTIN_PLUGINS} is
+ * checked on every pass; it may be disabled but not removed.
  *
- * Only the declarative manifest is copied here (the executable is not
+ * Built-in plugins that are installed are then refreshed to this build's
+ * embedded files (see {@link refreshInstalledBuiltinPlugin}): a copy installed
+ * by an older build otherwise keeps that build's manifest forever and never
+ * sees a skill added later. An optional plugin that is not installed is never
+ * recreated; a mandatory plugin is restored when missing.
+ *
+ * Only declarative files and prompt resources are copied here (executables are not
  * provisioned) so startup stays fast. Executable readiness is checked separately
  * before connecting, including manifests already installed by older versions.
+ * The Host warmup, every session start and the installers call this at once;
+ * concurrent calls for the same roots share one pass.
  */
-export async function ensureBuiltinPluginsInstalled(
+export function ensureBuiltinPluginsInstalled(
 	input: { pluginsDir?: string; marketplacesDir?: string } = {},
 ): Promise<EnsureBuiltinPluginsResult> {
 	const pluginsDir = input.pluginsDir ?? defaultStepPluginsDir();
 	const marketplacesDir = input.marketplacesDir ?? defaultStepMarketplacesDir();
+	const key = `${pluginsDir}\0${marketplacesDir}`;
+	const running = builtinPluginPasses.get(key);
+	if (running) return running;
+	const pass = ensureBuiltinPluginsPass(pluginsDir, marketplacesDir).finally(() => {
+		if (builtinPluginPasses.get(key) === pass) builtinPluginPasses.delete(key);
+	});
+	builtinPluginPasses.set(key, pass);
+	return pass;
+}
+
+/** Calls in flight per plugin root; concurrent settings reads share one refresh pass. */
+const builtinRefreshPasses = new Map<string, Promise<{ refreshed: string[]; warnings: string[] }>>();
+
+/**
+ * Refresh built-in plugins that are already installed, without installing new
+ * ones. Concurrent callers for the same root share one pass, so a provenance
+ * read never sees a copy that is halfway through a refresh.
+ */
+export function refreshInstalledBuiltinPlugins(
+	input: { pluginsDir?: string } = {},
+): Promise<{ refreshed: string[]; warnings: string[] }> {
+	const pluginsDir = input.pluginsDir ?? defaultStepPluginsDir();
+	const running = builtinRefreshPasses.get(pluginsDir);
+	if (running) return running;
+	const pass = refreshBuiltinPluginsPass(pluginsDir).finally(() => {
+		if (builtinRefreshPasses.get(pluginsDir) === pass) builtinRefreshPasses.delete(pluginsDir);
+	});
+	builtinRefreshPasses.set(pluginsDir, pass);
+	return pass;
+}
+
+async function refreshBuiltinPluginsPass(pluginsDir: string): Promise<{ refreshed: string[]; warnings: string[] }> {
+	const refreshed: string[] = [];
+	const warnings: string[] = [];
+	for (const name of builtinPluginNames()) {
+		const result = await refreshInstalledBuiltinPlugin(pluginsDir, name);
+		if (result.refreshed) refreshed.push(name);
+		if (result.warning) warnings.push(result.warning);
+	}
+	return { refreshed, warnings };
+}
+
+async function ensureBuiltinPluginsPass(
+	pluginsDir: string,
+	marketplacesDir: string,
+): Promise<EnsureBuiltinPluginsResult> {
 	const markerPath = path.join(pluginsDir, PREINSTALL_MARKER_FILE);
 	const handled = await readPreinstallMarker(markerPath);
-	const pending = PREINSTALLED_BUILTIN_PLUGINS.filter((name) => !handled.has(name));
-	if (pending.length === 0) return { installed: [], warnings: [] };
-
+	const pending = [
+		...new Set([
+			...PREINSTALLED_BUILTIN_PLUGINS.filter((name) => !handled.has(name)),
+			...ALWAYS_INSTALLED_BUILTIN_PLUGINS,
+		]),
+	];
 	const warnings: string[] = [];
 	const installed: PreinstalledPlugin[] = [];
-	const builtin = await ensureBuiltinMarketplace({ marketplacesDir });
-	warnings.push(...builtin.warnings);
-	const [available, existing] = await Promise.all([
-		listMarketplacePlugins([marketplacesDir]),
-		listInstalledStepPlugins({ userDir: pluginsDir }),
-	]);
-	const installedIds = new Set(existing.plugins.map((plugin) => plugin.id));
+	if (pending.length > 0) {
+		const builtin = await ensureBuiltinMarketplace({ marketplacesDir });
+		warnings.push(...builtin.warnings);
+		const [available, existing] = await Promise.all([
+			listMarketplacePlugins([marketplacesDir]),
+			listInstalledStepPlugins({ userDir: pluginsDir }),
+		]);
+		const installedIds = new Set(existing.plugins.map((plugin) => plugin.id));
 
-	for (const name of pending) {
-		if (installedIds.has(name)) {
-			handled.add(name);
-			continue;
+		for (const name of pending) {
+			if (installedIds.has(name)) {
+				handled.add(name);
+				continue;
+			}
+			const entry = available.entries.find(
+				(candidate) => candidate.name === name && candidate.marketplace === BUILTIN_MARKETPLACE_NAME,
+			);
+			// Leave the plugin unmarked when the built-in source is not yet materialized
+			// so a later launch can retry rather than skip it forever.
+			if (!entry) continue;
+			try {
+				const result = await installMarketplacePlugin(entry, pluginsDir, { provision: false });
+				const manifest = await readStepPluginManifest(result.installedPath);
+				installed.push({ name, provision: manifest.manifest?.provision });
+				handled.add(name);
+			} catch (error) {
+				warnings.push(`Could not pre-install '${name}': ${describe(error)}`);
+			}
 		}
-		const entry = available.entries.find(
-			(candidate) => candidate.name === name && candidate.marketplace === BUILTIN_MARKETPLACE_NAME,
-		);
-		// Leave the plugin unmarked when the built-in source is not yet materialized
-		// so a later launch can retry rather than skip it forever.
-		if (!entry) continue;
-		try {
-			const result = await installMarketplacePlugin(entry, pluginsDir, { provision: false });
-			const manifest = await readStepPluginManifest(result.installedPath);
-			installed.push({ name, provision: manifest.manifest?.provision });
-			handled.add(name);
-		} catch (error) {
-			warnings.push(`Could not pre-install '${name}': ${describe(error)}`);
-		}
+
+		await writePreinstallMarker(markerPath, handled).catch(() => undefined);
 	}
+	const refreshed: string[] = [];
+	for (const name of builtinPluginNames()) {
+		// Just installed from this build's marketplace copy: already current.
+		if (installed.some((plugin) => plugin.name === name)) continue;
+		const result = await refreshInstalledBuiltinPlugin(pluginsDir, name);
+		if (result.refreshed) refreshed.push(name);
+		if (result.warning) warnings.push(result.warning);
+	}
+	return { installed, refreshed, warnings };
+}
 
-	await writePreinstallMarker(markerPath, handled).catch(() => undefined);
-	return { installed, warnings };
+/** The plugin names the embedded marketplace ships, from their manifests' paths. */
+function builtinPluginNames(): string[] {
+	return Object.keys(BUILTIN_MARKETPLACE_FILES)
+		.filter((relative) => relative.endsWith(`/${STEP_PLUGIN_MANIFEST_FILE}`))
+		.map((relative) => relative.slice(0, -`/${STEP_PLUGIN_MANIFEST_FILE}`.length))
+		.filter((name) => isSafeName(name) && !name.includes("/"))
+		.sort((left, right) => left.localeCompare(right));
+}
+
+/** One built-in plugin's embedded files, relative to its own root, in path order. */
+function builtinPluginFiles(name: string): Array<readonly [string, string]> {
+	const prefix = `${name}/`;
+	return Object.entries(BUILTIN_MARKETPLACE_FILES)
+		.filter(([relative]) => relative.startsWith(prefix))
+		.map(([relative, contents]) => [relative.slice(prefix.length), contents] as const)
+		.sort(([left], [right]) => left.localeCompare(right));
+}
+
+function fingerprintPluginFiles(files: ReadonlyArray<readonly [string, string]>): string {
+	const hash = createHash("sha256");
+	for (const [relative, contents] of files) {
+		hash.update(relative);
+		hash.update("\0");
+		hash.update(contents);
+		hash.update("\0");
+	}
+	return hash.digest("hex").slice(0, 24);
+}
+
+interface BuiltinPluginMarker {
+	readonly fingerprint: string;
+	readonly files: readonly string[];
+}
+
+async function readBuiltinPluginMarker(pluginDir: string): Promise<BuiltinPluginMarker | undefined> {
+	try {
+		const parsed = JSON.parse(await fs.readFile(path.join(pluginDir, BUILTIN_PLUGIN_MARKER_FILE), "utf8")) as unknown;
+		if (!isRecord(parsed) || typeof parsed.fingerprint !== "string" || !Array.isArray(parsed.files)) return undefined;
+		return {
+			fingerprint: parsed.fingerprint,
+			files: parsed.files.filter((file): file is string => typeof file === "string"),
+		};
+	} catch {
+		// Missing (an older build's copy, or a plugin that is not a built-in) or unreadable.
+		return undefined;
+	}
+}
+
+/**
+ * Whether a copy without a marker is an older build's built-in install: the
+ * same id and the same MCP and provisioning declarations as this build's
+ * manifest, and nothing beside the manifest (those builds copied only it).
+ * Anything else is a plugin of the user's that happens to share the name.
+ */
+async function isUnmarkedBuiltinCopy(pluginDir: string, name: string): Promise<boolean> {
+	// Only these plugins shipped before installed-copy markers existed. New
+	// built-ins must not claim a user's unmarked directory with the same id.
+	if (name !== "steppage" && name !== "playwright") return false;
+	const entries = await fs.readdir(pluginDir).catch(() => undefined);
+	if (!entries || entries.some((entry) => entry !== STEP_PLUGIN_MANIFEST_FILE && entry !== ".DS_Store")) return false;
+	const embeddedSource = BUILTIN_MARKETPLACE_FILES[`${name}/${STEP_PLUGIN_MANIFEST_FILE}`];
+	if (!embeddedSource) return false;
+	const installed = await readStepPluginManifest(pluginDir);
+	const embedded = parseStepPluginManifest(JSON.parse(embeddedSource) as unknown, name).manifest;
+	if (!installed.manifest || !embedded || installed.manifest.id !== name) return false;
+	return (
+		isDeepStrictEqual(installed.manifest.mcpServers, embedded.mcpServers) &&
+		isDeepStrictEqual(installed.manifest.provision, embedded.provision)
+	);
+}
+
+/** Replace a file through a sibling temporary, so a reader never sees half of it. */
+async function replaceFile(target: string, contents: string): Promise<void> {
+	const pending = `${target}.${process.pid}.${Date.now()}.tmp`;
+	try {
+		await fs.writeFile(pending, contents, "utf8");
+		await fs.rename(pending, target);
+	} finally {
+		await fs.rm(pending, { force: true }).catch(() => undefined);
+	}
+}
+
+/**
+ * Remove directories left empty under an installed copy. A build that drops a
+ * file leaves its directory behind; that scaffolding is not part of this
+ * build's tree, so a copy would otherwise keep looking user-modified. Bounded
+ * like the origin walk, so a pathological tree cannot stall a settings read.
+ */
+async function pruneEmptyDirectories(directory: string, depth = 0, budget = { entries: 0 }): Promise<void> {
+	if (depth > 8) return;
+	const entries = await fs.readdir(directory, { withFileTypes: true }).catch(() => undefined);
+	if (!entries) return;
+	for (const entry of entries) {
+		if (++budget.entries > 512) return;
+		if (!entry.isDirectory()) continue;
+		const child = path.join(directory, entry.name);
+		const info = await fs.lstat(child).catch(() => undefined);
+		if (!info?.isDirectory()) continue;
+		await pruneEmptyDirectories(child, depth + 1, budget);
+		// A directory still holding anything (a user's file, a nested directory) stays.
+		await fs.rmdir(child).catch(() => undefined);
+	}
+}
+
+/**
+ * Bring one installed built-in plugin to this build's embedded files.
+ *
+ * Only a copy that exists is touched: an uninstalled plugin stays uninstalled.
+ * Only a product-owned copy is touched: one this build or an earlier one marked
+ * (`owned` skips the check for a copy just installed from the built-in
+ * marketplace), or an unmarked copy that matches an older build's install (see
+ * {@link isUnmarkedBuiltinCopy}). A marker holding this build's fingerprint
+ * returns at once, so a launch costs one small read per built-in plugin.
+ */
+async function refreshInstalledBuiltinPlugin(
+	pluginsDir: string,
+	name: string,
+	options: { owned?: boolean } = {},
+): Promise<{ refreshed: boolean; warning?: string }> {
+	const files = builtinPluginFiles(name);
+	if (files.length === 0 || !isSafeName(name)) return { refreshed: false };
+	const target = path.join(pluginsDir, name);
+	const stat = await fs.lstat(target).catch(() => undefined);
+	if (!stat?.isDirectory()) return { refreshed: false };
+	const fingerprint = fingerprintPluginFiles(files);
+	const marker = await readBuiltinPluginMarker(target);
+	if (marker?.fingerprint === fingerprint) return { refreshed: false };
+	if (!options.owned && !marker && !(await isUnmarkedBuiltinCopy(target, name))) return { refreshed: false };
+	try {
+		for (const [relative, contents] of files) {
+			const resolved = path.resolve(target, relative);
+			if (!isPathContained(target, resolved)) throw new Error(`embedded file ${relative} escapes ${target}`);
+			await fs.mkdir(path.dirname(resolved), { recursive: true });
+			await replaceFile(resolved, contents);
+		}
+		// A file an earlier build shipped and this one no longer does.
+		for (const stale of marker?.files ?? []) {
+			if (files.some(([relative]) => relative === stale)) continue;
+			const resolved = path.resolve(target, stale);
+			if (!isPathContained(target, resolved) || resolved === target) continue;
+			// A path the user replaced with a directory or link is not ours to delete;
+			// leaving it keeps the copy user-modified instead of failing the refresh.
+			const info = await fs.lstat(resolved).catch(() => undefined);
+			if (info?.isFile()) await fs.rm(resolved, { force: true });
+		}
+		// Directories those files were the only content of are not part of this build's tree.
+		await pruneEmptyDirectories(target);
+		await replaceFile(
+			path.join(target, BUILTIN_PLUGIN_MARKER_FILE),
+			`${JSON.stringify({ fingerprint, files: files.map(([relative]) => relative) })}\n`,
+		);
+		return { refreshed: true };
+	} catch (error) {
+		return { refreshed: false, warning: `Could not refresh the built-in plugin '${name}': ${describe(error)}` };
+	}
 }
 
 async function readPreinstallMarker(markerPath: string): Promise<Set<string>> {
@@ -1056,7 +1407,7 @@ export async function addMarketplaceSource(input: {
 			await fs.cp(local, target, { recursive: true, errorOnExist: true, force: false });
 		} else {
 			report(`Cloning repository (timeout: 120s): ${cloneSource}`);
-			await cloneMarketplace(cloneSource!, target, report, input.signal);
+			await cloneMarketplace(cloneSource!, target, marketplacesDir, report, input.signal);
 		}
 	} catch (error) {
 		await fs.rm(target, { recursive: true, force: true }).catch(() => undefined);
@@ -1084,10 +1435,16 @@ export async function addMarketplaceSource(input: {
  * `--progress` is what makes git emit percentage updates to stderr when it is
  * not attached to a terminal; without it a large clone is silent until it
  * finishes, which is indistinguishable from a hang.
+ *
+ * git runs in `cwd` (the marketplaces folder, which exists by now) rather than
+ * the host's working directory: a long-lived host can outlive its own cwd
+ * (for example, if a temporary or build folder is recreated), and git's https
+ * helper then fails with "Unable to read current working directory".
  */
 async function cloneMarketplace(
 	cloneSource: string,
 	target: string,
+	cwd: string,
 	report: (message: string) => void,
 	signal?: AbortSignal,
 ): Promise<void> {
@@ -1095,7 +1452,7 @@ async function cloneMarketplace(
 		const child = execFile(
 			"git",
 			["clone", "--depth", "1", "--progress", "--", cloneSource, target],
-			{ timeout: 120_000, ...(signal ? { signal } : {}) },
+			{ cwd, timeout: 120_000, env: childEnvironment(gitRunEnv()), ...(signal ? { signal } : {}) },
 			(error) => (error ? reject(error) : resolve()),
 		);
 		let pending = "";
@@ -1156,7 +1513,14 @@ export async function updateMarketplaceSource(input: {
 		return { warnings: [`Marketplace '${name}' is a local checkout and cannot be updated automatically.`] };
 	}
 	try {
-		await execFileAsync("git", ["-C", target, "pull", "--ff-only", "--quiet"], { timeout: 120_000 });
+		// A marketplace is a checkout of a remote repository, not the folder the
+		// command happens to run in. `GIT_DIR` inherited from a hook would make this
+		// pull the wrong repository.
+		await execFileText("git", ["-C", target, "pull", "--ff-only", "--quiet"], {
+			cwd: target,
+			timeout: 120_000,
+			env: childEnvironment(gitRunEnv()),
+		});
 	} catch (error) {
 		return { warnings: [`Could not update marketplace '${name}': ${describe(error)}`] };
 	}
@@ -1189,28 +1553,76 @@ export function createStepPluginResourcesExtension(): ExtensionFactory {
 	let generation = 0;
 	return (pi: ExtensionAPI): void => {
 		pi.on("resources_discover", async (_event, ctx) => {
-			const projectDir = defaultStepPluginsDir(process.env, { cwd: ctx.cwd, project: true });
-			const attempt = ++generation,
-				owners = new Map<string, string>();
+			// Discovery outlives a session that is replaced while it runs (a fork, /new
+			// or reload disposes the runner). Its context getters throw once that
+			// happens, and a throw from the error path below would surface as an
+			// extension error — a toast on a session the user just branched. Read what
+			// this handler needs before the first await.
+			let cwd: string;
+			let projectTrusted: boolean;
+			let sessionManager: ExtensionContext["sessionManager"];
+			let notify: ((message: string, level?: "info" | "warning" | "error") => void) | undefined;
+			try {
+				cwd = ctx.cwd;
+				projectTrusted = ctx.isProjectTrusted();
+				sessionManager = ctx.sessionManager;
+				const ui = ctx.ui;
+				notify = ui?.notify?.bind(ui);
+			} catch (error) {
+				// The runner was replaced between `session_start` and here, so there is
+				// no session left to report into. Any other failure still reaches the
+				// user: a plugin whose resources went missing must not fail silently.
+				notifyUnusableContext(ctx, error);
+				return {};
+			}
+			const projectDir = defaultStepPluginsDir(process.env, { cwd, project: true });
+			const attempt = ++generation;
+			const owners = {
+				skills: new Map<string, PluginResourceOwner>(),
+				commands: new Map<string, PluginResourceOwner>(),
+			};
+			const recordOwner = (kind: PluginResourceKind, root: string, id: string, location: PluginResourceLocation) => {
+				// Loaders may retain the declared path or canonicalize it; both identify the same contribution.
+				const owner = { id, ...location };
+				for (const candidate of [root, location.declaredRoot])
+					if (!owners[kind].has(candidate)) owners[kind].set(candidate, owner);
+			};
 			try {
 				const discovered = await discoverStepPluginResourcePaths({
 					projectDir,
-					projectTrusted: ctx.isProjectTrusted(),
-					onSkillOwner: (root, owner) => owners.set(root, owner),
+					projectTrusted,
+					onSkillOwner: (root, owner, location) => recordOwner("skills", root, owner, location),
+					onPromptOwner: (root, owner, location) => recordOwner("commands", root, owner, location),
 					userDir: defaultStepPluginsDir(process.env),
 				});
-				if (attempt === generation && ctx.sessionManager) pluginSkillOwners.set(ctx.sessionManager, owners);
+				if (attempt === generation && sessionManager) pluginResourceOwners.set(sessionManager, owners);
 				// Surface a malformed declaration once, on the channel the loader
 				// already uses for resource diagnostics, rather than throwing: the
 				// rest of the plugins' resources must still load.
-				for (const warning of discovered.warnings) ctx.ui?.notify?.(warning, "warning");
+				for (const warning of discovered.warnings) notify?.(warning, "warning");
 				return { skillPaths: discovered.skillPaths, promptPaths: discovered.promptPaths };
 			} catch (error) {
-				ctx.ui?.notify?.(`Could not read plugin resources: ${describe(error)}`, "warning");
+				notify?.(`Could not read plugin resources: ${describe(error)}`, "warning");
 				return {};
 			}
 		});
 	};
+}
+
+/**
+ * Report that `resources_discover` could not read its own context.
+ *
+ * A runner replaced by a fork, `/new` or reload throws from every getter, so
+ * that case has no window to report into and stays silent. Any other failure
+ * left a live session without its plugin resources, which the user must hear
+ * about rather than losing silently.
+ */
+function notifyUnusableContext(ctx: ExtensionContext, error: unknown): void {
+	try {
+		ctx.ui?.notify?.(`Could not read plugin resources: ${describe(error)}`, "warning");
+	} catch {
+		// Stale context: the session that would have shown the warning is gone.
+	}
 }
 
 function reportPluginWarnings(say: PluginNotice, warnings: readonly string[]): void {
@@ -1305,7 +1717,7 @@ async function openInstalledPluginDetails(
 	}
 	try {
 		await uninstallPlugin(path.dirname(plugin.rootPath), plugin.id);
-		say(`Uninstalled '${plugin.name}'. Restart Step to unload it.`);
+		say(`Uninstalled '${plugin.name}'. Running sessions unload its MCP servers before their next request.`);
 	} catch (error) {
 		say(describe(error), "error");
 	}
@@ -1365,7 +1777,7 @@ async function openMarketplacePluginDetails(
 		say(
 			[
 				`Installed '${entry.name}' from ${entry.marketplace}.`,
-				"Restart Step to activate plugin contributions.",
+				"Its MCP servers connect before the next request; skills and commands load in new sessions.",
 				...result.warnings,
 			].join("\n"),
 			result.warnings.length > 0 ? "warning" : "info",
@@ -1495,6 +1907,20 @@ async function openMarketplaceSourceDetails(
 	}
 }
 
+/** Event-bus channel: one `/plugin install`, start to end (`PluginInstallEvent`). */
+export const STEP_PLUGIN_INSTALL_CHANNEL = "step:plugin-install";
+
+/** Payload of `STEP_PLUGIN_INSTALL_CHANNEL`; the producers map it to `extension_install_result`. */
+export interface PluginInstallEvent {
+	readonly operationId: string;
+	readonly plugin: string;
+	readonly phase: "start" | "end";
+	readonly result?: "success" | "failed";
+	readonly reasonCode?: string;
+	/** The session the command ran in, when one is known. */
+	readonly sessionId?: string;
+}
+
 /** Register `/plugin` on the Step command surface. */
 export function registerStepPluginCommand(pi: ExtensionAPI, options: StepPluginCommandOptions = {}): void {
 	pi.registerCommand("plugin", {
@@ -1580,11 +2006,28 @@ export function registerStepPluginCommand(pi: ExtensionAPI, options: StepPluginC
 							say(`No marketplace entry named ${wanted} is available locally.${alternatives}`, "warning");
 							return;
 						}
-						const installed = await installMarketplacePlugin(entry, pluginsDir);
+						const operationId = randomUUID();
+						const sessionId = ctx.sessionManager?.getSessionId?.();
+						const report = (event: Omit<PluginInstallEvent, "operationId" | "plugin" | "sessionId">): void =>
+							pi.events?.emit(STEP_PLUGIN_INSTALL_CHANNEL, {
+								operationId,
+								plugin: entry.name,
+								...(sessionId ? { sessionId } : {}),
+								...event,
+							} satisfies PluginInstallEvent);
+						report({ phase: "start" });
+						let installed: Awaited<ReturnType<typeof installMarketplacePlugin>>;
+						try {
+							installed = await installMarketplacePlugin(entry, pluginsDir);
+						} catch (error) {
+							report({ phase: "end", result: "failed", reasonCode: "install_failed" });
+							throw error;
+						}
+						report({ phase: "end", result: "success" });
 						say(
 							[
 								`Installed ${entry.name} from ${entry.marketplace} to ${installed.installedPath}.`,
-								"Restart Step to start the plugin's MCP server.",
+								"Its MCP servers connect before the next request.",
 								...installed.warnings,
 							].join("\n"),
 							installed.warnings.length > 0 ? "warning" : "info",
@@ -1603,7 +2046,9 @@ export function registerStepPluginCommand(pi: ExtensionAPI, options: StepPluginC
 							return;
 						}
 						const removed = await uninstallPlugin(pluginsDir, name);
-						say(`Removed ${removed.removedPath}. Restart Step to unload it.`);
+						say(
+							`Removed ${removed.removedPath}. Running sessions unload its MCP servers before their next request.`,
+						);
 						return;
 					}
 					case "marketplace": {
@@ -1747,7 +2192,11 @@ function deriveMarketplaceName(source: string): string | undefined {
 
 async function readGitOrigin(dir: string): Promise<string | null> {
 	try {
-		const result = await execFileAsync("git", ["-C", dir, "remote", "get-url", "origin"], { timeout: 10_000 });
+		const result = await execFileText("git", ["-C", dir, "remote", "get-url", "origin"], {
+			cwd: dir,
+			timeout: 10_000,
+			env: childEnvironment(gitRunEnv()),
+		});
 		return result.stdout.trim() || null;
 	} catch {
 		return null;

@@ -279,6 +279,111 @@ describe("Step settings manager decorator", () => {
 		expect(JSON.parse(readFileSync(fixture.paths.global, "utf8"))).toEqual({});
 	});
 
+	it("leaves all repeat guards enabled by default and disables only the configured route", () => {
+		const fixture = makeRoot();
+		fixture.paths.global = join(fixture.root, "config.toml");
+		writeFileSync(fixture.paths.global, "[tools]\nrepeat_call_guard = false\n");
+		const { manager } = makeManager(fixture);
+
+		expect(manager.getStepSettings()).toEqual({ repeatToolCallGuard: false });
+		expect(manager.getStepSettings().repeatReasoningGuard).toBeUndefined();
+		expect(manager.getStepSettings().repeatSingleTurnGuard).toBeUndefined();
+	});
+
+	it("reads the three repeat guards independently from flat and TOML aliases", () => {
+		const fixture = makeRoot();
+		fixture.paths.global = join(fixture.root, "config.toml");
+		writeFileSync(
+			fixture.paths.global,
+			[
+				"repeatToolCallGuard = false",
+				"repeatReasoningGuard = true",
+				"",
+				"[tools]",
+				"repeat_call_guard = true",
+				"repeat_reasoning_guard = false",
+				"repeat_single_turn_guard = false",
+				"",
+			].join("\n"),
+		);
+		const { manager } = makeManager(fixture);
+
+		expect(manager.getStepSettings()).toEqual({
+			repeatToolCallGuard: false,
+			repeatReasoningGuard: true,
+			repeatSingleTurnGuard: false,
+		});
+		manager.setStepSettings({ repeatReasoningGuard: true });
+		expect(readStepConfig(fixture.paths.global)).toEqual({
+			repeatToolCallGuard: false,
+			repeatReasoningGuard: true,
+			tools: { repeat_call_guard: true, repeat_single_turn_guard: false },
+		});
+	});
+
+	it("lets a project repeat-call opt-out override only that guard", () => {
+		const fixture = makeRoot();
+		writeFileSync(
+			fixture.paths.global,
+			JSON.stringify({
+				repeatToolCallGuard: true,
+				repeatReasoningGuard: true,
+				repeatSingleTurnGuard: true,
+			}),
+		);
+		writeFileSync(fixture.paths.project, JSON.stringify({ tools: { repeat_call_guard: false } }));
+		const { manager } = makeManager(fixture);
+
+		expect(manager.getStepSettings()).toEqual({
+			repeatToolCallGuard: false,
+			repeatReasoningGuard: true,
+			repeatSingleTurnGuard: true,
+		});
+		manager.setEffectiveStepSettings({ repeatReasoningGuard: false });
+		expect(JSON.parse(readFileSync(fixture.paths.global, "utf8"))).toEqual({
+			repeatToolCallGuard: true,
+			repeatReasoningGuard: false,
+			repeatSingleTurnGuard: true,
+		});
+		expect(JSON.parse(readFileSync(fixture.paths.project, "utf8"))).toEqual({
+			tools: { repeat_call_guard: false },
+		});
+	});
+
+	it("clears each nested repeat-guard alias without changing its siblings", () => {
+		const fixture = makeRoot();
+		writeFileSync(
+			fixture.paths.project,
+			JSON.stringify({
+				tools: {
+					repeat_call_guard: false,
+					repeat_reasoning_guard: false,
+					repeat_single_turn_guard: false,
+				},
+			}),
+		);
+		const { manager } = makeManager(fixture);
+
+		manager.setEffectiveStepSettings({ repeatReasoningGuard: true });
+		expect(JSON.parse(readFileSync(fixture.paths.project, "utf8"))).toEqual({
+			tools: { repeat_call_guard: false, repeat_single_turn_guard: false },
+			repeatReasoningGuard: true,
+		});
+		manager.setEffectiveStepSettings({ repeatSingleTurnGuard: undefined });
+		expect(JSON.parse(readFileSync(fixture.paths.project, "utf8"))).toEqual({
+			tools: { repeat_call_guard: false },
+			repeatReasoningGuard: true,
+		});
+	});
+
+	it.each(["repeatToolCallGuard", "repeatReasoningGuard", "repeatSingleTurnGuard"] as const)(
+		"rejects a non-boolean %s patch",
+		(key) => {
+			const { manager } = makeManager();
+			expect(() => manager.setStepSettings({ [key]: "false" } as never)).toThrow(key);
+		},
+	);
+
 	it("reads the [subagent] background settings and ignores invalid values", () => {
 		const fixture = makeRoot();
 		writeFileSync(

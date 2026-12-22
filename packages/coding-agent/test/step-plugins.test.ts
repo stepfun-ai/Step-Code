@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -9,6 +9,7 @@ import type { ExtensionAPI, ExtensionCommandContext, RegisteredCommand } from ".
 import { loadSkillsFromDir } from "../src/core/skills.ts";
 import {
 	addMarketplaceSource,
+	BUILTIN_MARKETPLACE_FILES,
 	BUILTIN_MARKETPLACE_NAME,
 	defaultStepMarketplacesDir,
 	defaultStepPluginsDir,
@@ -94,7 +95,7 @@ describe("Step plugin marketplace facade", () => {
 
 		const listed = await listMarketplacePlugins([marketplacesDir]);
 		expect(listed.warnings).toEqual([]);
-		expect(listed.entries.map((entry) => entry.name)).toEqual(["playwright", "steppage"]);
+		expect(listed.entries.map((entry) => entry.name)).toEqual(["extension-creators", "playwright", "steppage"]);
 		expect(listed.entries.every((entry) => entry.sourcePath.startsWith(result.path))).toBe(true);
 	});
 
@@ -115,7 +116,12 @@ describe("Step plugin marketplace facade", () => {
 		});
 
 		const listed = await listMarketplacePlugins([projectRoot, globalRoot]);
-		expect(listed.entries.map((entry) => entry.name)).toEqual(["playwright", "steppage", "plan-to-lark"]);
+		expect(listed.entries.map((entry) => entry.name)).toEqual([
+			"extension-creators",
+			"playwright",
+			"steppage",
+			"plan-to-lark",
+		]);
 		expect(listed.warnings).toEqual([]);
 	});
 
@@ -349,7 +355,7 @@ describe("Step plugin marketplace facade", () => {
 			id: "playwright",
 		});
 		expect(installed.diagnostics.mcpServers).toEqual(["playwright"]);
-		expect(installed.diagnostics.warnings.join(" ")).toContain("server starts after Step restarts");
+		expect(installed.diagnostics.warnings.join(" ")).toContain("start the server before their next request");
 
 		await expect(installMarketplacePlugin(entry!, pluginsDir)).rejects.toThrow("already installed");
 		await expect(diagnoseStepPlugin(installed.installedPath)).resolves.toMatchObject({
@@ -357,7 +363,7 @@ describe("Step plugin marketplace facade", () => {
 		});
 	});
 
-	test("pre-installs the built-in StepPage plugin once and respects a later uninstall", async () => {
+	test("pre-installs the built-in plugins once and restores mandatory StepPage after removal", async () => {
 		const root = await mkdtemp(join(tmpdir(), "step-plugins-preinstall-"));
 		roots.push(root);
 		const marketplacesDir = join(root, "marketplaces");
@@ -366,7 +372,7 @@ describe("Step plugin marketplace facade", () => {
 		// A fresh install copies the StepPage manifest without provisioning the
 		// executable and reports its provision descriptor for background install.
 		const first = await ensureBuiltinPluginsInstalled({ pluginsDir, marketplacesDir });
-		expect(first.installed.map((plugin) => plugin.name)).toEqual(["steppage"]);
+		expect(first.installed.map((plugin) => plugin.name)).toEqual(["steppage", "extension-creators"]);
 		expect(first.installed[0]?.provision).toMatchObject({ command: "steppage-mcp" });
 		expect(JSON.parse(await readFile(join(pluginsDir, "steppage", "step.plugin.json"), "utf8"))).toMatchObject({
 			id: "steppage",
@@ -374,16 +380,142 @@ describe("Step plugin marketplace facade", () => {
 		const listed = await listInstalledStepPlugins({ userDir: pluginsDir });
 		expect(listed.plugins.map((plugin) => plugin.id)).toContain("steppage");
 
-		// A second launch is a no-op: the marker records the plugin as handled.
+		// A second launch is a no-op: both plugins are already present.
 		const second = await ensureBuiltinPluginsInstalled({ pluginsDir, marketplacesDir });
 		expect(second.installed).toEqual([]);
 
-		// Once the user uninstalls it, a later launch must not resurrect it.
-		await uninstallPlugin(pluginsDir, "steppage");
+		// StepPage is a product runtime dependency: removing its directory is repaired,
+		// while the generic uninstall API refuses to remove it.
+		await expect(uninstallPlugin(pluginsDir, "steppage")).rejects.toThrow("cannot be removed");
+		await rm(join(pluginsDir, "steppage"), { recursive: true, force: true });
 		const third = await ensureBuiltinPluginsInstalled({ pluginsDir, marketplacesDir });
-		expect(third.installed).toEqual([]);
-		const afterUninstall = await listInstalledStepPlugins({ userDir: pluginsDir });
-		expect(afterUninstall.plugins.map((plugin) => plugin.id)).not.toContain("steppage");
+		expect(third.installed.map((plugin) => plugin.name)).toEqual(["steppage"]);
+		const afterRemoval = await listInstalledStepPlugins({ userDir: pluginsDir });
+		expect(afterRemoval.plugins.map((plugin) => plugin.id)).toContain("steppage");
+	});
+
+	test("ships the built-in declarations the repository holds, byte for byte", async () => {
+		// `plugins/` is the reviewed source; the binary carries BUILTIN_MARKETPLACE_FILES.
+		const repositoryPlugins = join(import.meta.dirname, "..", "..", "..", "plugins");
+		const physical = new Map<string, string>();
+		const walk = async (directory: string, prefix: string): Promise<void> => {
+			for (const entry of await readdir(directory, { withFileTypes: true })) {
+				const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+				if (entry.isDirectory()) await walk(join(directory, entry.name), relative);
+				else if (relative !== "AGENTS.md")
+					physical.set(relative, await readFile(join(directory, entry.name), "utf8"));
+			}
+		};
+		await walk(repositoryPlugins, "");
+		expect([...physical.keys()].sort()).toEqual(Object.keys(BUILTIN_MARKETPLACE_FILES).sort());
+		for (const [relative, contents] of physical) {
+			const embedded = BUILTIN_MARKETPLACE_FILES[relative];
+			// JSON is compared by value: the physical copy is pretty-printed, the embedded one compact.
+			if (relative.endsWith(".json")) expect(JSON.parse(embedded ?? "null"), relative).toEqual(JSON.parse(contents));
+			// A Markdown file is embedded as a template literal (src/step/steppage-site-skill.ts):
+			// copy the file into it, escaping backslashes, backticks and `${`.
+			else expect(embedded, `${relative} differs from its embedded copy in src/step`).toBe(contents);
+		}
+	});
+
+	test("uninstalls a large plugin without one recursive bulk delete", async () => {
+		const root = await mkdtemp(join(tmpdir(), "step-plugins-uninstall-large-"));
+		roots.push(root);
+		const pluginsDir = join(root, "plugins");
+		const plugin = join(pluginsDir, "large-plugin");
+		await mkdir(join(plugin, "skills"), { recursive: true });
+		await writeFile(join(plugin, "step.plugin.json"), '{"id":"large-plugin"}');
+		for (let index = 0; index < 60; index++) {
+			await writeFile(join(plugin, "skills", `file-${index}.txt`), "fixture");
+		}
+
+		await uninstallPlugin(pluginsDir, "large-plugin");
+
+		await expect(readdir(pluginsDir)).resolves.not.toContain("large-plugin");
+		expect((await readdir(root)).some((name) => name.startsWith(".uninstall-large-plugin-"))).toBe(false);
+	});
+
+	test("pre-installs StepPage with its site skill for the resource loader", async () => {
+		const root = await mkdtemp(join(await realpath(tmpdir()), "step-plugins-site-skill-"));
+		roots.push(root);
+		const pluginsDir = join(root, "plugins");
+		await ensureBuiltinPluginsInstalled({ pluginsDir, marketplacesDir: join(root, "marketplaces") });
+
+		const discovered = await discoverStepPluginResourcePaths({ userDir: pluginsDir });
+		expect(discovered.skillPaths).toEqual([
+			join(pluginsDir, "extension-creators", "skills"),
+			join(pluginsDir, "steppage", "skills"),
+		]);
+		const loaded = loadSkillsFromDir({ dir: join(pluginsDir, "steppage", "skills"), source: "plugin" });
+		expect(loaded.diagnostics).toEqual([]);
+		expect(loaded.skills.map((skill) => skill.name)).toEqual(["steppage-site"]);
+		expect(loaded.skills[0]?.description).toContain("StepPage");
+	});
+
+	test("refreshes an older build's StepPage copy and restores it when removed", async () => {
+		const root = await mkdtemp(join(tmpdir(), "step-plugins-refresh-"));
+		roots.push(root);
+		const pluginsDir = join(root, "plugins");
+		const marketplacesDir = join(root, "marketplaces");
+		const plugin = join(pluginsDir, "steppage");
+		// What 1.0.0 builds installed: the compact manifest alone, already marked as handled.
+		const legacy = JSON.parse(BUILTIN_MARKETPLACE_FILES["steppage/step.plugin.json"]!) as Record<string, unknown>;
+		await mkdir(plugin, { recursive: true });
+		await writeFile(
+			join(plugin, "step.plugin.json"),
+			JSON.stringify({ ...legacy, version: "1.0.0", skills: undefined }),
+		);
+		await writeFile(join(pluginsDir, ".stepcode-preinstalled"), '["steppage"]\n');
+
+		const first = await ensureBuiltinPluginsInstalled({ pluginsDir, marketplacesDir });
+		expect(first.installed.map((plugin) => plugin.name)).toEqual(["extension-creators"]);
+		expect(first.refreshed).toEqual(["steppage"]);
+		expect(await readFile(join(plugin, "skills", "steppage-site", "SKILL.md"), "utf8")).toBe(
+			BUILTIN_MARKETPLACE_FILES["steppage/skills/steppage-site/SKILL.md"],
+		);
+		expect(JSON.parse(await readFile(join(plugin, "step.plugin.json"), "utf8"))).toMatchObject({
+			version: "1.1.0",
+			skills: ["skills"],
+		});
+
+		// The marker makes the next launch a no-op.
+		const second = await ensureBuiltinPluginsInstalled({ pluginsDir, marketplacesDir });
+		expect(second.refreshed).toEqual([]);
+
+		await rm(plugin, { recursive: true, force: true });
+		const third = await ensureBuiltinPluginsInstalled({ pluginsDir, marketplacesDir });
+		expect(third.installed.map((entry) => entry.name)).toEqual(["steppage"]);
+		expect(third.refreshed).toEqual([]);
+		await expect(readFile(join(plugin, "step.plugin.json"), "utf8")).resolves.toContain('"id":"steppage"');
+	});
+
+	test("leaves a user's own plugin that shares a built-in name alone", async () => {
+		const root = await mkdtemp(join(tmpdir(), "step-plugins-refresh-foreign-"));
+		roots.push(root);
+		const pluginsDir = join(root, "plugins");
+		const plugin = join(pluginsDir, "steppage");
+		const own = JSON.stringify({ id: "steppage", mcpServers: { steppage: { command: "my-steppage" } } });
+		await mkdir(plugin, { recursive: true });
+		await writeFile(join(plugin, "step.plugin.json"), own);
+		await writeFile(join(pluginsDir, ".stepcode-preinstalled"), '["steppage"]\n');
+
+		const result = await ensureBuiltinPluginsInstalled({ pluginsDir, marketplacesDir: join(root, "marketplaces") });
+		expect(result.refreshed).toEqual([]);
+		expect(await readFile(join(plugin, "step.plugin.json"), "utf8")).toBe(own);
+		await expect(readdir(plugin)).resolves.toEqual(["step.plugin.json"]);
+	});
+
+	test("concurrent startup callers share one pass", async () => {
+		const root = await mkdtemp(join(tmpdir(), "step-plugins-concurrent-"));
+		roots.push(root);
+		const input = { pluginsDir: join(root, "plugins"), marketplacesDir: join(root, "marketplaces") };
+		const [host, session] = await Promise.all([
+			ensureBuiltinPluginsInstalled(input),
+			ensureBuiltinPluginsInstalled(input),
+		]);
+		expect(host).toBe(session);
+		expect(host.warnings).toEqual([]);
+		expect(host.installed.map((plugin) => plugin.name)).toEqual(["steppage", "extension-creators"]);
 	});
 
 	test("treats a Step login credential as satisfying a provisioned environment requirement", async () => {
@@ -593,7 +725,12 @@ describe("Step plugin marketplace facade", () => {
 		const registerCommand = vi.fn((name: string, command: Omit<RegisteredCommand, "name" | "sourceInfo">) => {
 			commands.set(name, { ...command, name, sourceInfo: {} as RegisteredCommand["sourceInfo"] });
 		});
-		registerStepPluginCommand({ registerCommand } as unknown as ExtensionAPI);
+		const root = await mkdtemp(join(tmpdir(), "step-plugins-browse-"));
+		roots.push(root);
+		registerStepPluginCommand({ registerCommand } as unknown as ExtensionAPI, {
+			marketplacesDir: join(root, "marketplaces"),
+			pluginsDir: join(root, "plugins"),
+		});
 		expect(commands.has("plugin")).toBe(true);
 		const notify = vi.fn();
 		await commands.get("plugin")!.handler("browse", {

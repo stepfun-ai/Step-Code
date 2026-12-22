@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
+import { auth } from "@modelcontextprotocol/sdk/client/auth.js";
 import { afterEach, describe, expect, it } from "vitest";
 import {
 	buildOAuthClientMetadata,
@@ -69,7 +70,10 @@ describe("MCP OAuth callback", () => {
 	it("accepts the authorization code when the state matches", () => {
 		const target = sink();
 
-		expect(resolveOAuthCallback(callbackUrl("?code=abc&state=s"), "s", target).status).toBe(200);
+		expect(resolveOAuthCallback(callbackUrl("?code=abc&state=s"), "s", target)).toEqual({
+			status: 200,
+			body: "Authorization received. Return to Step Code to check the connection status.",
+		});
 		expect(target.calls).toEqual(["resolve:abc"]);
 	});
 });
@@ -78,6 +82,7 @@ describe("MCP OAuth client metadata", () => {
 	it("declares the configured scopes so registration requests them too", () => {
 		expect(buildOAuthClientMetadata("http://127.0.0.1:1/callback", { scopes: ["read", " ", "write"] })).toMatchObject(
 			{
+				client_name: "Step Code",
 				redirect_uris: ["http://127.0.0.1:1/callback"],
 				scope: "read write",
 				token_endpoint_auth_method: "none",
@@ -133,9 +138,61 @@ describe("MCP OAuth credential storage", () => {
 		}
 	});
 
+	it("the actual SDK refreshes stored tokens and preserves or rotates the refresh token", async () => {
+		const { env, configRoot } = makeEnv();
+		const url = "https://example.invalid/mcp";
+		const provider = createStoredMcpOAuthProvider("demo", url, env);
+		provider.saveClientInformation({ client_id: "fixture-client" });
+		provider.saveTokens({ access_token: "old-access", refresh_token: "refresh-one", token_type: "Bearer" });
+		const grants: string[] = [];
+		const fetcher: typeof fetch = async (input, init) => {
+			const path = new URL(String(input)).pathname;
+			if (path.startsWith("/.well-known/oauth-protected-resource"))
+				return Response.json({ resource: url, authorization_servers: ["https://example.invalid"] });
+			if (path === "/.well-known/oauth-authorization-server")
+				return Response.json({
+					issuer: "https://example.invalid",
+					authorization_endpoint: "https://example.invalid/authorize",
+					token_endpoint: "https://example.invalid/token",
+					response_types_supported: ["code"],
+					token_endpoint_auth_methods_supported: ["none"],
+				});
+			if (path !== "/token") throw new Error("Unexpected OAuth fixture request");
+			const form = new URLSearchParams(String(init?.body));
+			expect(form.get("grant_type")).toBe("refresh_token");
+			grants.push(form.get("refresh_token") ?? "");
+			return Response.json({
+				access_token: `access-${grants.length}`,
+				token_type: "Bearer",
+				...(grants.length === 2 ? { refresh_token: "refresh-two" } : {}),
+			});
+		};
+		for (let index = 0; index < 3; index++)
+			expect(await auth(provider, { serverUrl: url, fetchFn: fetcher })).toBe("AUTHORIZED");
+		expect(grants).toEqual(["refresh-one", "refresh-one", "refresh-two"]);
+		expect(
+			JSON.parse(readFileSync(join(configRoot, ".credentials.json"), "utf8"))[`demo|${url}`].tokens.refresh_token,
+		).toBe("refresh-two");
+	});
+
+	it("a closed provider cannot prepare a grant or overwrite credentials", () => {
+		const { env, configRoot } = makeEnv();
+		const controller = new AbortController();
+		const provider = createStoredMcpOAuthProvider("demo", "https://example.invalid/mcp", env, controller.signal);
+		provider.saveTokens({ access_token: "current", refresh_token: "refresh", token_type: "Bearer" });
+		const path = join(configRoot, ".credentials.json");
+		const before = readFileSync(path);
+		controller.abort(new Error("Connection closed"));
+		expect(() => provider.prepareTokenRequest()).toThrow("Connection closed");
+		expect(() => provider.saveClientInformation({ client_id: "late" })).toThrow("Connection closed");
+		expect(() => provider.saveTokens({ access_token: "late", token_type: "Bearer" })).toThrow("Connection closed");
+		expect(readFileSync(path)).toEqual(before);
+	});
+
 	it("stores credentials beside the config, not inside an injected agent directory", () => {
 		const { env, configRoot } = makeEnv();
 		const provider = createStoredMcpOAuthProvider("demo", "https://example.invalid/mcp", env);
+		expect(provider.clientMetadata.client_name).toBe("Step Code");
 
 		provider.saveTokens({ access_token: "token", token_type: "Bearer" });
 

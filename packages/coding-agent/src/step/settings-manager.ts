@@ -50,10 +50,20 @@ export interface StepSettings {
 	/** Enables the user feedback submission flow. Defaults to enabled. */
 	feedbackEnabled?: boolean;
 	/**
-	 * `[tools] repeat_call_guard`: notice a run that keeps issuing the same tool
-	 * call, and stop it once the repeat is unrecoverable. Defaults to enabled.
+	 * `[tools] repeat_call_guard`: notice repeated identical tool calls and outputs
+	 * across turns. Defaults to enabled.
 	 */
 	repeatToolCallGuard?: boolean;
+	/**
+	 * `[tools] repeat_reasoning_guard`: notice an unchanged exposed-thinking
+	 * fingerprint across turns. Defaults to enabled.
+	 */
+	repeatReasoningGuard?: boolean;
+	/**
+	 * `[tools] repeat_single_turn_guard`: notice repeated reasoning/text or tool
+	 * calls within one assistant response. Defaults to enabled.
+	 */
+	repeatSingleTurnGuard?: boolean;
 	/** `[subagent] background`: `false` runs `run_in_background` subagent calls in the foreground. */
 	subagentBackground?: boolean;
 	/** `[subagent] background_timeout_seconds`: default per-turn wall-clock limit of a background lane. */
@@ -265,10 +275,19 @@ function normalizeSettings(value: JsonObject, resetLegacy = true): StepSettings 
 			break;
 		}
 	}
-	const repeatToolCallGuard = [value.repeatToolCallGuard, asObject(value.tools)?.repeat_call_guard].find(
+	const tools = asObject(value.tools);
+	const repeatToolCallGuard = [value.repeatToolCallGuard, tools?.repeat_call_guard].find(
 		(candidate): candidate is boolean => typeof candidate === "boolean",
 	);
 	if (repeatToolCallGuard !== undefined) result.repeatToolCallGuard = repeatToolCallGuard;
+	const repeatReasoningGuard = [value.repeatReasoningGuard, tools?.repeat_reasoning_guard].find(
+		(candidate): candidate is boolean => typeof candidate === "boolean",
+	);
+	if (repeatReasoningGuard !== undefined) result.repeatReasoningGuard = repeatReasoningGuard;
+	const repeatSingleTurnGuard = [value.repeatSingleTurnGuard, tools?.repeat_single_turn_guard].find(
+		(candidate): candidate is boolean => typeof candidate === "boolean",
+	);
+	if (repeatSingleTurnGuard !== undefined) result.repeatSingleTurnGuard = repeatSingleTurnGuard;
 	const subagent = asObject(value.subagent);
 	const subagentBackground = [value.subagentBackground, subagent?.background].find(
 		(candidate): candidate is boolean => typeof candidate === "boolean",
@@ -320,6 +339,8 @@ export const STEP_SETTING_ALIASES: Record<keyof StepSettings, readonly string[]>
 	fullAccessAcknowledged: [],
 	feedbackEnabled: [],
 	repeatToolCallGuard: [],
+	repeatReasoningGuard: [],
+	repeatSingleTurnGuard: [],
 	subagentBackground: [],
 	subagentBackgroundTimeoutSeconds: [],
 	subagentMaxConcurrency: [],
@@ -353,6 +374,8 @@ export const STEP_SETTING_NESTED_ALIASES: Record<keyof StepSettings, readonly (r
 	],
 	feedbackEnabled: [["feedback", "enabled"]],
 	repeatToolCallGuard: [["tools", "repeat_call_guard"]],
+	repeatReasoningGuard: [["tools", "repeat_reasoning_guard"]],
+	repeatSingleTurnGuard: [["tools", "repeat_single_turn_guard"]],
 	subagentBackground: [["subagent", "background"]],
 	subagentBackgroundTimeoutSeconds: [["subagent", "background_timeout_seconds"]],
 	subagentMaxConcurrency: [["subagent", "max_concurrency"]],
@@ -406,6 +429,12 @@ function validatePatch(settings: Partial<StepSettings>): Partial<StepSettings> {
 	}
 	if (settings.repeatToolCallGuard !== undefined && typeof settings.repeatToolCallGuard !== "boolean") {
 		throw new Error(`Invalid Step repeatToolCallGuard setting: ${String(settings.repeatToolCallGuard)}`);
+	}
+	if (settings.repeatReasoningGuard !== undefined && typeof settings.repeatReasoningGuard !== "boolean") {
+		throw new Error(`Invalid Step repeatReasoningGuard setting: ${String(settings.repeatReasoningGuard)}`);
+	}
+	if (settings.repeatSingleTurnGuard !== undefined && typeof settings.repeatSingleTurnGuard !== "boolean") {
+		throw new Error(`Invalid Step repeatSingleTurnGuard setting: ${String(settings.repeatSingleTurnGuard)}`);
 	}
 	if (settings.subagentBackground !== undefined && typeof settings.subagentBackground !== "boolean") {
 		throw new Error(`Invalid Step subagentBackground setting: ${String(settings.subagentBackground)}`);
@@ -578,9 +607,15 @@ class StepSettingsStore {
 				if (value === undefined) delete next[rawKey];
 				else next[rawKey] = clone(value);
 			}
-			if (path.endsWith(".toml"))
-				writeStepConfig(path, { ...readStepConfig(path), ...next }, { editorDirective: scope === "global" });
-			else writeFileSync(path, `${JSON.stringify(next, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+			if (path.endsWith(".toml")) {
+				const currentToml = readStepConfig(path);
+				// `next` already contains every current field except `mcp_servers`,
+				// which the sidecar reader deliberately excludes. Preserve that table
+				// without merging the whole document back over removed setting aliases.
+				const document =
+					currentToml.mcp_servers === undefined ? next : { ...next, mcp_servers: currentToml.mcp_servers };
+				writeStepConfig(path, document, { editorDirective: scope === "global" });
+			} else writeFileSync(path, `${JSON.stringify(next, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
 			if (scope === "global") this.global = next;
 			else this.project = next;
 		} catch (error) {
