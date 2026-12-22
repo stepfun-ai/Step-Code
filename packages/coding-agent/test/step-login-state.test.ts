@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -10,6 +10,8 @@ import {
 	clearStepLoginState,
 	getStepLoginStatePath,
 	getStepLoginToken,
+	hasLiveStepLoginSession,
+	readStepLoginExpiredAt,
 	readStepLoginState,
 	type StepLoginState,
 	saveStepLoginState,
@@ -82,6 +84,34 @@ beforeEach(() => {
 afterEach(() => {
 	rmSync(dir, { recursive: true, force: true });
 	vi.unstubAllGlobals();
+});
+
+describe("hasLiveStepLoginSession", () => {
+	it("is false with no session and true for a stored one, without touching the network", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => {
+				throw new Error("must not fetch");
+			}),
+		);
+		expect(hasLiveStepLoginSession(env)).toBe(false);
+		await saveStepLoginState(stored(), env);
+		expect(hasLiveStepLoginSession(env)).toBe(true);
+	});
+
+	it("still counts a session whose access token expired: its refresh token can renew it", async () => {
+		await saveStepLoginState(stored({ accessExpiresAt: Math.floor(Date.now() / 1000) - 60 }), env);
+		expect(hasLiveStepLoginSession(env)).toBe(true);
+	});
+
+	it("is false once the refresh token is past its expiry, and for a retired session", async () => {
+		const nowSec = Math.floor(Date.now() / 1000);
+		// Past the expiry by more than the clock-skew allowance.
+		await saveStepLoginState(stored({ refreshExpiresAt: nowSec - 3 * 60 * 60 }), env);
+		expect(hasLiveStepLoginSession(env)).toBe(false);
+		writeFileSync(getStepLoginStatePath(env), JSON.stringify({ version: 1, expiredAt: nowSec }));
+		expect(hasLiveStepLoginSession(env)).toBe(false);
+	});
 });
 
 describe("step login state storage", () => {
@@ -213,7 +243,9 @@ describe("getStepLoginToken", () => {
 		});
 		await saveStepLoginState(state, env);
 		const fetchSpy = vi.fn(async (url: string | URL, init?: RequestInit) => {
-			expect(String(url)).toContain("/passport/proto.api.passport.v1.PassportService/RefreshToken");
+			expect(String(url)).toContain(
+				"/ucenter/passport/step.openapi.ucenter_passport_api.PassportService/RefreshToken",
+			);
 			const cookie = new Headers(init?.headers).get("cookie") ?? "";
 			expect(cookie).toContain("Oasis-Token=");
 			// The cookie carries both halves, joined the way passport joins them.
@@ -510,5 +542,78 @@ describe("getStepLoginToken", () => {
 		} finally {
 			release();
 		}
+	});
+});
+
+// Regression: after a host sat idle for ~48h the usage page said the
+// login had expired while the footer still showed the account signed in.
+describe("forced refresh and the expired marker", () => {
+	const anonymous = async () =>
+		ok({ accessToken: { raw: "anon", duration: 1800, mode: 1 }, refreshToken: { raw: refreshToken() } });
+
+	it("refreshes a token with time left when forced", async () => {
+		const state = stored();
+		await saveStepLoginState(state, env);
+		const fetchSpy = vi.fn(async () => ok(signedIn()));
+		const outcome = await getStepLoginToken({ env, fetch: fetchSpy as typeof fetch, forceRefresh: true });
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+		expect(outcome.status).toBe("ready");
+		if (outcome.status !== "ready") return;
+		expect(outcome.accessToken).not.toBe(state.accessToken);
+		expect(readStepLoginState(env)?.accessToken).toBe(outcome.accessToken);
+	});
+
+	it("never hands back the refused token when a forced refresh fails transiently", async () => {
+		await saveStepLoginState(stored(), env);
+		const outcome = await getStepLoginToken({
+			env,
+			fetch: (async () => new Response("", { status: 503 })) as typeof fetch,
+			forceRefresh: true,
+		});
+		expect(outcome.status).toBe("unavailable");
+		expect(readStepLoginState(env)).toBeDefined();
+	});
+
+	it("leaves an expired marker that reads as no session and reports expired", async () => {
+		await saveStepLoginState(stored(), env);
+		const outcome = await getStepLoginToken({ env, fetch: anonymous as typeof fetch, forceRefresh: true });
+		expect(outcome).toMatchObject({ status: "expired" });
+		expect(readStepLoginState(env)).toBeUndefined();
+		const marker = JSON.parse(readFileSync(getStepLoginStatePath(env), "utf8")) as Record<string, unknown>;
+		// No credential survives in the marker.
+		expect(Object.keys(marker).sort()).toEqual(["expiredAt", "version"]);
+		expect(readStepLoginExpiredAt(env)).toBeGreaterThan(0);
+		expect(statSync(getStepLoginStatePath(env)).mode & 0o777).toBe(0o600);
+		// Later lookups keep saying expired without asking the network.
+		const fetchSpy = vi.fn();
+		expect(await getStepLoginToken({ env, fetch: fetchSpy as typeof fetch })).toMatchObject({ status: "expired" });
+		expect(fetchSpy).not.toHaveBeenCalled();
+	});
+
+	it("leaves the marker when the refresh token ran out locally too", async () => {
+		await saveStepLoginState(stored({ refreshExpiresAt: Math.floor(Date.now() / 1000) - 2 * 60 * 60 }), env);
+		expect((await getStepLoginToken({ env })).status).toBe("expired");
+		expect(readStepLoginExpiredAt(env)).toBeGreaterThan(0);
+	});
+
+	it("is overwritten by a new sign-in and removed by a sign-out", async () => {
+		await saveStepLoginState(stored(), env);
+		await getStepLoginToken({ env, fetch: anonymous as typeof fetch, forceRefresh: true });
+		expect(readStepLoginExpiredAt(env)).toBeDefined();
+		await saveStepLoginState(stored(), env);
+		expect(readStepLoginExpiredAt(env)).toBeUndefined();
+		expect((await getStepLoginToken({ env })).status).toBe("ready");
+
+		await getStepLoginToken({ env, fetch: anonymous as typeof fetch, forceRefresh: true });
+		expect(await clearStepLoginState(env)).toBe(true);
+		expect(existsSync(getStepLoginStatePath(env))).toBe(false);
+		expect(await getStepLoginToken({ env })).toEqual({ status: "missing" });
+	});
+
+	it("an ordinary session file is not a marker", async () => {
+		await saveStepLoginState(stored(), env);
+		expect(readStepLoginExpiredAt(env)).toBeUndefined();
+		writeFileSync(getStepLoginStatePath(env), JSON.stringify({ ...stored(), expiredAt: 1 }), "utf8");
+		expect(readStepLoginExpiredAt(env)).toBeUndefined();
 	});
 });
