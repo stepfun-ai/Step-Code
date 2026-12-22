@@ -25,5 +25,5 @@ Inherits the [root rules](../AGENTS.md). This directory maintains repository-wid
 ## Validation and documentation
 
 - For documentation-only changes, check every added / modified link, source entry point, and command, then run `git diff --check`.
-- Run root `pnpm run check:public-boundary` after staging new files so the tracked-tree check includes them.
+- After staging new files, verify that added paths and content do not introduce private endpoints, credentials, or repository-only automation.
 - Use relevant module tests for examples involving executable code or protocols. Before submitting a PR, run repository checks required by [CONTRIBUTING.md](../CONTRIBUTING.md).

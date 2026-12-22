@@ -8,6 +8,7 @@ returns one of three outcomes:
 | --- | --- | --- | --- |
 | A built-in dangerous rule matched | Confirm each call | Run without confirmation | Deny |
 | Syntax or executable input could not be fully analyzed | Confirm each call, explaining the uncertainty | Run without confirmation | Deny |
+| A statically detected write lands outside the [writable roots](#workspace-write-boundary) | Confirm each call, naming the location | Run without confirmation | Ordinary unattended policy |
 | Analysis completed without a rule match | Ordinary tier/tool policy | Run without confirmation | Ordinary unattended policy |
 
 Full Access is the only tier that runs a detected dangerous command or an
@@ -17,6 +18,10 @@ as a detected dangerous command.
 `StepToolDecision.analysisIncomplete` distinguishes it from `hazardous`.
 Outside Full Access, neither outcome can use an automatic tool override or unattended `allow`.
 Explicit user approval applies only to that call.
+
+`clarify_user` only collects a user decision and is classified with non-mutating
+tools. Ask opens its question UI directly rather than first requesting permission
+to ask. Explicit `clarify_user: deny` or `confirm` overrides remain effective.
 
 Without an approval channel, a deny ends the run by default. The opt-in
 `nonInteractiveDenial: "continue"` (CLI `--non-interactive-denial continue`,
@@ -152,11 +157,22 @@ matched without case on Windows and conservatively on macOS, whose filesystems
 can resolve case variants to the same program. Other POSIX hosts preserve command
 name case. Arguments retain their original case on every platform.
 
+`destructive-git` is also a `shell` rule. It skips git global options before
+the subcommand (`-C <path>`, `-c <k=v>`, `--git-dir[=]`, `--work-tree[=]`,
+`--namespace[=]`, `--no-pager`, `-P`, `--bare`, ...), so `git -C repo push -f`
+and `sudo git -C repo push -f` match like `git push -f`. It matches `push` with
+`-f`/`-d` (also inside clusters such as `-uf`), `--force`, `--force-with-lease`,
+`--mirror`, `--delete`, or a refspec starting with `+` (forced) or `:` (delete);
+`reset --hard`; and `clean` with `-f`/`--force` (`-fdx`). A dynamic word before
+the subcommand leaves it unknown and is not reported. Text that only mentions
+git, such as `echo "git push -f"` or a remote `ssh host git push -f`, is data
+and no longer matches; the former raw-text rule matched it.
+
 `COMMAND_APPROVAL_RULES` contains typed, named rules:
 
 - `shell` predicates consume analyzed command names and argument values.
 - `pattern` rules retain the existing conservative raw-text matching for
-  filesystem/device, Git, and SQL hazards.
+  filesystem/device and SQL hazards.
 
 A rule ID identifies a known match. The Boolean `isDangerousCommand()` helper is
 a detection query, not an authorization API: callers making permission decisions
@@ -171,3 +187,67 @@ real-shell execution in an isolated environment. `step-shell-analysis.test.ts`
 covers grammar roles and parser boundaries; `step-command-policy-uncertainty.test.ts`
 covers confirmation and unattended denial. Tests must not equate an unexecuted
 branch with inert data or silently accept unresolved results as successful parsing.
+
+## Workspace write boundary
+
+Approve for Me lets a mutating call run without confirmation only while every
+write it is known to make stays inside the writable roots:
+
+- the workspace: the real path of the session working directory;
+- the git worktrees of the workspace's repository (the main worktree and each
+  `<common git dir>/worktrees/*/gitdir` entry, cached for 5 s per workspace)
+  and directories a host passes as `additionalWritableRoots` (no UI sets them);
+- `/tmp` and the OS temporary directory (`os.tmpdir()`, where subagent
+  worktrees live on macOS).
+
+A write outside them is confirmed (`action: "confirm"`, `hazardous: false`,
+`outsideWorkspace: [paths]`). The reason carries a line
+`Outside the workspace: <path>[, <path>…]` (`OUTSIDE_WORKSPACE_REASON_PREFIX`).
+Ask already confirms every mutating call; its confirmation carries the same line.
+Full Access skips the boundary together with the dangerous-command and
+incomplete-analysis gates. The check runs after those gates and before per-tool
+overrides, so an `allow` override does not widen it. Reads are never restricted.
+
+| Preset | Write outside the writable roots |
+| --- | --- |
+| Ask | Confirm, reason names the location |
+| Approve for Me | Confirm, reason names the location |
+| Full Access | Run without confirmation |
+| Without an approval channel | Ordinary unattended policy: denied by default, allowed by `nonInteractiveApproval: "allow"`, reported as a recoverable block with `nonInteractiveDenial: "continue"` |
+
+Containment uses physical paths: each existing path component is resolved
+through symlinks (dangling ones too) before `..` is applied, and a missing tail
+is appended to its nearest existing ancestor. A symlinked directory inside the
+workspace that points elsewhere therefore counts as elsewhere. The comparison is
+path-segment aware and case-sensitive, which fails closed on case-insensitive
+volumes.
+
+Write locations come from:
+
+- the `path` input of `write_file`, `edit_file`, `write`, and `edit`, including
+  the mutation half of a `then_run` call;
+- every file an `apply_patch` patch names, read from the patch text by the same
+  parser the tool executes with: an add, update or delete target and the
+  destination of a move. A patch that does not parse names nothing because the
+  tool refuses it before writing;
+- shell commands (`run_command`, `bash`, and `then_run`), resolved against
+  `run_command`'s `cwd` input or the session directory, literal `cd`/`pushd`
+  (scoped to subshells, pipelines, and substitutions; a conditional `cd` is
+  assumed to run), `env -C`/`sudo -D`, and a leading `~`:
+  - output redirections `>`, `>>`, `>|`, `&>`, `&>>`, `<>`, `N>`, `N>>`,
+    `>&file`; descriptor duplication (`2>&1`, `>&2`) and `/dev/null`,
+    `/dev/stdout`, `/dev/stderr`, `/dev/tty`, `/dev/fd/*` are not writes;
+  - path operands of `tee`, `cp`/`mv`/`install` (destination or `-t`), `ln`,
+    `touch`, `mkdir`, `rm`, `rmdir`, `chmod`/`chown`/`chgrp`, `truncate`,
+    `dd of=`, `sed -i`, `rsync` (local destination), `curl -o`/`--output`,
+    `wget -O`/`-P`, extracting `tar` (`-C` or the current directory), and
+    `unzip` (`-d` or the current directory), also behind wrappers and inside
+    `bash -c`.
+
+A dynamic target contributes its static directory prefix (`/etc/$X` and
+`/etc/*.conf` count as writes under `/etc`); a wholly dynamic target
+(`> "$LOG"`) or a relative target after an unknown `cd` is not reported.
+
+This is static inspection, not a sandbox. Variables, `eval` of computed text,
+script files, `python -c`, build tools, and any program not listed above can
+write anywhere without being seen. Use an OS-level sandbox when that matters.

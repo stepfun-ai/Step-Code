@@ -4,13 +4,20 @@ Select evidence for the behavior being changed, using existing suites and fixtur
 
 ## Selecting checks
 
-Run root `pnpm run check` for code changes. It includes formatting fixes, types, imports, dependency and layer checks, frozen entry points, public boundaries, and a browser bundle smoke; it does not run tests.
+Run root `pnpm run check` for code changes. It includes formatting fixes, types, imports, dependency and layer checks, frozen entry points, public boundaries, and a browser bundle smoke.
+
+The command runs two ordered phases: `check:source` (formatting, guards, and root types) and `check:browser-smoke`. It does not depend on pre-existing `dist/` files; run `pnpm run build:offline` when validating built package outputs or CLI compilation, and run `check:source` again after a build when validating build/check changes so source pollution cannot hide behind ordering.
+
+## Focused evidence
+
+The pre-commit hook runs `pnpm run check:staged` instead (`scripts/check-staged.mjs`, seconds): Biome on the staged files, the guard scripts above, and root type checks when packages or CLI change. It does not replace `pnpm run check` before submitting.
 
 | Changed behavior | Focused evidence and starting points |
 | --- | --- |
-| Documentation and agent instructions | Verify links, source paths, command names, and stated behavior; run `git diff --check` and root `pnpm run check:public-boundary` after staging new files. |
+| Documentation and agent instructions | Verify links, source paths, command names, and stated behavior; run `git diff --check` and check staged additions for private endpoints, credentials, or repository-only automation. |
 | Guards and build scripts | Run root `pnpm run test:scripts`, the affected real guard, and its `--self-test` where supported. Cover both valid and rejected inputs. |
 | Agent Loop, session, or compaction | Select agent-core tests and its `vitest.harness.config.ts` suite. Product session changes use the [coding-agent suite harness](../packages/coding-agent/test/suite/README.md), including cancellation, event order, queues, recovery, and replacement. |
+| Durable request facts (mode, approval, decision, user instruction) | Write the fact to the transcript and cover it with a replay regression: two runtimes over one session file, where the first request of the second continues the last request of the first. `packages/coding-agent/test/suite/invariants.ts` provides `expectRequestContinues` and `expectCustomMessagesMatchTranscript`; apply the first to captured provider messages and the second once the session is idle. |
 | Permissions and command execution | From `packages/coding-agent`, start with `pnpm exec vitest --run test/step-permissions.test.ts test/step-command-policy-uncertainty.test.ts test/step-run-command-timeout.test.ts`; add affected command and persistence regressions. |
 | Providers and model access | From `packages/providers`, select mock / faux and protocol conformance tests, such as `pnpm exec vitest --run test/dialect-provider-registry.test.ts test/faux-provider.test.ts`, with no real credentials. |
 | CLI startup and protocol modes | From `apps/cli`, select `test/package-command-paths.test.ts` and affected startup tests. From `packages/coding-agent`, select `test/rpc-jsonl.test.ts`, `test/rpc-prompt-response-semantics.test.ts`, and SDK tests for affected consumers. |
@@ -18,6 +25,8 @@ Run root `pnpm run check` for code changes. It includes formatting fixes, types,
 | Public exports, package entry points, or release artifacts | Inspect manifests and guards, build affected outputs from current source, and test the actual artifact under its intended launcher. For release bundle logic, run root `node --test scripts/release-bundle.test.mjs`. |
 
 During development, run the focused checks that cover the changed behavior. Before submitting or updating a PR, follow the existing repository-wide `pnpm run check` and `./test.sh` requirements; do not repeat unchanged passing evidence solely to create another commit or push.
+
+`./test.sh` accepts package directories or pnpm selectors: `./test.sh packages/coding-agent` runs only those workspace packages with the same isolated home and cleanup, and leaves out the scripts suite. `./test.sh packages/coding-agent --shard 1/4` runs one Vitest shard. `./test.sh --exclude <package-dir> ...` runs the scripts suite and every workspace package that is not excluded. Use scoped runs while iterating and run full `./test.sh` before submitting.
 
 Documentation-only work does not introduce dependency changes, provider-data refreshes, or real model calls. Build only when the selected validation consumes artifacts; `./test.sh` may perform its offline build when outputs are missing.
 
@@ -52,5 +61,7 @@ Documentation-only work does not introduce dependency changes, provider-data ref
 Record the exact command, selected test count, failure, and environment before changing anything. Classify the failure as changed behavior, an existing defect, stale artifacts, shared-state nondeterminism, a missing platform capability, or a host restriction using evidence from the failing path.
 
 Run a focused reproduction when it resolves an uncertainty. A successful isolated retry does not by itself establish why the suite failed; retain the failure evidence and repeat the affected combined path after fixing or confirming the cause. Do not weaken checks, enlarge timeouts without a justified budget, or relabel an unexplained failure as infrastructure.
+
+A failure that reproduces only alongside the full parallel run — a child-process timeout, a temporary-directory cleanup race — is classified by rerunning that exact file alone and recording both results; the combined failure still counts until the cause is understood. Reduce the load with a scoped run (`./test.sh <package>`) rather than widening an unrelated deadline or serialising the suite.
 
 Report commands actually run, outcomes, relevant platforms, intentional skips, and remaining failures. The root CI [workflow](../.github/workflows/ci.yml) currently builds, checks, and tests on Linux with Node 22; do not claim a broader local or CI matrix than exists. Report queued or running CI as pending.

@@ -59,25 +59,44 @@ entry tool. The system prompt only states that plan mode is user-controlled and
 announced by the runtime; it carries no planning method in any mode. The method
 and the mode itself reach the model as append-only messages instead:
 
-| Transition | Appended at the next turn |
+| Transition | Recorded when it happens |
 | --- | --- |
 | Default → Plan | A hidden `step-plan-mode` custom message holding a `<collaboration_mode>` block with the plan method and the session plan path |
 | Plan → Default (approval, `/plan` off, or a headless/RPC handoff) | A short Default block stating that the Plan instructions no longer apply |
-| No change, or on and off again before a turn | Nothing |
+| No change | Nothing |
 
 Earlier blocks are never edited or removed; the latest one is authoritative. The
 system prompt, tool block, and history before the new block stay byte-identical,
-so a mode change costs only the appended block. An active mode is compared with
-the last announcement still visible in the selected context, so resumed sessions
-and branch navigation re-announce only when they disagree. Leaving the mode is
-compared with the last announcement recorded in the branch history instead.
+so a mode change costs only the appended block.
 
-Two cases cannot wait for the next turn: compaction can summarize an announcement
-away, and approval or `/plan` can change the mode during a run. The `context` hook
-appends the missing block to that provider request only; it does not write session
-history. The next turn persists the announcement normally. Leaving plan mode
-still appends the Default block when the Plan block was compacted away, because
-the compaction summary can carry its rules.
+The block is an ordinary session message, written through the session's own
+append path when the mode changes: between turns it is appended immediately, and
+during a run it is appended when that turn ends, before the next request. Its
+position in the session file is therefore the position it had in the request that
+first carried it, and reopening the session replays that request instead of
+announcing the same mode again at the new tail.
+
+A command that changes the mode and then submits a message records the block
+first, because that is when the mode changed. `/plan <task>` therefore reaches
+the model as the new mode followed by the task, and `/plan approve` as the
+Default block followed by the approval it answers.
+
+A request carries every recorded block exactly where the session put it. The
+`context` hook never repositions a block the request already carries: its position
+is a transcript fact, and recomputing one from an index would move it whenever the
+request is a projection of the history rather than the history itself. Only a block
+the request cannot carry yet is added, without rewriting history: one recorded
+after the request was built (a block delivered mid-run reaches session state before
+the loop), or one compaction summarized away, or a session resumed from a build that
+only projected them.
+
+That repair is placed at the boundary the entry holds in this request. A request is
+neither a prefix nor a subsequence of the history — extensions add messages of their
+own (runtime context, task state) and a projection can leave out history the
+transcript still has — so the hook aligns the two on message identity and inserts
+before the first request message at or after the boundary. A turn that starts from a
+transcript that lost the block records the repair as its own first message instead;
+either way every later request rebuilds it in the same place.
 
 ## Handoff details
 

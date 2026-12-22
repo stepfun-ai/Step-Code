@@ -138,6 +138,14 @@ definition already inside somebody's fan-out, so it neither fans out again nor
 holds scheduling authority of its own. `buildSubagentChildEnv` owns this
 contract.
 
+A child also starts in the task's cwd, not the parent's, so anything the parent
+resolved against its own cwd is made absolute before the spawn: an inherited
+relative `TSX_TSCONFIG_PATH` (`buildSubagentChildEnv`) and bare or relative
+`--import` / `--require` loader specifiers (`currentStepInvocation`). A child entry defaults to the parent's `argv[1]`, which is right when the parent is
+the CLI. An embedded host with a different entry passes `cliPath` to
+`createStepCapabilitiesExtension`. An unstructured nonzero exit now
+appends a bounded, redacted stderr tail to the failure message.
+
 The workflow path ACL (`WORKFLOW_ACL_ENV`) stays separate from that decision. It
 is forwarded only when the caller supplies one, and is explicitly cleared
 otherwise so a child never inherits the parent's ACL. Deriving the fan-out gate
@@ -146,10 +154,53 @@ subagent runner passes no ACL: its children read as top-level and each started a
 further wave of workflow agents, multiplying concurrent provider streams well past
 the account limit and producing cascading rate-limit failures.
 
-A turn settles on `agent_settled`, a failed prompt ack, or child exit. Settlement is not success: a run that produced no usable answer reports it on `agent_settled.failure`, and the lane's exit code follows that rather than the absence of an error in the transcript. Because a
-child that stays alive without emitting any of those would strand its parent
-indefinitely, and `executeSubagent` awaits every lane, each turn also carries an
-idle watchdog. The budget is measured against child output rather than wall clock:
+`buildSubagentChildEnv` also carries the parent session's billing route when an
+embedded host supplies one (`childRoute` on `createStepCapabilitiesExtension`;
+the CLI does not). The route follows the provider of the parent's current
+model, read each time a child is spawned: `step` gives the Step Plan address and
+the default key, `step-api` the platform `/v1` address and the globally selected
+key, and a custom model the Plan with a subscription, else the platform address
+and key. The route travels in its own variables:
+`STEPCODE_SUBAGENT_STEP_API_URL` (the Step API base URL),
+`STEPCODE_SUBAGENT_SEARCH_URL` (the `search_web` endpoint) and, only for a
+non-default key, `STEPCODE_SUBAGENT_STEP_API_KEY`. For an official parent model,
+the route also carries `STEPCODE_SUBAGENT_CONTEXT_PROVIDER`,
+`STEPCODE_SUBAGENT_CONTEXT_MODEL` and `STEPCODE_SUBAGENT_CONTEXT_WINDOW`; the child
+applies that effective window only to the exact provider/model during provider
+normalization. A parent that has no route
+sets `STEPCODE_SUBAGENT_NO_STEP_ROUTE=1` instead, so the child registers no Step
+provider and its `search_web` uses no Step credential rather than falling back to
+the key in `auth.json`. Without `childRoute` none of these are set and the child
+reads `auth.json` as before.
+
+When the route carries a key, the child (only then; the CLI never sets these
+variables) registers a second Step provider, `step-api`, on the route's address
+and key, so a `--model step-api/<id>` handed down by a parent on that provider
+resolves. The child ignores any `step-api` declaration in `models.json`, and the
+startup catalog refresh covers both providers.
+
+The child reads the variables once, in `readSubagentRoute`, caches the result for
+its lifetime (the Step provider registration and the CLI's `search_web` both read
+the cache), and deletes them from its own `process.env`. The key variable is
+deleted inside every child, even when the URL variables are missing and no route
+is returned, so the child's tools (`bash` inherits `process.env`) can never print
+the key. Outside a child (`CHILD_MARKER`, `STEPCODE_SUBAGENT_CHILD`, unset) the environment is left
+untouched.
+
+A turn settles on `agent_settled`, a failed prompt ack, or child exit.
+Settlement is not success: a run that produced no usable answer reports it on
+`agent_settled.failure`, and the lane's exit code follows that rather than the
+absence of an error in the transcript. The RPC adapter validates that failure
+and preserves it on the child result as `failure`, with machine-readable
+projections `failureKind` and `reasonCode`; a failed turn has exit code 1 and
+`stopReason: "error"`. For a guard stop, `failureKind` is `guard_stop` and
+`reasonCode` is `single_turn_loop`, `repeated_reasoning_no_progress`, or
+`repeated_tool_calls`. These fields also survive the bounded live and final lane
+projections and appear in terminal notifications. A child guard stop is a
+failed terminal turn, not a successful empty answer or a retryable provider
+error. Because a child that stays alive without emitting any of those would
+strand its parent indefinitely, and `executeSubagent` awaits every lane, each
+turn also carries an idle watchdog. The budget is measured against child output rather than wall clock:
 any stdout or stderr byte resets it, and the child forwards `message_update`
 deltas, so a live generation continuously defers it. Tripping the watchdog settles
 the turn as failed and ends the child even for a keep-alive lane. The default is
@@ -242,6 +293,13 @@ retention-error scope. Stopping a lane publishes its settled roster after cleanu
 steps do not remain queued in a reconnect snapshot. Consumers validate bus input
 with `readSubagentLaneSnapshot`, which re-projects the bounded live allowlist.
 
+Embedded hosts that stream live updates forward `SubagentLaneSnapshot` events
+and retain only running lanes plus the sixteen most recently updated finished
+lanes. Journal entry order determines whether a control or notification is
+newer, so rebuilding history cannot let an old reply revive an already settled
+lane, and omitted roster entries preserve uncertainty rather than inheriting the
+lane's aggregate terminal status.
+
 `agent_send` takes `{lane_id, action, prompt?, interrupt?}`:
 
 - `reply` continues a single-agent lane's transcript. While the turn runs it is a
@@ -253,6 +311,31 @@ with `readSubagentLaneSnapshot`, which re-projects the bounded live allowlist.
 - `status` reads the lane's in-memory state: status, elapsed time, usage, child
   sessions, and the last 32,000 characters of its last output. Without `lane_id`
   it lists the session's lanes. It never waits.
+
+A host can stop a lane without a model call by emitting
+`{ action: "stop", laneId }` on the session-local `SUBAGENT_LANE_CONTROL_CHANNEL`
+(`step:subagent-lane-control`). The subagent extension validates it with
+`readLaneControl` and runs the same `stopLane` as `agent_send stop`, so the lane
+settles and notifies exactly as above. Unknown ids and other verbs are ignored; the
+bus is per session, so a caller can only stop its own session's lanes.
+
+The same channel also accepts `{ action: "stop", sessionId }`, naming one running
+task by its child session id. It stops that child alone, whether it belongs to a
+blocking call or a background lane; the other tasks of the parallel call or lane
+keep running, and a chain skips its remaining steps as for any failed step. The
+stopped task reports `aborted` with an error saying the user stopped it, so the
+parent does not read it as a crash. A lane whose other tasks finished is
+reported as finished (`background_done`, with the stopped task in its counts);
+only a lane with nothing else finished reads as stopped. A parallel or chain
+lane's child stopped this way is ended at once instead of idling until the lane
+expires, since no reply can reach it. A host may pass `onResult`, which the
+extension calls synchronously with whether something running was stopped.
+
+A lane started while a session goal is active is stopped when the goal is
+paused, blocked, usage-limited, budget-limited, or cleared. That stop's terminal
+notification names the reason and does not wake the parent (`triggerTurn:
+false`), so a stopped goal is not restarted by its own lane. See
+[session goal lifecycle](goal-lifecycle.md#background-subagents).
 
 A session keeps its running lanes and the 16 most recently finished ones. Once an
 older finished lane's notification has been sent, the lane is forgotten and its
@@ -278,8 +361,8 @@ The lane list and widget are cleared, and results that arrive later are dropped.
 draw no widget above the editor: `/subagents` reads their live state on demand.
 Lanes are not persisted or resumed. Lane children are also registered for the
 host's process-exit sweep. Shutting down one runtime never touches another
-runtime's lanes. A host that keeps several sessions open, such as a web client,
-therefore keeps one runtime per session, and switching which session is viewed
+runtime's lanes. An embedded host that keeps several sessions open therefore
+keeps one runtime per session, and switching which session is viewed
 does not stop any lane. Interactive quit prints one `Stopping N background
 agents...` line on stderr without asking for confirmation.
 
@@ -331,6 +414,15 @@ Stopping goes through three layers, from narrowest to widest:
    Every command arms it, foreground or background: both are spawned detached,
    so both would otherwise outlive a killed host. The supervisor is one process
    per host, so a foreground command costs a lease, not a process.
+   A host that shuts down on purpose calls `shutdownParentDeathGuard()` before
+   `process.exit` instead of leaving the channel to close. The supervisor
+   force-signals every group it still holds and then exits: it is a copy of the
+   same executable the host runs from, so an installer cannot replace that file
+   while it is alive. `stopped: false` in the result means it could not be
+   reaped, which is the caller's cue to report rather than proceed. If the IPC
+   channel is already disconnected, the host does not kill the supervisor:
+   its disconnect handler is already reclaiming leases. The host waits briefly
+   and reports `stopped: false` if it outlives the host.
 
 The registry also decides what the model and the UI can see. `bash_list` returns
 the calling session's own commands with pid, status, and log path; `bash_kill`
@@ -344,10 +436,12 @@ delete it.
 
 ### When a command is released
 
-`session_shutdown` fires for five reasons, and only `quit` ends the session.
-`new`, `resume` and `fork` replace the runtime while the old conversation stays
-on disk — and, in a multi-session host, on screen — and `reload` keeps the same
-session object. Releasing on those would stop a dev server the user is still
+`session_shutdown` fires for more reasons than `quit`, and only `quit` ends the
+session. `new`, `resume` and `fork` replace the runtime while the old
+conversation stays on disk — and, in a multi-session host, on screen — `reload`
+keeps the same session object, and `reclaim` is a host dropping a live object
+that it reopens under the same id (an idle sweep, a rebuild after a credential
+change). Releasing on those would stop a dev server the user is still
 watching, so the release is gated on `reason === "quit"`, which covers a host
 that is exiting and a session that is deleted. A host killed outright is covered
 by the `process.exit` sweep.
@@ -394,6 +488,14 @@ drains at `agent_settled`, after retry and compaction recovery. Due work waits
 while the current turn runs; missed intervals do not create a burst of catch-up
 turns.
 
+A runtime task stop is a hard barrier for automatic starters. Cron delivery and
+background wake-ups remain deferred, and Goal continuation cannot start. Step's
+model-error auto-resume is cancelled on `task_stop`; settlement cannot re-arm it
+while the task is stopped. Only a real user message or `/goal resume` clears the
+latch. Retry, length recovery, automatic compaction recovery, and
+incomplete-turn recovery are blocked by the same session state rather than by
+feature-specific checks.
+
 Offsets are derived from the task ID by default:
 
 | Task | Offset from the matching local-time minute |
@@ -413,6 +515,13 @@ next occurrence is still in the future at expiry is removed without delivery.
 One-shot jobs are removed after successful handoff to the host.
 
 ## Durable project jobs
+
+Embedding hosts that execute saved tasks can opt into coding-agent's
+`CronExecutionScope` and `renderCronExecution`. The scope isolates schedule
+management from an admitted execution without changing CLI defaults. It remains
+active through retries and recovery and releases after full settlement or
+cancellation. See [scheduled execution](../packages/coding-agent/docs/scheduled-execution.md)
+for the host API and model-facing assignment.
 
 Session jobs live in memory. `durable:true` requires project trust and stores
 versioned JSONL records in `.stepcode/cron/tasks.json`. Persistence carries a job

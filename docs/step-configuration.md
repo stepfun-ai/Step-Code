@@ -130,7 +130,11 @@ Once a new tier is saved, later launches retain it.
 Both Approve for Me and Full Access enable the bounded model-error continuation
 by default; Ask does not resume automatically. Selecting either automatic tier
 enables continuation even if the old tier had saved `autoResume = false`.
-The existing retry limits and backoff remain unchanged. `STEP_AUTO_RESUME` or an
+The existing retry limits and backoff remain unchanged. Continuation applies only
+to transient failures (timeouts, rate limits, 5xx, dropped connections). A
+rejected request such as a 400 `invalid_request`, an authentication failure, or
+an exhausted quota stops without resuming, because every continuation would fail
+the same way. `STEP_AUTO_RESUME` or an
 explicit `autoResume` config value can override continuation at startup without
 granting extra permissions.
 
@@ -151,6 +155,11 @@ The CLI sets `AI_AGENT=step`. Shell tools inherit the shell environment and any
 explicit spawn-hook changes, without injecting session, model, or reasoning
 metadata. Extensions can read that metadata from their context instead.
 
+Every model request (session turns and one-off calls such as titles) and StepFun
+web search use `x-step-client` to identify the host (`stepcode-cli` by default,
+overridable via `STEP_CLIENT` by embedding hosts). Subagent RPC children keep
+their parent host's value.
+
 Terminal capabilities use automatic detection and the `terminal` settings;
 `showHardwareCursor` and `terminal.clearOnShrink` default to false. There are no
 environment overrides for these settings, experimental tool sampling, startup
@@ -162,44 +171,83 @@ Step screens pass the Step agent directory; generic TUI callers default to the
 system temporary directory. Rendering equivalence tests select the uncached
 renderer through a test-process argument.
 
-### Repeated tool calls
+## Run-complete notifications
 
-A run that keeps issuing the same tool calls and getting the same answers is
-noticed, then stopped:
+The interactive CLI can show a system notification when a
+run settles — after retries and compaction, not after each turn — so a long task
+can finish while the person is elsewhere.
+
+```toml
+[notifications]
+# "unfocused" (default) | "always" | "never"
+turnComplete = "unfocused"
+```
+
+`unfocused` notifies only while the window does not have the keyboard focus, and
+is the default: a settled run matters when it is not on screen. `always`
+notifies after every settled run. `never` turns the feature off. A run the
+person stopped with Esc is not announced; a run that ended without a usable
+answer is announced as `Run failed: <reason>`.
+
+`unfocused` needs to know the focus. In the terminal that means a terminal that
+reports focus (DECSET 1004, which the TUI enables at startup): the state starts
+unknown because terminals report only changes, so the terminal shows nothing
+until it reports focus at least once — switch away from the window and back. A
+terminal that never reports focus can still use `always`. This is the rule
+OpenCode applies to its own notifications.
+
+The CLI delivers through `osascript` on macOS, a WinRT toast through
+`powershell.exe` on Windows, and `notify-send` on Linux. Delivery is best
+effort: a missing tool, a disabled notification permission, or a headless
+session produces no notification and never delays the next prompt. The
+notification names the session when it has a name, and otherwise the app name
+plus the working directory's folder name.
+
+### Repeat guards
+
+Repeat Guard v2 has three independent detectors. All default to `true`; disabling
+one does not disable the other two.
+
+| Guard | TOML | StepCode JSON | Detection |
+| --- | --- | --- | --- |
+| Cross-turn tool calls | `[tools] repeat_call_guard` | `tools.repeatCallGuard` | The same tool-call batch keeps returning byte-identical output across assistant turns. Tool name and complete arguments identify the batch; call order is ignored, and a generated retention path for oversized output is excluded from the comparison. Different output is new evidence and resets the repetition count. |
+| Cross-turn reasoning | `[tools] repeat_reasoning_guard` | `tools.repeatReasoningGuard` | The exact exposed-thinking fingerprint is unchanged across turns without new evidence. The guard compares fingerprints and does not retain or display raw thinking. |
+| Single response | `[tools] repeat_single_turn_guard` | `tools.repeatSingleTurnGuard` | One physical assistant response repeats reasoning or text units, produces run-on output, or issues the same tool call repeatedly. Streaming deltas and final non-streaming content use the same bounded detector. |
 
 ```toml
 [tools]
-repeat_call_guard = true   # default; false turns both the notice and the stop off
+repeat_call_guard = true
+repeat_reasoning_guard = true
+repeat_single_turn_guard = true
 ```
 
-The guard compares two facts the client observes directly: the calls of one
-assistant turn (tool name and complete arguments; order ignored, any number of
-calls), and exactly what every one of those calls returned — including the error
-of a call that never ran. A retention path the product generated for oversized
-output differs on every run and is left out of that comparison.
+For example, `repeat_call_guard = false` disables only the cross-turn tool-call
+detector. Cross-turn reasoning and single-response detection remain enabled.
+The flat root keys `repeatToolCallGuard`, `repeatReasoningGuard`, and
+`repeatSingleTurnGuard` are accepted as aliases for the three TOML settings.
+Settings are read on every turn, so a config reload takes effect without a
+restart.
 
-- Same calls with **different** output are new information — a log that grew, a
-  test rerun after an edit — and never count. Any call that returns something
-  new drops every count.
-- A call's third consecutive identical output carries a notice at the start of
-  its result, where it stays in the transcript beside the repetition.
-- After three identical runs of a batch, the next issue of it is refused without
-  running, and the model gets another turn; the refusal tells it to wait inside
-  one command if it is waiting for something to change. Issuing the same batch
-  again after that refusal is refused and ends the run.
+In an interactive session, a detector asks before stopping the task. The
+cross-turn tool guard names the repeated tools and lets the person stop or
+continue; continuing exempts that batch and restarts its count. Cancelling the
+clarification is treated as stopping. A stop from any enabled guard refuses the
+offending work and ends the current run.
 
-A message the user wrote drops the counts as well, since the user may ask for
-the same check on purpose; a model that resumes the same loop afterwards is
-refused again after two more identical runs. Compaction and switching sessions
-reset everything, because the earlier output is no longer in view.
+Without an interactive UI there is no clarification prompt:
 
-Only byte-identical repetition is recognised: a loop that changes an argument,
-or adds a call whose output changes every turn, is bounded only by the step
-limit.
+- The cross-turn tool guard returns the first refusal to the model without
+  running the batch. Issuing the same batch again after that refusal stops the
+  run.
+- The cross-turn reasoning guard stops only on an explicit `no_progress`
+  classification; a repeated fingerprint alone is not enough in headless mode.
+- The single-response guard stops the run directly when it detects repetition.
 
-The setting is read on every turn, so a config reload takes effect without a
-restart. With a StepCode JSON config the same switch lives under
-`tools.repeatCallGuard`.
+Stop is durable session state, not an in-memory counter. It is saved in the
+session branch marker and restored with that branch, so reloading the session,
+retrying or compacting the model request, and automatic Goal, cron, or
+model-error continuation do not clear it. Only a real user message or
+`/goal resume` resumes a stopped task. Internal continuation messages do not.
 
 ### Subagents
 
@@ -327,6 +375,20 @@ the prompt; deleting that line asks again. `/theme` changes the theme later, and
 launches that already carry work (an initial prompt, a resumed session) skip the
 prompt entirely.
 
+## Shared MCP connections
+
+All sessions in one Step process share one connection per MCP server: `/new`, `/resume`, `/fork`, and reload reuse the servers already running instead of starting another set. Long-running SDK hosts can also warm global servers at startup through `createStepMcpHostWarmup()`. Project plugin servers connect when the first session in that project needs them.
+
+Set `shared = false` on a server that keeps per-session state (for example a browser or REPL) to give every session its own connection:
+
+```toml
+[mcp_servers.node_repl]
+command = "node_repl"
+shared = false
+```
+
+Subagents run as separate processes and still start their own MCP connections.
+
 ## Web search backend selection
 
 `search_web` picks its backend from `[search] provider` in `config.toml`, or the
@@ -371,11 +433,25 @@ accepting work.
 Closing or replacing a session cancels pending MCP connections and prevents their
 late tools or warnings from reaching the new session.
 
+A running session also picks up MCP declarations that change while it runs:
+`/plugin install` or `/plugin remove`, `step mcp add` or `step mcp remove` in
+another terminal, or a command the agent runs itself. Before each prompt, and
+after each turn that ran tools, the session leases new servers, re-leases
+changed ones, and releases removed or disabled ones, so the next model request
+already has the new tools. A failed server is retried only when its declaration
+changes or a new session starts. See
+[MCP catalogs](../packages/coding-agent/docs/mcp-catalog.md#changes-during-a-session).
+
 The macOS/Linux installer and `step update` run `step mcp prepare` after
 installing the new binary. This prepares the built-in StepPage executable before
 the installer finishes. StepPage requires Node.js 20 or newer on PATH; Step itself
 does not require a separately installed Node.js. Download or prerequisite failures
 show a warning and leave Step usable.
+
+For manual stdio MCP commands, when a command resolves to a bundled Node shim or
+an Electron host binary and a real Node.js executable is available on PATH, the
+MCP child uses real Node instead so macOS does not register a foreground Dock
+process. If no real Node is available, Step keeps the original command.
 
 Before connecting `steppage__steppage`, Step verifies `steppage-mcp --version`
 and repairs a missing or broken managed executable. Existing preinstallation
@@ -383,7 +459,12 @@ markers do not suppress this repair. Healthy executables in `~/.local/bin` can
 be used even when the current shell's PATH lacks that directory. Failed setup is
 retried on the next session; `step mcp prepare` also retries without requiring
 sign-in. The server name combines the plugin ID and its server name with `__`.
-Automatic StepPage installation is supported on macOS/Linux, including WSL.
+Automatic StepPage installation is supported on macOS/Linux, including WSL, where
+it runs the official `install.sh`. On Windows, which cannot run that script, Step
+downloads the same `latest/steppage-mcp.mjs` bundle (resolved beside the installer
+URL, so `STEPCODE_STEPPAGE_INSTALLER_URL` also redirects it) to
+`~/.steppage-mcp/bin/` and writes a `~/.local/bin/steppage-mcp.cmd` wrapper; the
+health check runs that wrapper through the same launcher as the MCP transport.
 
 Preparation preserves credentials, custom server commands, global overrides,
 disabled servers, and intentionally uninstalled plugins. A global declaration
@@ -395,3 +476,38 @@ from starting. Standalone interactive
 startup also repairs the managed Step PATH block for users upgraded by an older
 updater. The installer checks the shell profile even when the current terminal
 already has Step on PATH. Set `STEP_NO_MODIFY_PATH=1` to manage PATH yourself.
+
+`STEP_NO_MODIFY_PATH` applies to both installers. `install.ps1` checks it before
+touching the registry, so an opted-out Windows run leaves the persistent and
+in-session PATH unchanged and only prints the directories to add. Step's own
+self-update always sets it: an update writes files into the directory the running
+binary already lives in, which is not necessarily the user's install directory, so
+registering it would persist a build or test path that outlives the checkout.
+`install.ps1` additionally refuses to persist a candidate directory that sits
+under the process temp root, inside a repository working tree (a `.git` ancestor),
+or under a `test`, `tests`, `__tests__`, `test-workspace` or `tmp` segment; refused
+directories are printed instead of written.
+
+`install.ps1` also records what it added under `HKCU\Software\StepCode\Command`
+(`Directories`, plus `PathWasAbsent` when the `Path` value did not exist before),
+so the entries can be taken back:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -Unregister
+```
+
+Removal runs before the base-URL guard, so it works offline and against an
+unrendered template. It removes only the exact strings StepCode appended, leaves
+unrelated entries, `%VAR%` references, empty segments and user-made duplicates
+byte-identical, preserves the registry value kind, and deletes the value again when
+it was absent before installation. Without an ownership record (an install made
+before this existed) the switch removes nothing and exits non-zero: a byte-identical
+PATH entry is not proof that StepCode created it, so the operator gets the two
+directories to review by hand instead.
+
+The built-in StepPage plugin also carries the `steppage-site` skill, which builds
+a static page in the workspace and publishes it with StepPage. Preparation and
+every session's MCP startup bring an installed built-in plugin's files up to the
+running build (an uninstalled plugin stays uninstalled, and a user's own plugin
+under the same name is not touched); see
+[Step integration](../packages/coding-agent/docs/step-integration.md#built-in-plugins).
