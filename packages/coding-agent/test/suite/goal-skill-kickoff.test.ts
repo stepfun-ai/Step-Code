@@ -58,7 +58,7 @@ describe("/goal with skill commands", () => {
 			directory,
 		);
 		const harness = await createHarness({
-			settings: { compaction: { keepRecentTokens: 1 } },
+			settings: { compaction: {} },
 			resourceLoader: {
 				...createTestResourceLoader({ extensionsResult }),
 				getSkills: () => ({ skills, diagnostics: [] }),

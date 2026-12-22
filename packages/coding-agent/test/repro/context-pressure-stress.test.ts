@@ -108,7 +108,6 @@ async function run(options: Options): Promise<Result> {
 				...(options.mode === undefined ? {} : { contextProjection: options.mode }),
 				enabled: true,
 				reserveTokens: 2048,
-				keepRecentTokens: 4000,
 				autoClm: { timeoutMs: 120, maxRequests: 2 },
 			},
 			retry: { enabled: true, maxRetries: options.maxRetries ?? 1, baseDelayMs: 0 },

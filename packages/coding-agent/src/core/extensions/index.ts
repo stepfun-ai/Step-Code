@@ -87,11 +87,13 @@ export type {
 	GetThinkingLevelHandler,
 	GrepToolCallEvent,
 	GrepToolResultEvent,
+	GuardStopReason,
 	InlineExtension,
 	// Events - Input
 	InputEvent,
 	InputEventResult,
 	InputSource,
+	IsTaskStoppedHandler,
 	KeybindingsManager,
 	LoadExtensionsResult,
 	LsToolCallEvent,
@@ -126,6 +128,7 @@ export type {
 	// Events - Resources
 	ResourcesDiscoverEvent,
 	ResourcesDiscoverResult,
+	ResumeTaskHandler,
 	SendMessageHandler,
 	SendUserMessageHandler,
 	SessionBeforeCompactEvent,
@@ -148,6 +151,10 @@ export type {
 	SetLabelHandler,
 	SetModelHandler,
 	SetThinkingLevelHandler,
+	// Side answers (`/btw`) with a host surface of their own
+	SideAnswer,
+	StopTaskHandler,
+	TaskStopEvent,
 	TerminalInputHandler,
 	// Events - Tool
 	ToolCallEvent,

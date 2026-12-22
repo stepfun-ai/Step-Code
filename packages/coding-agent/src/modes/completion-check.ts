@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { childEnvironment } from "@step-harness/agent-core";
+import { gitRunEnv } from "../utils/git-env.ts";
 
 export interface CompletionCheckOptions {
 	/** Opt-in check after all user prompts; never starts a new session or attempt. */
@@ -65,7 +66,7 @@ function readGit(
 				signal,
 				windowsHide: true,
 				env: {
-					...childEnvironment(),
+					...childEnvironment(gitRunEnv()),
 					GIT_TERMINAL_PROMPT: "0",
 					GIT_NO_REPLACE_OBJECTS: "1",
 					GIT_NO_LAZY_FETCH: "1",

@@ -2,9 +2,9 @@
  * Custom Compaction Extension
  *
  * Replaces the default compaction behavior with a full summary of the entire context.
- * Instead of keeping the last 20k tokens of conversation turns, this extension:
- * 1. Summarizes ALL messages (messagesToSummarize + turnPrefixMessages)
- * 2. Discards all old turns completely, keeping only the summary
+ * The default already keeps nothing, so this extension's value is the different shape:
+ * 1. One summary request over every message in the prepared span
+ * 2. The summary is the entire context afterwards (`firstKeptEntryId` omitted)
  *
  * This example also demonstrates using a different model (Gemini Flash) for summarization,
  * which can be cheaper/faster than the main conversation model.
@@ -22,7 +22,7 @@ export default function (pi: ExtensionAPI) {
 		ctx.ui.notify("Custom compaction extension triggered", "info");
 
 		const { preparation, branchEntries: _, signal } = event;
-		const { messagesToSummarize, turnPrefixMessages, tokensBefore, firstKeptEntryId, previousSummary } = preparation;
+		const { messagesToSummarize, tokensBefore, previousSummary } = preparation;
 
 		// Use Gemini Flash for summarization (cheaper/faster than most conversation models)
 		const model = ctx.modelRegistry.find("google", "gemini-2.5-flash");
@@ -31,8 +31,8 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 
-		// Combine all messages for full summary
-		const allMessages = [...messagesToSummarize, ...turnPrefixMessages];
+		// The whole summarized span; the default compaction keeps nothing either.
+		const allMessages = messagesToSummarize;
 
 		ctx.ui.notify(
 			`Custom compaction: summarizing ${allMessages.length} messages (${tokensBefore.toLocaleString()} tokens) with ${model.id}...`,
@@ -97,12 +97,11 @@ ${conversationText}
 				return;
 			}
 
-			// Return compaction content - SessionManager adds id/parentId
-			// Use firstKeptEntryId from preparation to keep recent messages
+			// Return compaction content - SessionManager adds id/parentId. Omitting
+			// firstKeptEntryId keeps nothing: the summary is the whole context after it.
 			return {
 				compaction: {
 					summary,
-					firstKeptEntryId,
 					tokensBefore,
 					usage: response.usage,
 				},

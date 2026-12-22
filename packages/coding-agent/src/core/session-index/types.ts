@@ -1,3 +1,4 @@
+import type { CHILD_SESSION_ORIGIN } from "../child-session.ts";
 import type { SessionEntry, SessionFilePersistedEvent } from "../session-manager.ts";
 
 export type { SessionFilePersistedEvent };
@@ -52,12 +53,23 @@ export interface SessionListItem {
 	modified: Date;
 	messageCount: number;
 	firstMessage: string;
+	/** Header `origin`; set only on child-agent rows, which `includeChildAgents` adds. */
+	origin?: typeof CHILD_SESSION_ORIGIN;
+	/**
+	 * The file as the index last read it: byte size and integer-millisecond
+	 * mtime (`stat` with `bigint: true`). A caller that stats the file and sees
+	 * the same pair can use this row instead of reading the file. Absent from
+	 * rows not fully indexed and from the degraded JSONL scan.
+	 */
+	source?: { size: number; mtimeMs: number };
 }
 
 export interface SessionListQuery {
 	cwd?: string;
 	limit: number;
 	cursor?: string;
+	/** Also list child-agent sessions (subagent lanes, workflow agents). Default false. */
+	includeChildAgents?: boolean;
 }
 
 export interface SessionListPage {

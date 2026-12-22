@@ -134,13 +134,6 @@ const CompactionSettingsSchema = Type.Object(
 					"Headroom kept free for the next response (default 16384). Under the v2 policy an explicit value only caps the trigger earlier; anything but a positive integer is ignored.",
 			}),
 		),
-		keepRecentTokens: Type.Optional(
-			Type.Number({
-				minimum: 0,
-				description:
-					"Recent tokens kept verbatim after compaction (default 20000; when unset, scales up to 12% of context window capped at 80000).",
-			}),
-		),
 		triggerPolicy: Type.Optional(
 			Type.Union([Type.Literal("v2"), Type.Literal("legacy")], {
 				description: "`v2` (default) checks once before each request; `legacy` keeps the previous checkpoints.",
@@ -196,7 +189,7 @@ const CompactionSettingsSchema = Type.Object(
 			Type.Integer({
 				minimum: 1,
 				description:
-					"Prompt-level token target for the generated summary (default 16000, capped at half the model's output limit; not an HTTP max_tokens cap). An invalid value is ignored.",
+					"Prompt-level token target for the generated summary (default 16000, capped at half the model's output limit). The resolved prompt ceiling also caps the summary request's HTTP output budget. An invalid value is ignored.",
 			}),
 		),
 		autoClm: Type.Optional(AutoClmSettingsSchema),
@@ -207,7 +200,11 @@ const CompactionSettingsSchema = Type.Object(
 const BranchSummarySettingsSchema = Type.Object(
 	{
 		reserveTokens: Type.Optional(
-			Type.Number({ minimum: 0, description: "Tokens reserved for the prompt and the summary (default 16384)." }),
+			Type.Number({
+				minimum: 0,
+				description:
+					"Headroom reserved when selecting branch history (default 16384); summary output uses the shared summary budget.",
+			}),
 		),
 		skipPrompt: Type.Optional(
 			Type.Boolean({
@@ -248,6 +245,13 @@ export const RetrySettingsSchema = Type.Object(
 		),
 		baseDelayMs: Type.Optional(
 			Type.Number({ minimum: 0, description: "Exponential backoff base in milliseconds (default 2000)." }),
+		),
+		maxElapsedMs: Type.Optional(
+			Type.Number({
+				minimum: 0,
+				description:
+					"Longest a run keeps retrying one request in all, in milliseconds (default 600000). While it lasts the attempt counts do not end the series; 0 restores count-only retries.",
+			}),
 		),
 		provider: Type.Optional(ProviderRetrySettingsSchema),
 	},
@@ -298,6 +302,18 @@ const ImageSettingsSchema = Type.Object(
 		blockImages: Type.Optional(Type.Boolean({ description: "Never send images to providers (default false)." })),
 	},
 	{ additionalProperties: false, description: "Image handling before a request is sent." },
+);
+
+const NotificationSettingsSchema = Type.Object(
+	{
+		turnComplete: Type.Optional(
+			Type.Union([Type.Literal("never"), Type.Literal("unfocused"), Type.Literal("always")], {
+				description:
+					'Desktop notification when the agent finishes a run: `"unfocused"` (default; only while the window is not focused), `"always"`, or `"never"` to turn it off. `"unfocused"` needs a host that reports focus; until it does, the terminal sends nothing.',
+			}),
+		),
+	},
+	{ additionalProperties: false, description: "Desktop notifications for run outcomes." },
 );
 
 const ThinkingBudgetsSettingsSchema = Type.Object(
@@ -467,6 +483,7 @@ export const SettingsSchema = Type.Object(
 		),
 		terminal: Type.Optional(TerminalSettingsSchema),
 		images: Type.Optional(ImageSettingsSchema),
+		notifications: Type.Optional(NotificationSettingsSchema),
 		enabledModels: Type.Optional(
 			Type.Array(Type.String(), { description: "Model patterns available to Ctrl+P cycling." }),
 		),
@@ -548,6 +565,7 @@ export type ProviderRetrySettings = Static<typeof ProviderRetrySettingsSchema>;
 export type RetrySettings = Static<typeof RetrySettingsSchema>;
 export type TerminalSettings = Static<typeof TerminalSettingsSchema>;
 export type ImageSettings = Static<typeof ImageSettingsSchema>;
+export type NotificationSettings = Static<typeof NotificationSettingsSchema>;
 export type ThinkingBudgetsSettings = Static<typeof ThinkingBudgetsSettingsSchema>;
 export type MarkdownSettings = Static<typeof MarkdownSettingsSchema>;
 export type WarningSettings = Static<typeof WarningSettingsSchema>;
@@ -555,6 +573,9 @@ export type AutoClmSettingsInput = Static<typeof AutoClmSettingsSchema>;
 export type PackageSource = Static<typeof PackageSourceSchema>;
 
 export type MermaidRenderingMode = NonNullable<Static<typeof MarkdownSettingsSchema>["mermaid"]>;
+export type TurnCompleteNotificationMode = NonNullable<
+	NonNullable<Static<typeof NotificationSettingsSchema>>["turnComplete"]
+>;
 export type DefaultProjectTrust = NonNullable<Static<typeof SettingsSchema>["defaultProjectTrust"]>;
 export type TransportSetting = NonNullable<Static<typeof SettingsSchema>["transport"]>;
 export type TuiMode = NonNullable<Static<typeof SettingsSchema>["tuiMode"]>;

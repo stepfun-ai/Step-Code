@@ -122,6 +122,7 @@ describe("resolveSummaryLengthBudget", () => {
 
 		expect(budget.targetTokens).toBe(16000);
 		expect(budget.promptCeilingTokens).toBe(32000);
+		expect(budget.requestMaxTokens).toBe(32000);
 		expect(budget.modelOutputCapTokens).toBe(64000);
 		expect(budget.promptCeilingTokens).toBeLessThan(opus.maxTokens);
 	});
@@ -146,6 +147,7 @@ describe("resolveSummaryLengthBudget", () => {
 		const uncapped = resolveSummaryLengthBudget({ ...createLimitedModel(), maxTokens: 0 }, 8000);
 		expect(uncapped.targetTokens).toBe(8000);
 		expect(uncapped.promptCeilingTokens).toBe(16000);
+		expect(uncapped.requestMaxTokens).toBe(16000);
 		expect(uncapped.modelOutputCapTokens).toBeUndefined();
 	});
 });

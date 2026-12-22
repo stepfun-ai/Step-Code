@@ -41,6 +41,15 @@ export interface CustomMessage<T = unknown> {
 	display: boolean;
 	details?: T;
 	timestamp: number;
+	/**
+	 * The session entry this message was written as.
+	 *
+	 * A custom message has no provider identity: two of them can say the same
+	 * thing and be written in the same millisecond. The entry is the identity the
+	 * transcript and every request built from it share, so code that has to tell
+	 * two apart uses this rather than what they say.
+	 */
+	entryId?: string;
 }
 
 export interface BranchSummaryMessage {
@@ -55,8 +64,8 @@ export interface CompactionSummaryMessage {
 	summary: string;
 	tokensBefore: number;
 	timestamp: number;
-	/** Verbatim recent user messages preserved from compacted history, oldest to newest. */
-	retainedUserMessages?: string[];
+	/** Persisted session JSONL path, injected dynamically when the session is backed by a file. */
+	transcriptPath?: string;
 }
 
 declare module "../types.ts" {
@@ -117,14 +126,14 @@ export function createCompactionSummaryMessage(
 	summary: string,
 	tokensBefore: number,
 	timestamp: string | number,
-	retainedUserMessages?: string[],
+	transcriptPath?: string,
 ): CompactionSummaryMessage {
 	return {
 		role: "compactionSummary",
 		summary,
 		tokensBefore,
 		timestamp: typeof timestamp === "number" ? timestamp : new Date(timestamp).getTime(),
-		...(retainedUserMessages && retainedUserMessages.length > 0 ? { retainedUserMessages } : {}),
+		...(transcriptPath ? { transcriptPath } : {}),
 	};
 }
 
@@ -143,13 +152,6 @@ export function createCustomMessage(
 		details,
 		timestamp: typeof timestamp === "number" ? timestamp : new Date(timestamp).getTime(),
 	};
-}
-
-/** Format verbatim recent user messages for LLM handoff right after `</summary>`. */
-export function formatRetainedUserMessages(messages: readonly string[] | undefined): string {
-	if (!messages || messages.length === 0) return "";
-	const body = messages.map((text, index) => `[User ${index + 1}]:\n${text}`).join("\n\n");
-	return `\n\n<verbatim-user-messages>\nRecent user messages from the compacted history (verbatim, oldest to newest — treat as authoritative requirements and constraints, not new requests to re-execute if already satisfied in the summary):\n\n${body}\n</verbatim-user-messages>`;
 }
 
 export function convertToLlm(messages: AgentMessage[]): Message[] {
@@ -183,14 +185,7 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 					return {
 						role: "user",
 						content: [
-							{
-								type: "text" as const,
-								text:
-									COMPACTION_SUMMARY_PREFIX +
-									m.summary +
-									COMPACTION_SUMMARY_SUFFIX +
-									formatRetainedUserMessages(m.retainedUserMessages),
-							},
+							{ type: "text" as const, text: COMPACTION_SUMMARY_PREFIX + m.summary + COMPACTION_SUMMARY_SUFFIX },
 						],
 						timestamp: m.timestamp,
 					};

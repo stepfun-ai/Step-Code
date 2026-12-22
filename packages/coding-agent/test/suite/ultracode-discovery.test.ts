@@ -175,7 +175,7 @@ describe("Ultracode entry through a real session", () => {
 	it("re-announces standing consent when compaction removes the previous notice", async () => {
 		const harness = await createHarness({
 			tools: [],
-			settings: { compaction: { keepRecentTokens: 1 } },
+			settings: { compaction: {} },
 			extensionFactories: [
 				workflowCapabilities,
 				(api) => {

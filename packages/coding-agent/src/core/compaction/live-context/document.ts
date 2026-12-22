@@ -3,7 +3,6 @@ import type { AgentMessage } from "@step-harness/agent-core";
 import type { ImageContent, TextContent, ThinkingContent, ToolCall } from "@step-harness/providers";
 import { createTwoFilesPatch } from "diff";
 import type { CustomMessage } from "../../messages.ts";
-import { formatRetainedUserMessages } from "../retained-evidence.ts";
 import {
 	blockId,
 	canonicalJson,
@@ -111,7 +110,7 @@ function renderMessage(message: AgentMessage, id: string, nonce: string): string
 		case "custom":
 			return renderContent(message.content, id, nonce);
 		case "compactionSummary":
-			return escapeStructuralLines(message.summary + formatRetainedUserMessages(message.retainedUserMessages));
+			return escapeStructuralLines(message.summary);
 		case "branchSummary":
 			return escapeStructuralLines(message.summary);
 		case "bashExecution":

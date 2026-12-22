@@ -4,6 +4,7 @@ import { randomUUID } from "crypto";
 import {
 	appendFileSync,
 	closeSync,
+	copyFileSync,
 	createReadStream,
 	existsSync,
 	mkdirSync,
@@ -19,8 +20,8 @@ import { createInterface } from "readline";
 import { StringDecoder } from "string_decoder";
 import { APP_NAME, getAgentDir as getDefaultAgentDir, getSessionsDir } from "../config.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
+import type { ImageAttachmentStore } from "./attachments/image-store.ts";
 import { CHILD_SESSION_ORIGIN } from "./child-session.ts";
-import { readSavedRetainedUserMessages } from "./compaction/retained-evidence.ts";
 import {
 	type BashExecutionMessage,
 	type CustomMessage,
@@ -28,6 +29,7 @@ import {
 	createCompactionSummaryMessage,
 	createCustomMessage,
 } from "./messages.ts";
+import { isStructurallyValidEntry } from "./session-entry-shape.ts";
 import { createSessionSummary, foldSessionSummaryEntry, resolveSessionModifiedTime } from "./session-summary.ts";
 import { createUsageLineage } from "./usage-lineage.ts";
 
@@ -101,7 +103,11 @@ export interface ModelChangeEntry extends SessionEntryBase {
 export interface CompactionEntry<T = unknown> extends SessionEntryBase {
 	type: "compaction";
 	summary: string;
-	firstKeptEntryId: string;
+	/**
+	 * First entry kept after the summary. Absent on checkpoints that kept nothing: the
+	 * context is then the summary followed by every entry appended after this one.
+	 */
+	firstKeptEntryId?: string;
 	tokensBefore: number;
 	/** Extension-specific data (e.g., ArtifactIndex, version markers for structured compaction) */
 	details?: T;
@@ -220,6 +226,9 @@ export interface SessionInfo {
 	firstMessage: string;
 	allMessagesText: string;
 }
+
+/** A session list row: {@link SessionInfo} without the full message text only search uses. */
+export type SessionListInfo = Omit<SessionInfo, "allMessagesText">;
 
 /** A session file was written: created, appended to, or rewritten in place. */
 export interface SessionFilePersistedEvent {
@@ -343,13 +352,8 @@ export function parseSessionEntries(content: string): FileEntry[] {
 	const lines = content.trim().split("\n");
 
 	for (const line of lines) {
-		if (!line.trim()) continue;
-		try {
-			const entry = JSON.parse(line) as FileEntry;
-			entries.push(entry);
-		} catch {
-			// Skip malformed lines
-		}
+		const entry = parseSessionEntryLine(line);
+		if (entry) entries.push(entry);
 	}
 
 	return entries;
@@ -410,7 +414,7 @@ function getSessionContextSettings(path: SessionEntry[]): Pick<SessionContext, "
 			thinkingLevel = entry.thinkingLevel;
 		} else if (entry.type === "model_change") {
 			model = { provider: entry.provider, modelId: entry.modelId };
-		} else if (entry.type === "message" && entry.message.role === "assistant") {
+		} else if (entry.type === "message" && entry.message?.role === "assistant") {
 			model = { provider: entry.message.provider, modelId: entry.message.model };
 		}
 	}
@@ -426,6 +430,8 @@ function getSessionContextSettings(path: SessionEntry[]): Pick<SessionContext, "
 export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage[] {
 	if (entry.type === "message") {
 		const message = entry.message;
+		// Session files are user-owned; a message entry without a message has nothing to project.
+		if (!message || typeof message !== "object" || typeof message.role !== "string") return [];
 		// Session files are parsed without validation; old versions, forks, or
 		// hand-edited files can contain messages with null/missing content.
 		if (
@@ -438,22 +444,21 @@ export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage
 	}
 	if (entry.type === "custom_message") {
 		return [
-			createCustomMessage(entry.customType, entry.content ?? [], entry.display, entry.details, entry.timestamp),
+			createCustomMessage(
+				entry.customType,
+				entry.content ?? [],
+				entry.display,
+				entry.details,
+				entry.timestamp,
+				entry.id,
+			),
 		];
 	}
 	if (entry.type === "branch_summary" && entry.summary) {
 		return [createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp)];
 	}
 	if (entry.type === "compaction") {
-		const retainedUserMessages = entry.fromHook ? undefined : readSavedRetainedUserMessages(entry.details);
-		return [
-			createCompactionSummaryMessage(
-				entry.summary,
-				entry.tokensBefore,
-				entry.timestamp,
-				retainedUserMessages && retainedUserMessages.length > 0 ? retainedUserMessages : undefined,
-			),
-		];
+		return [createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp)];
 	}
 	return [];
 }
@@ -464,7 +469,8 @@ export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage
  * This follows the current leaf path. If the path contains compaction entries,
  * the latest compaction is represented by the compaction entry itself, followed
  * by the kept entries starting at firstKeptEntryId and all entries after the
- * compaction entry. Older summarized entries are omitted.
+ * compaction entry. Older summarized entries are omitted. A compaction that kept
+ * nothing has no firstKeptEntryId, so only the entries after it survive.
  */
 export function buildContextEntries(
 	entries: SessionEntry[],
@@ -513,10 +519,15 @@ export function buildSessionContext(
 	entries: SessionEntry[],
 	leafId?: string | null,
 	byId?: Map<string, SessionEntry>,
+	transcriptPath?: string,
 ): SessionContext {
 	const path = buildSessionPath(entries, leafId, byId);
 	const { thinkingLevel, model } = getSessionContextSettings(path);
-	const messages = buildContextEntries(entries, leafId, byId).flatMap(sessionEntryToContextMessages);
+	const messages = buildContextEntries(entries, leafId, byId).flatMap((entry) =>
+		entry.type === "compaction"
+			? [createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp, transcriptPath)]
+			: sessionEntryToContextMessages(entry),
+	);
 	return { messages, thinkingLevel, model };
 }
 
@@ -551,23 +562,77 @@ class SessionHeaderScanLimitError extends Error {
 	}
 }
 
+/**
+ * One JSONL line as an entry, or null when it is blank, not JSON, or not
+ * entry-shaped (see session-entry-shape.ts).
+ */
 function parseSessionEntryLine(line: string): FileEntry | null {
 	if (!line.trim()) return null;
+	let value: unknown;
 	try {
-		return JSON.parse(line) as FileEntry;
+		value = JSON.parse(line);
 	} catch {
-		// Skip malformed lines
 		return null;
+	}
+	return isStructurallyValidEntry(value) ? (value as FileEntry) : null;
+}
+
+/**
+ * A line longer than this is dropped instead of buffered. V8 strings top out
+ * near 2^29 characters, so buffering a corrupt multi-gigabyte line would throw
+ * a RangeError out of the loader.
+ */
+export const MAX_SESSION_LINE_CHARS = 256 * 1024 * 1024;
+
+/** What a load left out; non-zero means the file is partially unreadable. */
+export interface SessionLoadDiagnostics {
+	/** Non-blank lines that were not valid JSON, not entry-shaped, or too long. */
+	skippedLines: number;
+}
+
+export interface LoadedSessionFile extends SessionLoadDiagnostics {
+	entries: FileEntry[];
+}
+
+export class SessionFileTooLargeError extends Error {
+	readonly limit: number;
+
+	constructor(limit: number) {
+		super(`Session file exceeds the ${limit}-byte read limit`);
+		this.name = "SessionFileTooLargeError";
+		this.limit = limit;
 	}
 }
 
-/** Exported for testing */
-export function loadEntriesFromFile(filePath: string): FileEntry[] {
+/**
+ * Parse a session file, skipping unreadable lines, and terminate an
+ * unfinished last line. Entries are empty when the first entry is not a
+ * session header. `maxLineChars` is lowered only by tests.
+ */
+export function loadSessionFile(
+	filePath: string,
+	maxLineChars = MAX_SESSION_LINE_CHARS,
+	repair = true,
+	maxBytes = Number.POSITIVE_INFINITY,
+): LoadedSessionFile {
 	const resolvedFilePath = normalizePath(filePath);
-	if (!existsSync(resolvedFilePath)) return [];
+	if (!existsSync(resolvedFilePath)) return { entries: [], skippedLines: 0 };
 
 	const entries: FileEntry[] = [];
-	let pending = "";
+	let skippedLines = 0;
+	// The unfinished line so far, kept in parts: joining only at its newline keeps
+	// a long line linear instead of re-flattening a growing string per chunk.
+	let carry: string[] = [];
+	let carryLength = 0;
+	// Inside an over-long line: everything up to the next newline is dropped.
+	let discarding = false;
+	const takeLine = (line: string) => {
+		const entry = parseSessionEntryLine(line);
+		if (entry) entries.push(entry);
+		else if (line.trim()) skippedLines++;
+	};
+	let unterminated = false;
+	let totalBytes = 0;
 	const fd = openSync(resolvedFilePath, "r");
 	try {
 		const decoder = new StringDecoder("utf8");
@@ -576,35 +641,201 @@ export function loadEntriesFromFile(filePath: string): FileEntry[] {
 		while (true) {
 			const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
 			if (bytesRead === 0) break;
+			totalBytes += bytesRead;
+			if (totalBytes > maxBytes) throw new SessionFileTooLargeError(maxBytes);
 
-			pending += decoder.write(buffer.subarray(0, bytesRead));
+			const chunk = decoder.write(buffer.subarray(0, bytesRead));
 			let lineStart = 0;
-			let newlineIndex = pending.indexOf("\n", lineStart);
-			while (newlineIndex !== -1) {
-				const entry = parseSessionEntryLine(pending.slice(lineStart, newlineIndex));
-				if (entry) entries.push(entry);
+			let newlineIndex = chunk.indexOf("\n");
+			if (discarding) {
+				if (newlineIndex === -1) continue;
+				discarding = false;
 				lineStart = newlineIndex + 1;
-				newlineIndex = pending.indexOf("\n", lineStart);
+				newlineIndex = chunk.indexOf("\n", lineStart);
 			}
-			pending = pending.slice(lineStart);
+			while (newlineIndex !== -1) {
+				const part = chunk.slice(lineStart, newlineIndex);
+				if (carryLength > 0) {
+					carry.push(part);
+					takeLine(carry.join(""));
+					carry = [];
+					carryLength = 0;
+				} else {
+					takeLine(part);
+				}
+				lineStart = newlineIndex + 1;
+				newlineIndex = chunk.indexOf("\n", lineStart);
+			}
+			const rest = chunk.slice(lineStart);
+			if (rest) {
+				carry.push(rest);
+				carryLength += rest.length;
+			}
+			if (carryLength > maxLineChars) {
+				carry = [];
+				carryLength = 0;
+				discarding = true;
+				skippedLines++;
+			}
 		}
 
-		pending += decoder.end();
-		const finalEntry = parseSessionEntryLine(pending);
-		if (finalEntry) entries.push(finalEntry);
+		if (discarding) {
+			unterminated = true;
+		} else {
+			carry.push(decoder.end());
+			const last = carry.join("");
+			unterminated = last.length > 0;
+			takeLine(last);
+		}
 	} finally {
 		closeSync(fd);
 	}
 
 	// Validate session header before repairing the file.
-	if (entries.length === 0) return entries;
+	if (entries.length === 0) return { entries, skippedLines };
 	const header = entries[0];
 	if (header.type !== "session" || typeof (header as { id?: unknown }).id !== "string") {
-		return [];
+		return { entries: [], skippedLines };
 	}
 
-	if (pending) appendFileSync(resolvedFilePath, "\n");
-	return entries;
+	// Terminate an unfinished last line so the next append starts a line of its own.
+	if (repair && unterminated) appendFileSync(resolvedFilePath, "\n");
+	return { entries, skippedLines };
+}
+
+/** Async bounded reader for hosts that must not block their event loop. */
+async function loadSessionFileAsync(
+	filePath: string,
+	maxLineChars: number,
+	maxBytes: number,
+): Promise<LoadedSessionFile> {
+	const resolvedFilePath = normalizePath(filePath);
+	if (!existsSync(resolvedFilePath)) return { entries: [], skippedLines: 0 };
+	const entries: FileEntry[] = [];
+	let skippedLines = 0;
+	let carry: string[] = [];
+	let carryLength = 0;
+	let discarding = false;
+	let totalBytes = 0;
+	const takeLine = (line: string) => {
+		const entry = parseSessionEntryLine(line);
+		if (entry) entries.push(entry);
+		else if (line.trim()) skippedLines++;
+	};
+	const decoder = new StringDecoder("utf8");
+	for await (const chunk of createReadStream(resolvedFilePath)) {
+		totalBytes += chunk.length;
+		if (totalBytes > maxBytes) throw new SessionFileTooLargeError(maxBytes);
+		const text = decoder.write(chunk);
+		let lineStart = 0;
+		let newlineIndex = text.indexOf("\n");
+		if (discarding) {
+			if (newlineIndex === -1) continue;
+			discarding = false;
+			lineStart = newlineIndex + 1;
+			newlineIndex = text.indexOf("\n", lineStart);
+		}
+		while (newlineIndex !== -1) {
+			const part = text.slice(lineStart, newlineIndex);
+			if (carryLength > 0) {
+				carry.push(part);
+				takeLine(carry.join(""));
+				carry = [];
+				carryLength = 0;
+			} else {
+				takeLine(part);
+			}
+			lineStart = newlineIndex + 1;
+			newlineIndex = text.indexOf("\n", lineStart);
+		}
+		const rest = text.slice(lineStart);
+		if (rest) {
+			carry.push(rest);
+			carryLength += rest.length;
+		}
+		if (carryLength > maxLineChars) {
+			carry = [];
+			carryLength = 0;
+			discarding = true;
+			skippedLines++;
+		}
+	}
+	if (discarding) return { entries, skippedLines };
+	carry.push(decoder.end());
+	takeLine(carry.join(""));
+	if (entries.length === 0) return { entries, skippedLines };
+	const header = entries[0];
+	if (header.type !== "session" || typeof (header as { id?: unknown }).id !== "string") {
+		return { entries: [], skippedLines };
+	}
+	return { entries, skippedLines };
+}
+
+/** Exported for testing */
+export function loadEntriesFromFile(filePath: string): FileEntry[] {
+	return loadSessionFile(filePath).entries;
+}
+
+/** A complete, read-only view of a session file at one point in time. */
+export interface ReadSessionSnapshot {
+	readonly header: SessionHeader;
+	readonly entries: SessionEntry[];
+	readonly branch: SessionEntry[];
+	readonly leafId: string | null;
+}
+
+/**
+ * Read a session file without writing anything: version migration happens in
+ * memory only, and an unfinished last line is left alone. For viewing or
+ * exporting a transcript another process may still be appending to, such as a
+ * running child agent's.
+ */
+export async function readSessionSnapshot(
+	filePath: string,
+	maxBytes = Number.POSITIVE_INFINITY,
+): Promise<ReadSessionSnapshot | undefined> {
+	const loaded = (await loadSessionFileAsync(filePath, MAX_SESSION_LINE_CHARS, maxBytes)).entries;
+	const first = loaded[0];
+	if (first?.type !== "session" || typeof first.id !== "string") return undefined;
+	migrateToCurrentVersion(loaded);
+	const byId = new Map<string, SessionEntry>();
+	const entries: SessionEntry[] = [];
+	let leaf: SessionEntry | undefined;
+	for (const entry of loaded) {
+		if (entry.type === "session") continue;
+		entries.push(entry);
+		byId.set(entry.id, entry);
+		leaf = entry;
+	}
+	const graphState = new Map<string, "visiting" | "done">();
+	for (const id of byId.keys()) {
+		if (graphState.get(id) === "done") continue;
+		const path: string[] = [];
+		let current: string | undefined = id;
+		while (current && byId.has(current) && graphState.get(current) !== "done") {
+			if (graphState.get(current) === "visiting") throw new Error("Session contains a parentId cycle");
+			graphState.set(current, "visiting");
+			path.push(current);
+			current = byId.get(current)?.parentId ?? undefined;
+		}
+		for (const pathId of path) graphState.set(pathId, "done");
+	}
+	const branch: SessionEntry[] = [];
+	for (let current = leaf; current; current = current.parentId ? byId.get(current.parentId) : undefined) {
+		branch.push(current);
+	}
+	return { header: first, entries, branch: branch.reverse(), leafId: leaf?.id ?? null };
+}
+
+/**
+ * A session file's header and current branch, read without writing anything.
+ * Used by read-only transcript viewers that do not need the full tree.
+ */
+export async function readSessionBranch(
+	filePath: string,
+): Promise<{ header: SessionHeader; branch: SessionEntry[] } | undefined> {
+	const snapshot = await readSessionSnapshot(filePath);
+	return snapshot ? { header: snapshot.header, branch: snapshot.branch } : undefined;
 }
 
 /**
@@ -708,14 +939,30 @@ export function findMostRecentSession(sessionDir: string, cwd?: string): string 
 }
 
 async function buildSessionInfo(filePath: string): Promise<SessionInfo | null> {
+	const allMessages: string[] = [];
+	const info = await readSessionSummary(filePath, (text) => {
+		allMessages.push(text);
+	});
+	return info && { ...info, allMessagesText: allMessages.join(" ") };
+}
+
+/**
+ * Read one session file's list row. Unlike the full listing, the message text
+ * is not collected, so a long transcript costs one parsed line at a time.
+ * Null when the file is not a session or cannot be read.
+ */
+export function readSessionListInfo(filePath: string): Promise<SessionListInfo | null> {
+	return readSessionSummary(filePath, () => {});
+}
+
+async function readSessionSummary(
+	filePath: string,
+	collectText: (text: string) => void,
+): Promise<SessionListInfo | null> {
 	try {
 		const stats = await stat(filePath);
 		let header: SessionHeader | null = null;
 		const summary = createSessionSummary();
-		const allMessages: string[] = [];
-		const collectText = (text: string): void => {
-			allMessages.push(text);
-		};
 
 		const rl = createInterface({
 			input: createReadStream(filePath, { encoding: "utf8" }),
@@ -751,7 +998,6 @@ async function buildSessionInfo(filePath: string): Promise<SessionInfo | null> {
 			modified: new Date(resolveSessionModifiedTime(header, summary.lastActivityTime, stats.mtime.getTime())),
 			messageCount: summary.messageCount,
 			firstMessage: summary.firstMessage || "(no messages)",
-			allMessagesText: allMessages.join(" "),
 		};
 	} catch {
 		return null;
@@ -859,6 +1105,10 @@ export class SessionManager {
 	private labelTimestampsById: Map<string, string> = new Map();
 	private leafId: string | null = null;
 	private filePersistedListener: SessionFilePersistedListener | undefined;
+	/** Where inline images are moved; without one, images stay inline as before. */
+	private imageStore: ImageAttachmentStore | undefined;
+	/** Lines the last file load skipped; see {@link getLoadDiagnostics}. */
+	private skippedLines = 0;
 
 	private constructor(
 		cwd: string,
@@ -866,7 +1116,7 @@ export class SessionManager {
 		sessionFile: string | undefined,
 		persist: boolean,
 		newSessionOptions?: NewSessionOptions,
-		preloadedFileEntries?: FileEntry[],
+		preloadedFile?: LoadedSessionFile,
 	) {
 		this.cwd = resolvePath(cwd);
 		this.sessionDir = normalizePath(sessionDir);
@@ -876,7 +1126,7 @@ export class SessionManager {
 		}
 
 		if (sessionFile) {
-			this._setSessionFile(sessionFile, preloadedFileEntries);
+			this._setSessionFile(sessionFile, preloadedFile);
 		} else {
 			this.newSession(newSessionOptions);
 		}
@@ -887,10 +1137,11 @@ export class SessionManager {
 		this._setSessionFile(sessionFile);
 	}
 
-	private _setSessionFile(sessionFile: string, preloadedFileEntries?: FileEntry[]): void {
+	private _setSessionFile(sessionFile: string, preloadedFile?: LoadedSessionFile): void {
 		this.sessionFile = resolvePath(sessionFile);
 		if (existsSync(this.sessionFile)) {
-			this.fileEntries = preloadedFileEntries ?? loadEntriesFromFile(this.sessionFile);
+			const loaded = preloadedFile ?? loadSessionFile(this.sessionFile);
+			this.fileEntries = loaded.entries;
 
 			// If file was empty, initialize it with a valid session header. If it was
 			// non-empty but did not parse as a pi session, fail without modifying it.
@@ -910,9 +1161,17 @@ export class SessionManager {
 			this.sessionId = header?.id ?? createSessionId();
 
 			if (migrateToCurrentVersion(this.fileEntries)) {
+				// The migration rewrite keeps only the entries that loaded. When lines
+				// were skipped, copy the original bytes aside first so the rewrite
+				// cannot be the step that loses them.
+				if (loaded.skippedLines > 0 && this.persist) {
+					copyFileSync(this.sessionFile, `${this.sessionFile}.${Date.now()}.unreadable.bak`);
+				}
 				this._rewriteFile();
 			}
+			this.skippedLines = loaded.skippedLines;
 
+			this._attachLoadedImages();
 			this._buildIndex();
 			this.flushed = true;
 		} else {
@@ -947,6 +1206,7 @@ export class SessionManager {
 			...(systemPromptDate ? { systemPromptDate } : {}),
 		};
 		this.fileEntries = [header];
+		this.skippedLines = 0;
 		this.byId.clear();
 		this.labelsById.clear();
 		this.labelTimestampsById.clear();
@@ -1058,16 +1318,40 @@ export class SessionManager {
 		return this.sessionFile;
 	}
 
+	/**
+	 * What loading the current session file left out. `skippedLines` counts
+	 * non-blank lines that were not valid JSON, not entry-shaped, or too long
+	 * to buffer; they are ignored, not repaired. Zero for new sessions.
+	 */
+	getLoadDiagnostics(): SessionLoadDiagnostics {
+		return { skippedLines: this.skippedLines };
+	}
+
+	/**
+	 * Whether the transcript already holds something a reader would miss.
+	 *
+	 * A session file used to be created on the first assistant reply only, so a
+	 * host that stopped while the first turn streamed left nothing behind: the
+	 * header and the prompt had never been written. The file now starts at the
+	 * first prompt or reply; a session that only recorded settings, or was never
+	 * used, still writes nothing.
+	 */
+	private hasConversation(): boolean {
+		return this.fileEntries.some(
+			(entry) => entry.type === "message" && (entry.message?.role === "user" || entry.message?.role === "assistant"),
+		);
+	}
+
 	_persist(entry: SessionEntry): void {
 		if (!this.persist || !this.sessionFile) return;
 
-		const hasAssistant = this.fileEntries.some((e) => e.type === "message" && e.message.role === "assistant");
-		if (!hasAssistant) {
+		if (!this.hasConversation()) {
 			if (this.flushed) {
 				appendFileSync(this.sessionFile, `${JSON.stringify(entry)}\n`);
 				this._notifyFilePersisted(this.sessionFile, "append");
 			} else {
-				// Mark as not flushed so when assistant arrives, all entries get written
+				// Still nothing to lose: the header and these settings entries are
+				// written together with the first prompt in the branch below.
 				this.flushed = false;
 			}
 			return;
@@ -1090,7 +1374,59 @@ export class SessionManager {
 		}
 	}
 
+	/**
+	 * Move every image of this session out of history into `store`: loaded
+	 * entries now (their file is not rewritten; an occurrence is named
+	 * `<entry id>:<index>`, so it is the same on every load) and appended
+	 * entries as they are written. Consumers that need pixels read them back
+	 * through the store (see `image-store.ts`); requests read them per request.
+	 */
+	setImageAttachmentStore(store: ImageAttachmentStore | undefined): void {
+		this.imageStore = store;
+		this._attachLoadedImages();
+	}
+
+	/** The store this session moves its images to, if any. */
+	getImageAttachmentStore(): ImageAttachmentStore | undefined {
+		return this.imageStore;
+	}
+
+	private _attachLoadedImages(): void {
+		if (!this.imageStore) return;
+		for (const entry of this.fileEntries) {
+			if (entry.type !== "session") this._attachEntryImages(entry);
+		}
+	}
+
+	/** Replace an entry's inline images with attachment references, in place on the entry it owns. */
+	private _attachEntryImages(entry: SessionEntry): void {
+		const store = this.imageStore;
+		if (!store) return;
+		const occurrence = (index: number) => `${entry.id}:${index}`;
+		if (entry.type === "custom_message") {
+			if (Array.isArray(entry.content)) entry.content = store.attachContent(entry.content, occurrence);
+			return;
+		}
+		if (entry.type !== "message") return;
+		// Loaded entries are shape-checked; still never dereference a missing message.
+		const message = entry.message as { content?: unknown; details?: unknown; role?: unknown } | undefined;
+		if (!message || typeof message !== "object" || !Array.isArray(message.content)) return;
+		const content = store.attachContent(message.content as (TextContent | ImageContent)[], occurrence);
+		// A tool's details may copy its content (an MCP result does), images included.
+		const details =
+			message.role === "toolResult"
+				? store.attachDetails(message.details, (index) => `${entry.id}:details:${index}`)
+				: message.details;
+		if (content !== message.content || details !== message.details)
+			entry.message = {
+				...entry.message,
+				content,
+				...(details === undefined ? {} : { details }),
+			} as typeof entry.message;
+	}
+
 	private _appendEntry(entry: SessionEntry): void {
+		this._attachEntryImages(entry);
 		const previousLeaf = this.leafId;
 		const previousFlushed = this.flushed;
 		this.fileEntries.push(entry);
@@ -1156,7 +1492,7 @@ export class SessionManager {
 	/** Append a compaction summary as child of current leaf, then advance leaf. Returns entry id. */
 	appendCompaction<T = unknown>(
 		summary: string,
-		firstKeptEntryId: string,
+		firstKeptEntryId: string | undefined,
 		tokensBefore: number,
 		details?: T,
 		fromHook?: boolean,
@@ -1226,6 +1562,7 @@ export class SessionManager {
 	 * @param content Message content (string or TextContent/ImageContent array)
 	 * @param display Whether to show in TUI (true = styled display, false = hidden)
 	 * @param details Optional extension-specific metadata (not sent to LLM)
+	 * @param timestamp Epoch milliseconds for the live message and persisted entry
 	 * @returns Entry id
 	 */
 	appendCustomMessageEntry<T = unknown>(
@@ -1233,6 +1570,7 @@ export class SessionManager {
 		content: string | (TextContent | ImageContent)[],
 		display: boolean,
 		details?: T,
+		timestamp?: number,
 	): string {
 		const entry: CustomMessageEntry<T> = {
 			type: "custom_message",
@@ -1242,7 +1580,7 @@ export class SessionManager {
 			details,
 			id: generateId(this.byId),
 			parentId: this.leafId,
-			timestamp: new Date().toISOString(),
+			timestamp: new Date(timestamp ?? Date.now()).toISOString(),
 		};
 		this._appendEntry(entry);
 		return entry.id;
@@ -1342,7 +1680,8 @@ export class SessionManager {
 	 * Uses tree traversal from current leaf.
 	 */
 	buildSessionContext(): SessionContext {
-		return buildSessionContext(this.getEntries(), this.leafId, this.byId);
+		const transcriptPath = this.persist && this.flushed ? this.sessionFile : undefined;
+		return buildSessionContext(this.getEntries(), this.leafId, this.byId, transcriptPath);
 	}
 
 	/**
@@ -1551,15 +1890,14 @@ export class SessionManager {
 			this.fileEntries = [header, ...pathWithoutLabels, ...labelEntries, ...lineage];
 			this.sessionId = newSessionId;
 			this.sessionFile = newSessionFile;
+			this.skippedLines = 0;
 			this._buildIndex();
 
-			// Only write the file now if it contains an assistant message.
-			// Otherwise defer to _persist(), which creates the file on the
-			// first assistant response, matching the newSession() contract
-			// and avoiding the duplicate-header bug when _persist()'s
-			// no-assistant guard later resets flushed to false.
-			const hasAssistant = this.fileEntries.some((e) => e.type === "message" && e.message.role === "assistant");
-			if (hasAssistant) {
+			// The branch is a new transcript from the moment it carries a prompt or
+			// a reply. An empty branch still defers to _persist(), which writes the
+			// header together with the first conversation entry instead of leaving
+			// a file that says nothing.
+			if (this.hasConversation()) {
 				this._rewriteFile();
 				this.flushed = true;
 			} else {
@@ -1586,6 +1924,7 @@ export class SessionManager {
 		}
 		this.fileEntries = [header, ...pathWithoutLabels, ...labelEntries];
 		this.sessionId = newSessionId;
+		this.skippedLines = 0;
 		this._buildIndex();
 		return undefined;
 	}
@@ -1609,7 +1948,7 @@ export class SessionManager {
 	static open(path: string, sessionDir?: string, cwdOverride?: string): SessionManager {
 		const resolvedPath = resolvePath(path);
 		let header: SessionHeader | null = null;
-		let preloadedFileEntries: FileEntry[] | undefined;
+		let preloadedFile: LoadedSessionFile | undefined;
 		if (cwdOverride === undefined && existsSync(resolvedPath)) {
 			try {
 				header = readSessionHeader(resolvedPath);
@@ -1617,15 +1956,15 @@ export class SessionManager {
 				if (!(error instanceof SessionHeaderScanLimitError)) throw error;
 				// The bounded scan is only a discovery optimization. A full load remains
 				// authoritative for legacy files with very large headers or prefixes.
-				preloadedFileEntries = loadEntriesFromFile(resolvedPath);
-				const firstEntry = preloadedFileEntries[0];
+				preloadedFile = loadSessionFile(resolvedPath);
+				const firstEntry = preloadedFile.entries[0];
 				header = firstEntry?.type === "session" ? firstEntry : null;
 			}
 		}
 		const cwd = cwdOverride ?? (header ? getSessionHeaderCwd(header) : undefined) ?? process.cwd();
 		// If no sessionDir provided, derive from file's parent directory
 		const dir = sessionDir ? normalizePath(sessionDir) : resolve(resolvedPath, "..");
-		return new SessionManager(cwd, dir, resolvedPath, true, undefined, preloadedFileEntries);
+		return new SessionManager(cwd, dir, resolvedPath, true, undefined, preloadedFile);
 	}
 
 	/**

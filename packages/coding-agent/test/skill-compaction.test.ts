@@ -13,7 +13,7 @@ afterEach(() => {
 
 async function makeHarness(paths: string[] = []) {
 	const harness = await createHarness({
-		settings: { compaction: { keepRecentTokens: 1 } },
+		settings: { compaction: {} },
 		resourceLoader: {
 			...createTestResourceLoader(),
 			getSkills: () => ({

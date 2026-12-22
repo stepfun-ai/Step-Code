@@ -75,8 +75,22 @@ export interface AgentSessionRuntimeHost {
 		options?: { position?: "before" | "at"; withSession?: (ctx: ReplacedSessionContext) => Promise<void> },
 	): Promise<{ cancelled: boolean; selectedText?: string }>;
 	importFromJsonl(inputPath: string, cwdOverride?: string): Promise<{ cancelled: boolean }>;
-	dispose(): Promise<void>;
+	/**
+	 * Tear this runtime down.
+	 *
+	 * `quit` means the conversation is over (the host is exiting, or the session
+	 * is being deleted), so extensions may release what the session owns.
+	 * `reclaim` means the host is only dropping a live object — an idle sweep, or
+	 * a rebuild after a credential changed — and the same session comes back with
+	 * the same id on the next request, so nothing that belongs to the
+	 * conversation may be released. Defaults to `quit` for a host that has no
+	 * distinction to make.
+	 */
+	dispose(reason?: SessionShutdownReason): Promise<void>;
 }
+
+/** Why a runtime is torn down. Only `quit` ends the conversation. */
+export type SessionShutdownReason = "quit" | "reclaim";
 
 /**
  * Thrown when /import references a JSONL file path that does not exist.
@@ -425,9 +439,7 @@ export class AgentSessionRuntime implements AgentSessionRuntimeHost {
 				}
 
 				if (!existsSync(currentSessionFile)) {
-					throw new Error(
-						"This session has not been saved yet. Wait for the first assistant response before cloning or forking it.",
-					);
+					throw new Error("This session has not been saved yet. Send a prompt before cloning or forking it.");
 				}
 				const sessionManager = this.sessionManagerFactory.open(currentSessionFile, sessionDir);
 				const forkedSessionPath = sessionManager.createBranchedSession(targetLeafId);
@@ -516,7 +528,7 @@ export class AgentSessionRuntime implements AgentSessionRuntimeHost {
 		});
 	}
 
-	async dispose(): Promise<void> {
+	async dispose(reason: SessionShutdownReason = "quit"): Promise<void> {
 		if (this.disposePromise) {
 			await this.disposePromise;
 			return;
@@ -534,7 +546,7 @@ export class AgentSessionRuntime implements AgentSessionRuntimeHost {
 				if (!this.currentSessionDisposed) {
 					await emitSessionShutdownEvent(session.extensionRunner, {
 						type: "session_shutdown",
-						reason: "quit",
+						reason,
 					});
 					this.beforeSessionInvalidate?.();
 					session.dispose();

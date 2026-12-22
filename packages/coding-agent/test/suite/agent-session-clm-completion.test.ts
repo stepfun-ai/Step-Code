@@ -82,7 +82,6 @@ describe("CLM task completion", () => {
 				compaction: {
 					contextProjection: "clm-v1",
 					reserveTokens: 8192,
-					keepRecentTokens: 1000,
 				},
 			},
 		});
@@ -150,7 +149,7 @@ describe("CLM task completion", () => {
 			const h = await createHarness({
 				settings: {
 					compaction: { contextProjection: "clm-v1" },
-					retry: { maxRetries, baseDelayMs: 1 },
+					retry: { maxRetries, baseDelayMs: 1, maxElapsedMs: 0 },
 				},
 				tools: [review],
 			});

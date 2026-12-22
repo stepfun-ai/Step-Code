@@ -94,6 +94,9 @@ describe("ExtensionRunner", () => {
 		isProjectTrusted: () => true,
 		getSignal: () => undefined,
 		abort: () => {},
+		stopTask: () => {},
+		resumeTask: () => {},
+		isTaskStopped: () => false,
 		hasPendingMessages: () => false,
 		hasPendingUserDecision: () => false,
 		registerAutomaticTurnGuard: () => () => {},
@@ -521,6 +524,39 @@ describe("ExtensionRunner", () => {
 			expect(ctx.signal?.aborted).toBe(true);
 		});
 
+		it("wires task-stop actions and rejects them through a stale context", async () => {
+			const result = await discoverAndLoadExtensions([], tempDir, tempDir);
+			const runner = new ExtensionRunner(result.extensions, result.runtime, tempDir, sessionManager, modelRegistry);
+			let stopped = false;
+			const stopTask = vi.fn(() => {
+				stopped = true;
+			});
+			const resumeTask = vi.fn(() => {
+				stopped = false;
+			});
+			const isTaskStopped = vi.fn(() => stopped);
+			runner.bindCore(extensionActions, {
+				...extensionContextActions,
+				stopTask,
+				resumeTask,
+				isTaskStopped,
+			});
+
+			const ctx = runner.createContext();
+			expect(ctx.isTaskStopped()).toBe(false);
+			ctx.stopTask("repeated_tool_calls");
+			expect(stopTask).toHaveBeenCalledWith("repeated_tool_calls");
+			expect(ctx.isTaskStopped()).toBe(true);
+			ctx.resumeTask();
+			expect(resumeTask).toHaveBeenCalledOnce();
+			expect(ctx.isTaskStopped()).toBe(false);
+
+			runner.invalidate();
+			expect(() => ctx.stopTask("single_turn_loop")).toThrow(/stale/);
+			expect(() => ctx.resumeTask()).toThrow(/stale/);
+			expect(() => ctx.isTaskStopped()).toThrow(/stale/);
+		});
+
 		it("exposes print mode and hasUI false by default", async () => {
 			const result = await discoverAndLoadExtensions([], tempDir, tempDir);
 			const runner = new ExtensionRunner(result.extensions, result.runtime, tempDir, sessionManager, modelRegistry);
@@ -563,6 +599,28 @@ describe("ExtensionRunner", () => {
 			const ctx = runner.createContext();
 			expect(ctx.mode).toBe("tui");
 			expect(ctx.hasUI).toBe(true);
+		});
+	});
+
+	describe("task_stop", () => {
+		it("dispatches the public event to extension handlers", async () => {
+			const extensionPath = path.join(extensionsDir, "task-stop.ts");
+			fs.writeFileSync(
+				extensionPath,
+				`export default function(pi) {
+					pi.on("task_stop", (event) => { globalThis.__taskStopEvent = event; });
+				}`,
+			);
+			const loaded = await loadExtensions([extensionPath], tempDir);
+			expect(loaded.errors).toEqual([]);
+			const runner = new ExtensionRunner(loaded.extensions, loaded.runtime, tempDir, sessionManager, modelRegistry);
+			runner.bindCore(extensionActions, extensionContextActions);
+			const event = { type: "task_stop", reason: "single_turn_loop" } as const;
+
+			await runner.emit(event);
+
+			expect((globalThis as { __taskStopEvent?: unknown }).__taskStopEvent).toEqual(event);
+			delete (globalThis as { __taskStopEvent?: unknown }).__taskStopEvent;
 		});
 	});
 

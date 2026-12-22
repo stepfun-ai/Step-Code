@@ -35,7 +35,7 @@ describe("issue #7253: manual compaction during an active response", () => {
 
 		const harness = await createHarness({
 			models: [{ id: "faux-1", contextWindow: 1000, maxTokens: 1000 }],
-			settings: { compaction: { contextProjection: "off", enabled: true, reserveTokens: 200, keepRecentTokens: 2 } },
+			settings: { compaction: { contextProjection: "off", enabled: true, reserveTokens: 200 } },
 			tools: [createNoopTool()],
 			extensionFactories: [
 				(pi) => {

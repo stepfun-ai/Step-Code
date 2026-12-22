@@ -17,7 +17,14 @@ import {
 	textUtf8ByteLength,
 	uuidv7,
 } from "@step-harness/providers";
-import type { AssistantMessage, Context, Model, SimpleStreamOptions, Usage } from "@step-harness/providers/compat";
+import type {
+	AssistantMessage,
+	Context,
+	Message,
+	Model,
+	SimpleStreamOptions,
+	Usage,
+} from "@step-harness/providers/compat";
 import { completeSimple } from "@step-harness/providers/compat";
 import { convertToLlm } from "../messages.ts";
 import {
@@ -26,16 +33,6 @@ import {
 	type SessionEntry,
 	sessionEntryToContextMessages,
 } from "../session-manager.ts";
-import {
-	collectRetainedUserMessages,
-	type ExecutedCommandRecord,
-	extractExecutedCommands,
-	formatExecutedCommands,
-	formatRetainedUserMessages,
-	readSavedExecutedCommands,
-	readSavedRetainedUserMessages,
-	stripExecutedCommands,
-} from "./retained-evidence.ts";
 import {
 	collectSkillInstructions,
 	formatSkillInstructions,
@@ -62,12 +59,10 @@ import {
 } from "./summary-policy.ts";
 import {
 	computeFileLists,
-	computeReadFileRanges,
 	createFileOps,
-	extractFileOpsFromMessages,
+	extractFileOpsFromMessage,
 	type FileOperations,
 	formatFileOperations,
-	readSavedReadFileRanges,
 	SUMMARIZATION_SYSTEM_PROMPT,
 	safeJsonStringify,
 	serializeConversation,
@@ -80,41 +75,34 @@ import {
 export interface CompactionStageUsage {
 	/** Provider usage from the history summarization stage, when it ran. */
 	history?: Usage;
-	/** Provider usage from the split-turn prefix summarization stage, when it ran. */
-	turnPrefix?: Usage;
 }
 
 /** Output-truncation recovery steps recorded per compaction stage, when any ran. */
 export interface CompactionStageDegradations {
 	history?: string[];
-	turnPrefix?: string[];
 }
 
-/** Details stored in CompactionEntry.details for file tracking, retained evidence, and summary-size telemetry. */
+/** Details stored in CompactionEntry.details for file tracking and summary-size telemetry. */
 export interface CompactionDetails {
 	readFiles: string[];
 	modifiedFiles: string[];
-	/** Partial read line ranges for read-only files (omitted when read in full). */
-	readFileRanges?: Record<string, string[]>;
-	/** Deterministic ledger of shell commands executed across compacted turns. */
-	executedCommands?: ExecutedCommandRecord[];
-	/** Verbatim recent user messages preserved from compacted history, oldest to newest. */
-	retainedUserMessages?: string[];
 	/** Loaded skill instructions carried across successive compactions. */
 	activeSkills?: SkillInstruction[];
-	/** Estimated token length of the accepted summary text (excluding injected skills and command ledger). */
+	/** Estimated token length of the accepted summary text (excluding injected skills). */
 	summaryTokens?: number;
 	/** Estimated token length of the previous summary folded into this compaction, if any. */
 	previousSummaryTokens?: number;
 	/** Resolved prompt target for this compaction (not an HTTP max_tokens cap). */
 	summaryTargetTokens?: number;
-	/** Resolved prompt ceiling guideline for this compaction (not an HTTP max_tokens cap). */
+	/** Resolved prompt ceiling guideline for this compaction. */
 	summaryPromptCeilingTokens?: number;
+	/** HTTP output cap selected for each summary request, including reasoning. */
+	summaryRequestMaxTokens?: number;
 	/** Model output token cap shared between reasoning and summary body, if finite. */
 	modelOutputCapTokens?: number;
 	/** True when the accepted summary exceeded `summaryPromptCeilingTokens`. */
 	summaryOverBudget?: boolean;
-	/** Per-stage provider usage (distinguishes history and turn-prefix calls). */
+	/** Per-stage provider usage. */
 	stageUsage?: CompactionStageUsage;
 	/** Output-truncation recovery steps applied per stage, omitted when none ran. */
 	degradations?: CompactionStageDegradations;
@@ -136,13 +124,8 @@ function extractFileOperations(
 		if (!prevCompaction.fromHook && prevCompaction.details) {
 			// fromHook field kept for session file compatibility
 			const details = prevCompaction.details as CompactionDetails;
-			const savedRanges = readSavedReadFileRanges(details);
 			if (Array.isArray(details.readFiles)) {
-				for (const f of details.readFiles) {
-					fileOps.read.add(f);
-					const ranges = savedRanges[f];
-					fileOps.readRanges?.set(f, new Set(ranges && ranges.length > 0 ? ranges : ["full"]));
-				}
+				for (const f of details.readFiles) fileOps.read.add(f);
 			}
 			if (Array.isArray(details.modifiedFiles)) {
 				for (const f of details.modifiedFiles) fileOps.edited.add(f);
@@ -150,8 +133,10 @@ function extractFileOperations(
 		}
 	}
 
-	// Extract from tool calls and paired tool results in messages
-	extractFileOpsFromMessages(messages, fileOps);
+	// Extract from tool calls in messages
+	for (const msg of messages) {
+		extractFileOpsFromMessage(msg, fileOps);
+	}
 
 	return fileOps;
 }
@@ -174,7 +159,8 @@ function getMessageFromEntryForCompaction(entry: SessionEntry): AgentMessage | u
 /** Result from compact() - SessionManager adds uuid/parentUuid when saving */
 export interface CompactionResult<T = unknown> {
 	summary: string;
-	firstKeptEntryId: string;
+	/** Absent when the summary replaces the whole span and keeps no messages. */
+	firstKeptEntryId?: string;
 	tokensBefore: number;
 	estimatedTokensAfter?: number;
 	/** Usage from the LLM call(s) that generated this summary, if available */
@@ -213,7 +199,6 @@ function combineUsage(first: Usage, second: Usage): Usage {
 export interface CompactionSettings {
 	enabled: boolean;
 	reserveTokens: number;
-	keepRecentTokens: number;
 	/**
 	 * Token target for the generated summary. Undefined uses
 	 * {@link DEFAULT_COMPACTION_SUMMARY_TARGET_TOKENS}; the model's output cap
@@ -225,9 +210,8 @@ export interface CompactionSettings {
 export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
 	enabled: true,
 	// Reserve room for the next response when choosing the automatic trigger.
-	// Summary output is sized separately by the provider.
+	// Summary output is sized separately by the resolved summary budget.
 	reserveTokens: 24576,
-	keepRecentTokens: 20000,
 	summaryTargetTokens: DEFAULT_COMPACTION_SUMMARY_TARGET_TOKENS,
 };
 
@@ -385,257 +369,68 @@ export function estimateTokens(message: AgentMessage): number {
 		case "bashExecution": {
 			return estimateTextTokens(message.command) + estimateTextTokens(message.output);
 		}
-		case "branchSummary": {
-			return estimateTextTokens(message.summary);
-		}
+		case "branchSummary":
 		case "compactionSummary": {
-			return (
-				estimateTextTokens(message.summary) +
-				estimateTextTokens(formatRetainedUserMessages(message.retainedUserMessages))
-			);
+			return estimateTextTokens(message.summary);
 		}
 	}
 
 	return 0;
 }
 
-function isCutPointMessage(message: AgentMessage): boolean {
-	switch (message.role) {
-		case "user":
-		case "assistant":
-		case "bashExecution":
-		case "custom":
-		case "branchSummary":
-		case "compactionSummary":
-			return true;
-		case "toolResult":
-			return false;
-	}
-	return false;
-}
-
-function isTurnStartMessage(message: AgentMessage): boolean {
-	switch (message.role) {
-		case "user":
-		case "bashExecution":
-		case "custom":
-		case "branchSummary":
-		case "compactionSummary":
-			return true;
-		case "assistant":
-		case "toolResult":
-			return false;
-	}
-	return false;
-}
-
-function isTurnStartEntry(entry: SessionEntry): boolean {
-	if (entry.type === "compaction") {
-		return false;
-	}
-	return sessionEntryToContextMessages(entry).some(isTurnStartMessage);
-}
-
-/**
- * Find valid cut points: indices of context-visible user-like or assistant messages.
- * Never cut at tool results (they must follow their tool call).
- * When we cut at an assistant message with tool calls, its tool results follow it
- * and will be kept.
- */
-function findValidCutPoints(entries: SessionEntry[], startIndex: number, endIndex: number): number[] {
-	const cutPoints: number[] = [];
-	for (let i = startIndex; i < endIndex; i++) {
-		const entry = entries[i];
-		if (entry.type === "compaction") {
-			continue;
-		}
-		if (sessionEntryToContextMessages(entry).some(isCutPointMessage)) {
-			cutPoints.push(i);
-		}
-	}
-	return cutPoints;
-}
-
-/**
- * Find the context-visible user-role message that starts the turn containing the given entry index.
- * Returns -1 if no turn start found before the index.
- */
-export function findTurnStartIndex(entries: SessionEntry[], entryIndex: number, startIndex: number): number {
-	for (let i = entryIndex; i >= startIndex; i--) {
-		if (isTurnStartEntry(entries[i])) {
-			return i;
-		}
-	}
-	return -1;
-}
-
-export interface CutPointResult {
-	/** Index of first entry to keep */
-	firstKeptEntryIndex: number;
-	/** Index of user message that starts the turn being split, or -1 if not splitting */
-	turnStartIndex: number;
-	/** Whether this cut splits a turn (cut point is not a user message) */
-	isSplitTurn: boolean;
-}
-
-/**
- * Find the cut point in session entries that keeps approximately `keepRecentTokens`.
- *
- * Algorithm: Walk backwards from newest, accumulating estimated message sizes.
- * Stop when we've accumulated >= keepRecentTokens. Cut at that point.
- *
- * Can cut at user OR assistant messages (never tool results). When cutting at an
- * assistant message with tool calls, its tool results come after and will be kept.
- *
- * Returns CutPointResult with:
- * - firstKeptEntryIndex: the entry index to start keeping from
- * - turnStartIndex: if cutting mid-turn, the user message that started that turn
- * - isSplitTurn: whether we're cutting in the middle of a turn
- *
- * Only considers entries between `startIndex` and `endIndex` (exclusive).
- */
-export function findCutPoint(
-	entries: SessionEntry[],
-	startIndex: number,
-	endIndex: number,
-	keepRecentTokens: number,
-): CutPointResult {
-	const cutPoints = findValidCutPoints(entries, startIndex, endIndex);
-
-	if (cutPoints.length === 0) {
-		return { firstKeptEntryIndex: startIndex, turnStartIndex: -1, isSplitTurn: false };
-	}
-
-	// Walk backwards from newest, accumulating estimated message sizes
-	let accumulatedTokens = 0;
-	let cutIndex = cutPoints[0]; // Default: keep from first message (not header)
-
-	for (let i = endIndex - 1; i >= startIndex; i--) {
-		const entry = entries[i];
-		const messageTokens = sessionEntryToContextMessages(entry).reduce(
-			(sum, message) => sum + estimateTokens(message),
-			0,
-		);
-		if (messageTokens === 0) continue;
-		accumulatedTokens += messageTokens;
-
-		// Check if we've exceeded the budget
-		if (accumulatedTokens >= keepRecentTokens) {
-			// Closest valid cut point at or after this entry. When the newest message alone exceeds
-			// the budget and is a tool result (never a cut point), nothing qualifies; keep from the
-			// newest cut point instead of keeping everything, which left nothing to summarize.
-			cutIndex = cutPoints.find((candidate) => candidate >= i) ?? cutPoints[cutPoints.length - 1];
-			break;
-		}
-	}
-
-	// Scan backwards from cutIndex to include adjacent metadata entries that do not affect context.
-	while (cutIndex > startIndex) {
-		const prevEntry = entries[cutIndex - 1];
-		// Stop at compaction boundaries or context-visible entries.
-		if (prevEntry.type === "compaction" || sessionEntryToContextMessages(prevEntry).length > 0) {
-			break;
-		}
-		cutIndex--;
-	}
-
-	// Determine if this is a split turn. The metadata entries pulled in above
-	// (trace records such as `step.turn` or `step.usage_provenance` written after a
-	// reply) carry no message, so whether the cut starts a turn is decided by the
-	// first kept entry that the model actually sees.
-	let visibleIndex = cutIndex;
-	while (visibleIndex < endIndex - 1 && sessionEntryToContextMessages(entries[visibleIndex]).length === 0) {
-		visibleIndex++;
-	}
-	const cutEntry = entries[visibleIndex];
-	const startsTurn = isTurnStartEntry(cutEntry);
-	const turnStartIndex = startsTurn ? -1 : findTurnStartIndex(entries, cutIndex, startIndex);
-
-	return {
-		firstKeptEntryIndex: cutIndex,
-		turnStartIndex,
-		isSplitTurn: !startsTurn && turnStartIndex !== -1,
-	};
-}
-
 // ============================================================================
 // Summarization
 // ============================================================================
 
-/** Shared 8-section handoff format used by every compaction summary prompt. */
-const SUMMARY_FORMAT = `## User Goal
-[The user's active objective(s) and acceptance criteria, preserving the user's own wording where it matters. List multiple goals as separate items. Do not present completed or abandoned goals as active.]
-
-## Current State
-### Done
-- [Completed item — with its concrete result: what changed, where, and the evidence]
-
-### In Progress
-- [Started but unfinished item — with exactly where it stands and what remains]
-
-### Blocked
-- [Blocked item — with the precise blocker; or "(none)"]
-
-## Files & Artifacts
-- [\`path/to/file\` — read (with key findings/line ranges) or created/modified/deleted/reverted; key functions/classes touched and why this file matters to the goal]
-
-## Verification
-- [Command or test that was run → PASS/FAIL/BLOCKED, exit code, and the most diagnostic output or error lines verbatim (plus whether code changed after the run); or "(none run)"]
-
-## Decisions & Constraints
-- [User preference / technical decision / environment constraint — with brief rationale. Mark user-stated requirements vs your own inference (e.g. "(inferred)").]
-
-## Failed Approaches
-- [Approach that failed or was ruled out → why it failed (with the exact error where available) and what would have to change before retrying; or "(none)"]
-
-## Next Actions
-1. [Concrete next step: the action, the target file/command, and how to tell it is done]
-
-## References
-- [Issue/PR links, log or artifact paths, or other pointers that help resume the work; or "(none)"]`;
-
-/** Fidelity rules appended to every compaction summary prompt. */
-const SUMMARY_DETAIL_RULES = `Detail requirements:
-1. Preserve high-value strings EXACTLY: file paths, function/class names, commands, flags, exit codes, and error message lines must appear verbatim, never paraphrased.
-2. Prefer results over process: record outcomes and current state ("test X fails with Y"), not a play-by-play of the steps taken.
-3. Keep negative information: failures, dead ends, and disproven hypotheses are as important as successes — they stop the next model from repeating them.
-4. Separate facts from inference: if something was not directly observed in the conversation, label it as inferred or unverified.
-5. No empty statements: "fixed the bug" or "made progress" is useless — every item must say what changed, where, and what evidence supports it.
-6. If you must shorten, first cut repetition, rhetoric, and background that is closed or superseded; cut the active User Goal, Verification results, and Next Actions last.
-7. State completed reads and command runs as concrete, verifiable evidence (file path + key findings/lines read, exact command + exit code + diagnostic output). Avoid bare negative warnings such as "Do not rerun ..." or "Do not re-read ..."; instead record the observed state so the next model has what it needs without guessing.`;
+/**
+ * Claude Code's 9-section summary format (`from`, the variant its automatic and full `/compact`
+ * compactions use). Section text is Claude Code 2.1.197's, verbatim where it applies to us; the
+ * one addition is the harness-frame exclusion in section 6, because `convertToLlm` maps our
+ * `custom` messages into the user role and Claude Code has no such messages.
+ */
+const SUMMARY_FORMAT = `1. Primary Request and Intent: Capture all of the user's explicit requests and intents in detail
+2. Key Technical Concepts: List all important technical concepts, technologies, and frameworks discussed.
+3. Files and Code Sections: Enumerate specific files and code sections examined, modified, or created. Pay special attention to the most recent messages and include full code snippets where applicable and include a summary of why this file read or edit is important. For earlier requests that are already completely finished and unrelated to current work, keep only file paths and concise conclusions — condense or drop old code snippets instead of carrying them forward across compactions (exact details remain in the session transcript).
+4. Errors and fixes: List all errors you ran into, and how you fixed them. Pay special attention to specific user feedback that you received, especially if the user told you to do something differently.
+5. Problem Solving: Document problems solved and any ongoing troubleshooting efforts.
+6. All user messages: List ALL user messages that are not tool results. These are critical for understanding the users' feedback and changing intent. Preserve any security-relevant instructions or constraints verbatim so they remain in effect after compaction. Skip frames the harness injected into the user role instead of the person — \`<system-reminder>\` runtime-context snapshots, background or notification deliveries, working-context status notes, recovery prompts, and this summarization request itself — and state any requirement a non-summarization frame carries under 1. Primary Request and Intent (do not record this summarization request or its no-tool instruction in section 1 or 6).
+7. Pending Tasks: Outline any pending tasks that you have explicitly been asked to work on.
+8. Current Work: Describe in detail precisely what was being worked on immediately before this summary request, paying special attention to the most recent messages from both user and assistant. Include file names and code snippets where applicable.
+9. Optional Next Step: List the next step that you will take that is related to the most recent work you were doing. IMPORTANT: ensure that this step is DIRECTLY in line with the user's most recent explicit requests, and the task you were working on immediately before this summary request. If your last task was concluded, then only list next steps if they are explicitly in line with the users request. Do not start on tangential requests or really old requests that were already completed without confirming with the user first.
+                       If there is a next step, include direct quotes from the most recent conversation showing exactly what task you were working on and where you left off. This should be verbatim to ensure there's no drift in task interpretation.`;
 
 const SUMMARIZATION_PROMPT_HEAD = `The messages above are a conversation to summarize. Produce a structured handoff summary that the next model instance will use to continue the work. The summarized messages will be discarded: your summary replaces them entirely.
+
+Use this EXACT format:`;
+
+const WARM_SUMMARIZATION_PROMPT_HEAD = `The conversation above is this session, and it is about to be replaced by your summary. Produce a structured handoff summary that the next model instance will use to continue the work. If the conversation starts with an earlier compaction summary, fold it in: preserve active goals, constraints, and modified or relevant code, but condense completed historical requests to outcomes and file-path indexes instead of carrying old code snippets forward.
+
+Respond with TEXT ONLY. Do NOT call any tools: a tool call is rejected and wastes this turn.
 
 Use this EXACT format:`;
 
 const UPDATE_SUMMARIZATION_PROMPT_HEAD = `The messages above are NEW conversation messages to incorporate into the existing handoff summary provided in <previous-summary> tags.
 
 Update the summary so it remains a complete handoff for the next model instance. RULES:
-- PRESERVE the User Goal, Verification results and Next Actions that are still active.
-- Move items from "In Progress" to "Done" ONLY when the new messages provide concrete evidence of completion; otherwise update where they stand.
-- CONSOLIDATE the previous summary instead of copying it forward: a Done item whose result is no longer referenced by any active goal or Next Action collapses to one line (path or identifier plus outcome), duplicates merge, and still-active file findings and verification outcomes stay intact.
-- Drop facts, references and failed approaches that newer messages have superseded.
-- Do NOT repeat or re-expand Failed Approaches already recorded; keep each recorded once and add newly failed approaches.
-- ADD new files, verification results, decisions, and constraints from the new messages.
+- PRESERVE what the previous summary recorded under 1, 2, and 3 for active or unresolved goals. For earlier requests that are already completely finished and unrelated to current work, condense them to outcomes and file-path indexes instead of carrying old code snippets forward verbatim.
+- Move a 7. Pending Tasks item out only when the new messages prove it is done, and record the completion there in 8. Current Work; otherwise update where it stands.
+- Do NOT repeat or re-expand an error already recorded under 4. Errors and fixes; add newly encountered errors with how they were fixed.
+- REPLACE 8. Current Work and 9. Optional Next Step with what the new messages establish, instead of appending to the stale ones.
+- ADD new files and code sections, technical concepts, and decisions the new messages introduce.
 - PRESERVE exact file paths, function names, commands, exit codes, and error lines.
 
 Use this EXACT format:`;
 
-const TURN_PREFIX_SUMMARIZATION_PROMPT_HEAD = `The messages above are the PREFIX of a single turn that was too large to keep in context. The most recent part of the turn (the suffix) is retained verbatim; your summary replaces only this prefix and is read together with the retained suffix.
-
-Produce a structured handoff summary of the prefix so the next model instance can understand the retained suffix and finish the turn. Scope every section to this turn's prefix; use "(none)" where the prefix has nothing to report.
-
-Use this EXACT format:`;
-
-/** Prompt-level length budget rule appended to {@link SUMMARY_DETAIL_RULES}. */
+/** Prompt-level length budget rule appended to compaction summary prompts. */
 const summaryLengthRule = (targetTokens: number, promptCeilingTokens: number): string =>
 	[
 		`Length budget: aim for at most ${targetTokens} tokens and do not exceed ${promptCeilingTokens} tokens.`,
 		` Keep the summary within this budget: the model's output cap is shared with reasoning, and a response that hits the output cap is truncated and discarded, forcing a retry.`,
-		` When you are over budget, cut in the order of rule 6. Every line must carry information the next model can act on.`,
+		` When over budget, condense finished earlier work before cutting active goals, user messages, current work, or the next step. Every line must carry information the next model can act on.`,
 	].join("");
+
 /**
- * Build the prompt for a first-time summary.
+ * Build the prompt for a first-time standalone summary.
  *
  * @param budget - prompt-level length budget resolved from the model's output cap
  */
@@ -644,7 +439,18 @@ function buildSummarizationPrompt(budget: SummaryLengthBudget): string {
 
 ${SUMMARY_FORMAT}
 
-${SUMMARY_DETAIL_RULES}
+${summaryLengthRule(budget.targetTokens, budget.promptCeilingTokens)}`;
+}
+
+/**
+ * Build the prompt appended to a warm prefix replay summary.
+ *
+ * @param budget - prompt-level length budget resolved from the model's output cap
+ */
+function buildWarmSummarizationPrompt(budget: SummaryLengthBudget): string {
+	return `${WARM_SUMMARIZATION_PROMPT_HEAD}
+
+${SUMMARY_FORMAT}
 
 ${summaryLengthRule(budget.targetTokens, budget.promptCeilingTokens)}`;
 }
@@ -658,23 +464,6 @@ function buildUpdateSummarizationPrompt(budget: SummaryLengthBudget): string {
 	return `${UPDATE_SUMMARIZATION_PROMPT_HEAD}
 
 ${SUMMARY_FORMAT}
-
-${SUMMARY_DETAIL_RULES}
-
-${summaryLengthRule(budget.targetTokens, budget.promptCeilingTokens)}`;
-}
-
-/**
- * Build the prompt for the prefix of a split turn.
- *
- * @param budget - prompt-level length budget resolved from the model's output cap
- */
-function buildTurnPrefixPrompt(budget: SummaryLengthBudget): string {
-	return `${TURN_PREFIX_SUMMARIZATION_PROMPT_HEAD}
-
-${SUMMARY_FORMAT}
-
-${SUMMARY_DETAIL_RULES}
 
 ${summaryLengthRule(budget.targetTokens, budget.promptCeilingTokens)}`;
 }
@@ -718,10 +507,15 @@ function createSummarizationOptions(
 	signal: AbortSignal | undefined,
 	thinkingLevel: ThinkingLevel | undefined,
 	sessionId: string | undefined,
+	maxTokens: number,
+	thinkingBudgets?: SimpleStreamOptions["thinkingBudgets"],
 ): SimpleStreamOptions {
-	const options: SimpleStreamOptions = { signal, apiKey, headers, env, sessionId };
+	const options: SimpleStreamOptions = { signal, apiKey, headers, env, sessionId, maxTokens };
 	if (model.reasoning && thinkingLevel && thinkingLevel !== "off") {
 		options.reasoning = thinkingLevel;
+		if (thinkingBudgets) {
+			options.thinkingBudgets = thinkingBudgets;
+		}
 	}
 	return options;
 }
@@ -743,11 +537,14 @@ export async function completeSummarization(
 ): Promise<AssistantMessage> {
 	// Avoid cache writes for one-off summaries. Reuse caller-supplied routing when available;
 	// callers without a session ID, including branch summaries, receive a fresh routing ID.
+	// The one exception is a summary that replays the session's own prefix: it marks that with
+	// `skipFinalCacheWrite`, so the cache the conversation already wrote stays readable.
+	const replaysSessionPrefix = options.skipFinalCacheWrite === true;
 	const diagnostics = createSummaryDiagnostics(model, context, options);
 	const startedAt = Date.now();
 	const requestOptions: SimpleStreamOptions = {
 		...options,
-		cacheRetention: "none",
+		cacheRetention: replaysSessionPrefix ? (options.cacheRetention ?? "none") : "none",
 		sessionId: options.sessionId ?? uuidv7(),
 		onPayload: async (payload, requestModel) => {
 			const replacement = await options.onPayload?.(payload, requestModel);
@@ -1038,6 +835,33 @@ async function completeSummaryWithOverflowRecovery(
 	}
 }
 
+/**
+ * A request this session already sent, kept so the summary can replay it as its own prefix. The
+ * provider then reads the prompt cache the conversation wrote instead of billing the history again.
+ */
+export interface WarmSummaryRequest {
+	/** System prompt of that request. */
+	systemPrompt: string;
+	/** Tool definitions of that request, so the cached prefix matches byte for byte. */
+	tools: Context["tools"];
+	/**
+	 * The conversation being summarized, oldest first, already projected the way the outgoing
+	 * request projects it. The summary instruction is appended after these.
+	 */
+	messages: Context["messages"];
+	/** Provider and model the prefix was sent to; a different model cannot read its cache. */
+	provider: string;
+	model: string;
+	/**
+	 * Thinking level the cached prefix was sent with. Replaying under a different effort changes
+	 * the prompt template / cache key on reasoning providers and invalidates the entire prefix
+	 * cache; when omitted, the caller's `thinkingLevel` argument is used.
+	 */
+	thinkingLevel?: ThinkingLevel;
+	/** Custom thinking token budgets sent with that prefix, when configured. */
+	thinkingBudgets?: SimpleStreamOptions["thinkingBudgets"];
+}
+
 /** Generate or update a conversation summary and return its provider usage. */
 export async function generateSummaryWithUsage(
 	currentMessages: AgentMessage[],
@@ -1056,8 +880,41 @@ export async function generateSummaryWithUsage(
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
 	summaryTargetTokens?: number,
+	warm?: WarmSummaryRequest,
 ): Promise<{ text: string; usage: Usage; diagnostics?: SummaryRequestDiagnostics }> {
 	const budget = resolveSummaryLengthBudget(model, summaryTargetTokens);
+	const warmSummary =
+		warm && warm.provider === model.provider && warm.model === model.id
+			? await summarizeWarmPrefix(
+					warm,
+					budget,
+					customInstructions,
+					model,
+					{
+						...createSummarizationOptions(
+							model,
+							apiKey,
+							headers,
+							env,
+							signal,
+							warm.thinkingLevel ?? thinkingLevel,
+							sessionId,
+							budget.requestMaxTokens,
+							warm.thinkingBudgets,
+						),
+						// The replayed prefix is the conversation's own; read its cache and stop the marker at the
+						// last shared message so the appended instruction is not written as a breakpoint.
+						cacheRetention: model.cacheRetention ?? "short",
+						skipFinalCacheWrite: true,
+					},
+					streamFn,
+					retry,
+					callbacks,
+				)
+			: undefined;
+	// Replaying the live prefix is the fast path. When the provider rejects it, or it yields nothing
+	// usable, the serialized form below can still shrink and succeed.
+	if (warmSummary) return warmSummary;
 	// Use update prompt if we have a previous summary, otherwise initial prompt
 	let basePrompt = previousSummary ? buildUpdateSummarizationPrompt(budget) : buildSummarizationPrompt(budget);
 	if (customInstructions) {
@@ -1073,7 +930,16 @@ export async function generateSummaryWithUsage(
 		return promptText + basePrompt;
 	};
 
-	const completionOptions = createSummarizationOptions(model, apiKey, headers, env, signal, thinkingLevel, sessionId);
+	const completionOptions = createSummarizationOptions(
+		model,
+		apiKey,
+		headers,
+		env,
+		signal,
+		thinkingLevel,
+		sessionId,
+		budget.requestMaxTokens,
+	);
 
 	const response = await completeSummaryWithOverflowRecovery(
 		currentMessages,
@@ -1103,7 +969,7 @@ export async function generateSummaryWithUsage(
 	}
 
 	const textContent = contentText(response.content);
-	// Validate model text before split-turn scaffolding or file metadata can make it look nonempty.
+	// Validate model text before file metadata or skill instructions can make it look nonempty.
 	if (textContent.trim().length === 0) {
 		throw summaryFailure("Summarization failed: empty summary (response contained no summary text)", response);
 	}
@@ -1112,45 +978,258 @@ export async function generateSummaryWithUsage(
 	return { text: textContent, usage: response.usage, ...(diagnostics ? { diagnostics } : {}) };
 }
 
+/** Content of the synthetic turn Claude Code prepends after trimming a replayed summary request. */
+const SUMMARY_TRUNCATION_MARKER = "[earlier conversation truncated for compaction retry]";
+/** Replay attempts after the provider rejects the request as too long, as Claude Code does. */
+const SUMMARY_TRUNCATION_ATTEMPTS = 3;
+
+function isTruncationMarker(message: Message): boolean {
+	return contentText(message.content) === SUMMARY_TRUNCATION_MARKER;
+}
+
+/**
+ * Group messages into turns. A turn ends where the next message is not tool output: this message
+ * model reports tool results as their own role, so a user message stands alone and an assistant
+ * message keeps the results it produced. Claude Code's `cOl` can group by user messages because the
+ * Anthropic wire format carries each `tool_result` inside one, which is exactly the assumption that
+ * does not hold here.
+ */
+function groupMessagesByTurn(messages: Message[]): Message[][] {
+	const groups: Message[][] = [];
+	for (const message of messages) {
+		if (groups.length === 0 || message.role !== "toolResult") groups.push([message]);
+		else groups[groups.length - 1]!.push(message);
+	}
+	return groups;
+}
+
+function truncationMarker(): Message {
+	return { role: "user", content: [{ type: "text", text: SUMMARY_TRUNCATION_MARKER }], timestamp: Date.now() };
+}
+
+/**
+ * Shrink a replayed summary request that the provider rejected as too long: drop the oldest turns (a
+ * fifth of them, never all of them) and keep the opening user turn. Claude Code's `cOl` lets that
+ * turn drop because it trims to a token budget parsed out of the error, which usually costs one
+ * message; a fixed fifth would delete the task statement, or the previous summary, on the first
+ * retry. Returns undefined when nothing can be dropped.
+ */
+function truncateReplayForRetry(messages: Message[]): Message[] | undefined {
+	const stripped = messages.filter((message) => !isTruncationMarker(message));
+	const groups = groupMessagesByTurn(stripped);
+	const pinned = groups.length > 1 && groups[0]![0]!.role === "user" ? 1 : 0;
+	const trimmable = groups.length - pinned;
+	if (trimmable < 2) return undefined;
+	const drop = Math.min(Math.max(1, Math.floor(trimmable * 0.2)), trimmable - 1);
+	const kept = [...groups.slice(0, pinned), ...groups.slice(pinned + drop)].flat();
+	// The survivor names the gap: either it opens with the pinned turn and the turns after it are
+	// missing, or it opens mid-turn and needs a leading user message for the wire format.
+	if (pinned > 0) return [kept[0]!, truncationMarker(), ...kept.slice(1)];
+	if (kept[0]?.role === "user") return kept;
+	return [truncationMarker(), ...kept];
+}
+
+/**
+ * Summarize by replaying the conversation being summarized with the instruction appended, so the
+ * provider reads the prefix from its prompt cache. Output truncation runs the same `thinking-off`
+ * then `tight-target` degradation ladder as the cold path. Returns undefined when the summary has
+ * to fall back to the serialized history: a replay the provider rejects as too long after every
+ * retry, a reply that calls a tool, or one with no text. Real failures (and exhausted truncation
+ * ladders) throw, so nothing is billed twice.
+ */
+async function summarizeWarmPrefix(
+	warm: WarmSummaryRequest,
+	budget: SummaryLengthBudget,
+	customInstructions: string | undefined,
+	model: Model<any>,
+	options: SimpleStreamOptions,
+	streamFn: StreamFn | undefined,
+	retry: RetryPolicy | undefined,
+	callbacks: RetryCallbacks | undefined,
+): Promise<{ text: string; usage: Usage; diagnostics?: SummaryRequestDiagnostics } | undefined> {
+	let basePrompt = buildWarmSummarizationPrompt(budget);
+	if (customInstructions) basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
+	const tightPromptSuffix = buildTightTargetSuffix(budget);
+	let tightTargetApplied = false;
+	const renderInstruction = (): Context["messages"][number] => ({
+		role: "user",
+		content: [{ type: "text", text: tightTargetApplied ? basePrompt + tightPromptSuffix : basePrompt }],
+		timestamp: Date.now(),
+	});
+
+	const requestOptions: SimpleStreamOptions = { ...options };
+	// Claude Code replays `[...forkContextMessages, ...promptMessages]`: the conversation plus one
+	// instruction. A request that no longer fits is trimmed turn by turn and retried, not abandoned —
+	// abandoning it would send the whole span through the serialized form with no cache at all.
+	let messages = warm.messages;
+	let overflowTrimAttempts = 0;
+	let attempts = 0;
+	let usage: Usage | undefined;
+	const appliedDegradations: string[] = [];
+	const attemptDetails: SummaryAttemptDiagnostics[] = [];
+	let pendingDegradation: string | undefined;
+	const startedAt = Date.now();
+
+	const enrichDiagnostics = (
+		source: AssistantMessage,
+		target: AssistantMessage,
+	): SummaryRequestDiagnostics | undefined => {
+		const diagnostics = getSummaryDiagnostics(source);
+		if (!diagnostics) return undefined;
+		const enriched: SummaryRequestDiagnostics = {
+			...diagnostics,
+			stage: "Summarization",
+			attempts,
+			degradations: appliedDegradations,
+			attemptDetails,
+			durationMs: Date.now() - startedAt,
+		};
+		saveSummaryDiagnostics(target, enriched);
+		return enriched;
+	};
+
+	for (;;) {
+		if (requestOptions.signal?.aborted) {
+			throw new DOMException("Summarization aborted", "AbortError");
+		}
+		const attemptDegradation = pendingDegradation;
+		pendingDegradation = undefined;
+		const context: Context = {
+			systemPrompt: warm.systemPrompt,
+			tools: warm.tools,
+			messages: [...messages, renderInstruction()],
+		};
+		let response: AssistantMessage;
+		try {
+			response = await completeSummarization(model, context, requestOptions, streamFn, retry, callbacks);
+		} catch (error) {
+			if (error instanceof SummaryFailure) {
+				const failedAttempt: SummaryAttemptDiagnostics = {
+					attempt: attempts + 1,
+					reasoning: error.diagnostics.reasoning,
+					...(attemptDegradation ? { degradation: attemptDegradation } : {}),
+					inputTokensEstimated: error.diagnostics.inputTokensEstimated,
+					...(error.diagnostics.observedMaxTokens !== undefined
+						? { observedMaxTokens: error.diagnostics.observedMaxTokens }
+						: {}),
+					...(error.diagnostics.stopReason ? { stopReason: error.diagnostics.stopReason } : {}),
+					...(error.diagnostics.errorKind ? { errorKind: error.diagnostics.errorKind } : {}),
+					...(error.diagnostics.rawStopReason ? { rawStopReason: error.diagnostics.rawStopReason } : {}),
+					durationMs: error.diagnostics.durationMs,
+					...(error.diagnostics.usage ? { usage: error.diagnostics.usage } : {}),
+				};
+				error.diagnostics.stage = "Summarization";
+				error.diagnostics.attempts += attempts;
+				error.diagnostics.degradations = appliedDegradations;
+				error.diagnostics.attemptDetails = [...attemptDetails, failedAttempt];
+				error.diagnostics.durationMs = Date.now() - startedAt;
+			}
+			throw error;
+		}
+		const diagnostics = getSummaryDiagnostics(response);
+		attempts++;
+		usage = usage ? combineUsage(usage, response.usage) : response.usage;
+		attemptDetails.push({
+			attempt: attempts,
+			reasoning: diagnostics?.reasoning ?? requestOptions.reasoning ?? "off",
+			...(attemptDegradation ? { degradation: attemptDegradation } : {}),
+			inputTokensEstimated: diagnostics?.inputTokensEstimated ?? estimateTextTokens(JSON.stringify(context)),
+			...(diagnostics?.observedMaxTokens !== undefined ? { observedMaxTokens: diagnostics.observedMaxTokens } : {}),
+			stopReason: response.stopReason,
+			...(response.errorKind ? { errorKind: response.errorKind } : {}),
+			...(response.rawStopReason ? { rawStopReason: response.rawStopReason } : {}),
+			durationMs: diagnostics?.durationMs ?? 0,
+			usage: response.usage,
+		});
+		if (response.stopReason === "aborted") {
+			throw new DOMException(response.errorMessage || "Summarization aborted", "AbortError");
+		}
+		if (response.stopReason === "length") {
+			if (requestOptions.reasoning !== undefined && !appliedDegradations.includes("thinking-off")) {
+				appliedDegradations.push("thinking-off");
+				pendingDegradation = "thinking-off";
+				// Delete rather than assign undefined: a present key with an undefined
+				// value still reaches the provider as an explicit reasoning setting.
+				delete requestOptions.reasoning;
+				delete requestOptions.thinkingBudgets;
+				continue;
+			}
+			if (!tightTargetApplied) {
+				appliedDegradations.push("tight-target");
+				pendingDegradation = "tight-target";
+				tightTargetApplied = true;
+				continue;
+			}
+			const result = { ...response, usage };
+			const enriched = enrichDiagnostics(response, result);
+			const failure = getSummarizationFailure(result, "Summarization", enriched?.observedMaxTokens);
+			throw summaryFailure(failure ?? "Summarization failed: generation hit the token cap", result);
+		}
+		if (response.stopReason === "error") {
+			const overflow =
+				isContextOverflow(response, model.contextWindow) ||
+				isUnnamedOverflowRejection(response, model.contextWindow, () => ({
+					inputTokens: estimateTextTokens(JSON.stringify(context)),
+					maxTokens: requestOptions.maxTokens ?? model.maxTokens ?? 0,
+				}));
+			// The serialized form below can still shrink and succeed when nothing is left to drop.
+			if (!overflow) {
+				const result = { ...response, usage };
+				enrichDiagnostics(response, result);
+				throw summaryFailure(`Summarization failed: ${response.errorMessage || "Unknown error"}`, result);
+			}
+			const truncated =
+				overflowTrimAttempts < SUMMARY_TRUNCATION_ATTEMPTS ? truncateReplayForRetry(messages) : undefined;
+			if (!truncated) return undefined;
+			overflowTrimAttempts++;
+			pendingDegradation = `warm-replay-trim-${overflowTrimAttempts}`;
+			messages = truncated;
+			continue;
+		}
+		const result = { ...response, usage };
+		const enriched = enrichDiagnostics(response, result);
+		const failure = getSummarizationFailure(result, "Summarization", enriched?.observedMaxTokens);
+		if (failure) throw summaryFailure(failure, result);
+		if (response.content.some((block) => block.type === "toolCall")) return undefined;
+		const text = contentText(response.content);
+		if (text.trim().length === 0) return undefined;
+		return { text, usage, ...(enriched ? { diagnostics: enriched } : {}) };
+	}
+}
+
 // ============================================================================
 // Compaction Preparation (for extensions)
 // ============================================================================
 
 export interface CompactionPreparation {
-	/** UUID of first entry to keep */
-	firstKeptEntryId: string;
+	/**
+	 * UUID of the first entry to keep after the summary. Absent when nothing is kept:
+	 * the rebuilt context is the summary followed by whatever is appended afterwards.
+	 */
+	firstKeptEntryId?: string;
 	/** Messages that will be summarized and discarded */
 	messagesToSummarize: AgentMessage[];
-	/** Messages that will be turned into turn prefix summary (if splitting) */
-	turnPrefixMessages: AgentMessage[];
-	/** Whether this is a split turn (cut point in middle of turn) */
-	isSplitTurn: boolean;
 	tokensBefore: number;
 	/** Summary from previous compaction, for iterative update */
 	previousSummary?: string;
 	/** File operations extracted from messagesToSummarize */
 	fileOps: FileOperations;
-	/** Deterministic ledger of shell commands executed across compacted turns. */
-	executedCommands?: ExecutedCommandRecord[];
-	/** Verbatim recent user messages preserved from compacted history, oldest to newest. */
-	retainedUserMessages?: string[];
 	/** Loaded instructions that must survive model-generated summaries. */
 	activeSkills?: SkillInstruction[];
 	/** Compaction settings from settings.jsonl. */
 	settings: CompactionSettings;
 }
 
-/** Optional runtime sizing context passed to {@link prepareCompaction}. */
-export interface PrepareCompactionOptions {
-	/** Active model context window used to budget verbatim user-message retention. */
-	contextWindow?: number;
-}
-
+/**
+ * Collect the messages a compaction will summarize: everything after the previous
+ * checkpoint on this branch, with nothing retained. Claude Code's full compaction has the
+ * same shape — the summary plus regenerated material is the whole context afterwards — so
+ * there is no cut point to choose and no segment to keep verbatim.
+ */
 export function prepareCompaction(
 	pathEntries: SessionEntry[],
 	settings: CompactionSettings,
 	skillContext?: SkillInstructionContext,
-	options?: PrepareCompactionOptions,
 ): CompactionPreparation | undefined {
 	if (pathEntries.length > 0 && pathEntries[pathEntries.length - 1].type === "compaction") {
 		return undefined;
@@ -1166,81 +1245,43 @@ export function prepareCompaction(
 
 	let previousSummary: string | undefined;
 	let previousSkills: SkillInstruction[] = [];
-	let previousCommands: ExecutedCommandRecord[] = [];
-	let previousRetainedUserMessages: string[] = [];
 	let boundaryStart = 0;
 	if (prevCompactionIndex >= 0) {
 		const prevCompaction = pathEntries[prevCompactionIndex] as CompactionEntry;
 		previousSkills = prevCompaction.fromHook ? [] : readSavedSkillInstructions(prevCompaction.details);
-		previousCommands = prevCompaction.fromHook ? [] : readSavedExecutedCommands(prevCompaction.details);
-		previousRetainedUserMessages = prevCompaction.fromHook
-			? []
-			: readSavedRetainedUserMessages(prevCompaction.details);
-		previousSummary = stripExecutedCommands(
-			stripSkillInstructions(prevCompaction.summary, previousSkills),
-			previousCommands,
-		);
-		const firstKeptEntryIndex = pathEntries.findIndex((entry) => entry.id === prevCompaction.firstKeptEntryId);
+		previousSummary = stripSkillInstructions(prevCompaction.summary, previousSkills);
+		// A checkpoint written before this change records the entry it kept, and those
+		// messages are still in context, so they have to be summarized again. A checkpoint
+		// without one kept nothing, and only what follows it is left.
+		const firstKeptEntryIndex = prevCompaction.firstKeptEntryId
+			? pathEntries.findIndex((entry) => entry.id === prevCompaction.firstKeptEntryId)
+			: -1;
 		boundaryStart = firstKeptEntryIndex >= 0 ? firstKeptEntryIndex : prevCompactionIndex + 1;
 	}
-	const boundaryEnd = pathEntries.length;
-
-	const tokensBefore = estimateContextTokens(buildSessionContext(pathEntries).messages).tokens;
-
-	const cutPoint = findCutPoint(pathEntries, boundaryStart, boundaryEnd, settings.keepRecentTokens);
-
-	// Get UUID of first kept entry
-	const firstKeptEntry = pathEntries[cutPoint.firstKeptEntryIndex];
-	if (!firstKeptEntry?.id) {
-		return undefined; // Session needs migration
-	}
-	const firstKeptEntryId = firstKeptEntry.id;
-
-	const historyEnd = cutPoint.isSplitTurn ? cutPoint.turnStartIndex : cutPoint.firstKeptEntryIndex;
 
 	// Messages to summarize (will be discarded after summary)
 	const messagesToSummarize: AgentMessage[] = [];
-	for (let i = boundaryStart; i < historyEnd; i++) {
+	for (let i = boundaryStart; i < pathEntries.length; i++) {
 		const msg = getMessageFromEntryForCompaction(pathEntries[i]);
 		if (msg) messagesToSummarize.push(msg);
 	}
 
-	// Messages for turn prefix summary (if splitting a turn)
-	const turnPrefixMessages: AgentMessage[] = [];
-	if (cutPoint.isSplitTurn) {
-		for (let i = cutPoint.turnStartIndex; i < cutPoint.firstKeptEntryIndex; i++) {
-			const msg = getMessageFromEntryForCompaction(pathEntries[i]);
-			if (msg) turnPrefixMessages.push(msg);
-		}
-	}
-
-	if (messagesToSummarize.length === 0 && turnPrefixMessages.length === 0) {
+	if (messagesToSummarize.length === 0) {
 		return undefined;
 	}
 
-	const compactedMessages = [...messagesToSummarize, ...turnPrefixMessages];
+	const tokensBefore = estimateContextTokens(buildSessionContext(pathEntries).messages).tokens;
 
-	// Extract file operations from compacted messages and previous compaction
-	const fileOps = extractFileOperations(compactedMessages, pathEntries, prevCompactionIndex);
+	// Extract file operations from messages and previous compaction
+	const fileOps = extractFileOperations(messagesToSummarize, pathEntries, prevCompactionIndex);
 
-	const executedCommands = extractExecutedCommands(compactedMessages, previousCommands);
-	const retainedUserMessages = collectRetainedUserMessages(
-		compactedMessages,
-		previousRetainedUserMessages,
-		options?.contextWindow,
-	);
-	const activeSkills = collectSkillInstructions(convertToLlm(compactedMessages), previousSkills, skillContext);
+	const activeSkills = collectSkillInstructions(convertToLlm(messagesToSummarize), previousSkills, skillContext);
 
 	return {
-		firstKeptEntryId,
 		messagesToSummarize,
-		turnPrefixMessages,
-		isSplitTurn: cutPoint.isSplitTurn,
 		tokensBefore,
 		previousSummary,
 		fileOps,
-		...(executedCommands.length > 0 ? { executedCommands } : {}),
-		...(retainedUserMessages.length > 0 ? { retainedUserMessages } : {}),
 		...(activeSkills.length > 0 ? { activeSkills } : {}),
 		settings,
 	};
@@ -1271,207 +1312,67 @@ export async function compact(
 	retry?: RetryPolicy,
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
+	warm?: WarmSummaryRequest,
 ): Promise<CompactionResult> {
-	const {
-		firstKeptEntryId,
-		messagesToSummarize,
-		turnPrefixMessages,
-		isSplitTurn,
-		tokensBefore,
-		previousSummary,
-		fileOps,
-		executedCommands = [],
-		retainedUserMessages = [],
-		activeSkills = [],
-		settings,
-	} = preparation;
+	const { messagesToSummarize, tokensBefore, previousSummary, fileOps, activeSkills = [], settings } = preparation;
 	const summaryTargetTokens = settings.summaryTargetTokens;
 	const budget = resolveSummaryLengthBudget(model, summaryTargetTokens);
 
-	// Generate summaries and merge into one
-	let summary: string;
-	let summaryUsage: Usage;
-	const stageUsage: CompactionStageUsage = {};
-	const stageDegradations: CompactionStageDegradations = {};
+	const result = await generateSummaryWithUsage(
+		messagesToSummarize,
+		model,
+		undefined,
+		apiKey,
+		headers,
+		signal,
+		customInstructions,
+		previousSummary,
+		thinkingLevel,
+		streamFn,
+		env,
+		retry,
+		callbacks,
+		sessionId,
+		summaryTargetTokens,
+		warm,
+	);
 
-	if (isSplitTurn && turnPrefixMessages.length > 0) {
-		// With no new history to summarize, the previous checkpoint still carries the earlier context.
-		let historyText = previousSummary ?? "No prior history.";
-		let historyUsage: Usage | undefined;
-		if (messagesToSummarize.length > 0) {
-			const historyResult = await generateSummaryWithUsage(
-				messagesToSummarize,
-				model,
-				undefined,
-				apiKey,
-				headers,
-				signal,
-				customInstructions,
-				previousSummary,
-				thinkingLevel,
-				streamFn,
-				env,
-				retry,
-				callbacks,
-				sessionId,
-				summaryTargetTokens,
-			);
-			historyText = historyResult.text;
-			historyUsage = historyResult.usage;
-			stageUsage.history = historyResult.usage;
-			if (historyResult.diagnostics?.degradations?.length) {
-				stageDegradations.history = [...historyResult.diagnostics.degradations];
-			}
-		}
-		const turnPrefixResult = await generateTurnPrefixSummary(
-			turnPrefixMessages,
-			model,
-			apiKey,
-			headers,
-			env,
-			signal,
-			thinkingLevel,
-			streamFn,
-			retry,
-			callbacks,
-			sessionId,
-			summaryTargetTokens,
-		);
-		stageUsage.turnPrefix = turnPrefixResult.usage;
-		if (turnPrefixResult.diagnostics?.degradations?.length) {
-			stageDegradations.turnPrefix = [...turnPrefixResult.diagnostics.degradations];
-		}
-		// Merge into single summary
-		summary = `${historyText}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult.text}`;
-		summaryUsage = historyUsage ? combineUsage(historyUsage, turnPrefixResult.usage) : turnPrefixResult.usage;
-	} else {
-		// Just generate history summary
-		const result = await generateSummaryWithUsage(
-			messagesToSummarize,
-			model,
-			undefined,
-			apiKey,
-			headers,
-			signal,
-			customInstructions,
-			previousSummary,
-			thinkingLevel,
-			streamFn,
-			env,
-			retry,
-			callbacks,
-			sessionId,
-			summaryTargetTokens,
-		);
-		summary = result.text;
-		summaryUsage = result.usage;
-		stageUsage.history = result.usage;
-		if (result.diagnostics?.degradations?.length) {
-			stageDegradations.history = [...result.diagnostics.degradations];
-		}
+	const stageUsage: CompactionStageUsage = { history: result.usage };
+	const stageDegradations: CompactionStageDegradations = {};
+	if (result.diagnostics?.degradations?.length) {
+		stageDegradations.history = [...result.diagnostics.degradations];
 	}
 
-	// Compute file lists and append to summary
+	// Compute file lists; keep both in details, and only append modified files to summary text.
+	// Section 3 already covers relevant read files, so listing every read path bloats the summary.
+	let summary = result.text;
 	const { readFiles, modifiedFiles } = computeFileLists(fileOps);
-	const readFileRanges = computeReadFileRanges(fileOps, readFiles);
-	const hasReadFileRanges = Object.keys(readFileRanges).length > 0;
-	summary += formatFileOperations(readFiles, modifiedFiles, hasReadFileRanges ? readFileRanges : undefined);
-	// Measure the persisted checkpoint body before deterministic command and skill
-	// appendices so successive compactions compare apples-to-apples against `previousSummary`.
+	summary += formatFileOperations([], modifiedFiles);
+	// Measure the persisted checkpoint body before deterministic skill appendices so
+	// successive compactions compare apples-to-apples against `previousSummary`.
 	const summaryTokens = estimateTextTokens(summary);
 	const previousSummaryTokens = previousSummary !== undefined ? estimateTextTokens(previousSummary) : undefined;
 	const summaryOverBudget = summaryTokens > budget.promptCeilingTokens;
-	const hasDegradations = Boolean(stageDegradations.history?.length || stageDegradations.turnPrefix?.length);
-	summary += formatExecutedCommands(executedCommands);
+	const hasDegradations = Boolean(stageDegradations.history?.length);
 	summary += formatSkillInstructions(activeSkills);
-
-	if (!firstKeptEntryId) {
-		throw new Error("First kept entry has no UUID - session may need migration");
-	}
 
 	return {
 		summary,
-		firstKeptEntryId,
 		tokensBefore,
-		usage: summaryUsage,
+		usage: result.usage,
 		details: {
 			readFiles,
 			modifiedFiles,
-			...(hasReadFileRanges ? { readFileRanges } : {}),
-			...(executedCommands.length > 0 ? { executedCommands } : {}),
-			...(retainedUserMessages.length > 0 ? { retainedUserMessages } : {}),
 			...(activeSkills.length > 0 ? { activeSkills } : {}),
 			summaryTokens,
 			...(previousSummaryTokens !== undefined ? { previousSummaryTokens } : {}),
 			summaryTargetTokens: budget.targetTokens,
 			summaryPromptCeilingTokens: budget.promptCeilingTokens,
+			summaryRequestMaxTokens: budget.requestMaxTokens,
 			...(budget.modelOutputCapTokens !== undefined ? { modelOutputCapTokens: budget.modelOutputCapTokens } : {}),
 			...(summaryOverBudget ? { summaryOverBudget: true } : {}),
 			stageUsage,
 			...(hasDegradations ? { degradations: stageDegradations } : {}),
 		} as CompactionDetails,
-	};
-}
-
-/**
- * Generate a summary for a turn prefix (when splitting a turn).
- */
-async function generateTurnPrefixSummary(
-	messages: AgentMessage[],
-	model: Model<any>,
-	apiKey: string | undefined,
-	headers?: Record<string, string>,
-	env?: Record<string, string>,
-	signal?: AbortSignal,
-	thinkingLevel?: ThinkingLevel,
-	streamFn?: StreamFn,
-	retry?: RetryPolicy,
-	callbacks?: RetryCallbacks,
-	sessionId?: string,
-	summaryTargetTokens?: number,
-): Promise<{ text: string; usage: Usage; diagnostics?: SummaryRequestDiagnostics }> {
-	const budget = resolveSummaryLengthBudget(model, summaryTargetTokens);
-	// The suffix of the turn is retained verbatim, so the summary only needs
-	// to describe the prefix.
-	const response = await completeSummaryWithOverflowRecovery(
-		messages,
-		(conversation) => `<conversation>\n${conversation}\n</conversation>\n\n${buildTurnPrefixPrompt(budget)}`,
-		model,
-		createSummarizationOptions(model, apiKey, headers, env, signal, thinkingLevel, sessionId),
-		"Turn prefix summarization",
-		streamFn,
-		retry,
-		callbacks,
-		buildTightTargetSuffix(budget),
-	);
-
-	if (response.stopReason === "aborted") {
-		throw new DOMException(response.errorMessage || "Turn prefix summarization aborted", "AbortError");
-	}
-	const failure = getSummarizationFailure(
-		response,
-		"Turn prefix summarization",
-		getSummaryDiagnostics(response)?.observedMaxTokens,
-	);
-	if (failure) {
-		throw summaryFailure(failure, response);
-	}
-	if (response.content.some((block) => block.type === "toolCall")) {
-		throw summaryFailure("Turn prefix summarization attempted to call a tool", response);
-	}
-	const textContent = contentText(response.content);
-	// A valid history summary cannot substitute for a missing turn-prefix summary.
-	if (textContent.trim().length === 0) {
-		throw summaryFailure(
-			"Turn prefix summarization failed: empty summary (response contained no summary text)",
-			response,
-		);
-	}
-
-	const diagnostics = getSummaryDiagnostics(response);
-	return {
-		text: textContent,
-		usage: response.usage,
-		...(diagnostics ? { diagnostics } : {}),
 	};
 }

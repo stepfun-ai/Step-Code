@@ -374,23 +374,36 @@ describe("the models.json editor schema only adds strictness", () => {
 describe("the accepted configuration surface is pinned", () => {
 	/**
 	 * The schema is generated from the TypeBox definitions, so deleting a field
-	 * there removes it from the schema in the same commit and
-	 * `check:config-schema` still passes. That makes an accidental removal look
-	 * like an intentional one: replacing `model-config.ts` during a branch sync
-	 * once dropped a desktop-only field, and nothing failed until the generated
-	 * schema was compared by hand.
+	 * there deletes it from the schema in the same commit and
+	 * `check:config-schema` still passes. Without an independent record, a merge
+	 * that drops a branch-specific field looks exactly like an intentional
+	 * removal — that is how `cacheRetention` was nearly lost during an earlier
+	 * refactor of `model-config.ts`.
 	 *
-	 * These lists are the independent record. Removing a field from the product
-	 * means removing it here too, on purpose.
+	 * These lists are that record. Removing a field from the product means
+	 * removing it here too, on purpose.
 	 */
 	const MODELS_SURFACE = {
-		provider: ["api", "apiKey", "authHeader", "baseUrl", "compat", "headers", "modelOverrides", "models", "name"],
+		provider: [
+			"api",
+			"apiKey",
+			"authHeader",
+			"baseUrl",
+			"cacheRetention",
+			"compat",
+			"headers",
+			"modelOverrides",
+			"models",
+			"name",
+		],
 		model: [
 			"api",
 			"baseUrl",
+			"cacheRetention",
 			"compat",
 			"contextWindow",
 			"cost",
+			"enable_vision_input",
 			"headers",
 			"id",
 			"input",
@@ -398,18 +411,22 @@ describe("the accepted configuration surface is pinned", () => {
 			"name",
 			"reasoning",
 			"samplingParams",
+			"supportsVision",
 			"thinkingLevelMap",
 		],
 		modelOverride: [
+			"cacheRetention",
 			"compat",
 			"contextWindow",
 			"cost",
+			"enable_vision_input",
 			"headers",
 			"input",
 			"maxTokens",
 			"name",
 			"reasoning",
 			"samplingParams",
+			"supportsVision",
 			"thinkingLevelMap",
 		],
 	};
@@ -450,6 +467,7 @@ describe("the accepted configuration surface is pinned", () => {
 
 	test("the telemetry table keeps every field a host reads", () => {
 		// `readGlobalStepDefaults` reads these three out of `[telemetry]`.
+		expect(Object.keys(schemaNode(["telemetry"]) as { properties: Record<string, unknown> }).length).toBeDefined();
 		const telemetry = (
 			ConfigTomlSchema as unknown as {
 				properties: { telemetry: { properties: Record<string, unknown> } };

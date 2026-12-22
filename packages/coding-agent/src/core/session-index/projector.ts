@@ -1,13 +1,18 @@
+import { isStructurallyValidEntry } from "../session-entry-shape.ts";
 import type { SessionEntry, SessionHeader } from "../session-manager.ts";
 import { extractMessageText } from "../session-summary.ts";
 
 /**
  * Turns parsed JSONL lines into searchable rows. Pure functions: no I/O and no
- * runtime imports beyond the summary helpers, so the worker can load it.
+ * runtime imports beyond the summary and entry-shape helpers, so the worker can load it.
  */
 
-/** Bump when projected text changes; sources with an older version are rebuilt. */
-export const PROJECTOR_VERSION = 1;
+/**
+ * Bump when projected rows or session summaries change; sources with an older
+ * version are rebuilt. 2: entries SessionManager skips as malformed are no
+ * longer counted as messages.
+ */
+export const PROJECTOR_VERSION = 2;
 
 /** Per-entry cap; the trigram index grows about 3x with text length. */
 export const MAX_ENTRY_TEXT_CHARS = 64 * 1024;
@@ -46,7 +51,8 @@ export function normalizeEntry(
 	lineNo: number,
 	previousId: string | null,
 ): SessionEntry | null {
-	if (typeof raw.type !== "string" || raw.type === "session") return null;
+	// The same predicate SessionManager loads with, so the list counts what opening shows.
+	if (!isStructurallyValidEntry(raw) || raw.type === "session") return null;
 	const entry = { ...raw } as Record<string, unknown>;
 	if (scheme === "line") {
 		entry.id = `L${lineNo}`;

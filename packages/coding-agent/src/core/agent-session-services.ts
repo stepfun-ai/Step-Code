@@ -48,6 +48,8 @@ export interface CreateAgentSessionServicesOptions {
 	settingsManager?: SettingsManager;
 	modelRuntime?: ModelRuntime;
 	modelRuntimeSignal?: AbortSignal;
+	/** `models.json` provider ids the created model runtime ignores (see `CreateModelRuntimeOptions`). */
+	ignoredModelsJsonProviders?: readonly string[];
 	extensionFlagValues?: Map<string, boolean | string>;
 	resourceLoaderOptions?: Omit<DefaultResourceLoaderOptions, "cwd" | "agentDir" | "settingsManager">;
 	resourceLoaderReloadOptions?: ResourceLoaderReloadOptions;
@@ -169,6 +171,9 @@ export async function createAgentSessionServices(
 				? resolvePath(options.modelCatalogPath, cwd)
 				: join(agentDir, "models.json"),
 			signal: options.modelRuntimeSignal,
+			...(options.ignoredModelsJsonProviders
+				? { ignoredModelsJsonProviders: options.ignoredModelsJsonProviders }
+				: {}),
 		}));
 	const configDirName = options.configDirName?.trim() || options.resourceLoaderOptions?.configDirName?.trim();
 	const settingsManager = options.settingsManager ?? SettingsManager.create(cwd, agentDir, { configDirName });

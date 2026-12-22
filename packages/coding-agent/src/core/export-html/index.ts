@@ -1,12 +1,19 @@
 import type { AgentState } from "@step-harness/agent-core";
-import { existsSync, readFileSync, statSync, writeFileSync } from "fs";
+import { existsSync, readFileSync, writeFileSync } from "fs";
 import { basename, join } from "path";
 import { APP_NAME, getExportTemplateDir } from "../../config.ts";
 import { getCurrentThemeName, getResolvedThemeColors, getThemeExportColors } from "../../theme/theme.ts";
-import { canonicalizePath, normalizePath, resolvePath } from "../../utils/paths.ts";
+import { normalizePath, resolvePath } from "../../utils/paths.ts";
+import { imageDataSync, isAttachedImage } from "../attachments/image-store.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
-import type { SessionEntry } from "../session-manager.ts";
-import { SessionManager } from "../session-manager.ts";
+import {
+	SESSION_EXPORT_LIMITS,
+	type SessionExportSnapshot,
+	SessionExportTooLargeError,
+	snapshotSessionForExport,
+} from "../session-export.ts";
+import { assertOutputIsNotInput } from "../session-export-guard.ts";
+import { readSessionSnapshot, type SessionEntry, type SessionManager } from "../session-manager.ts";
 import { readCommandExecutionOutcome, readToolCommandNotice } from "../tools/command-outcome.ts";
 
 /**
@@ -38,6 +45,8 @@ export interface ExportOptions {
 	themeName?: string;
 	/** Optional tool renderer for custom tools */
 	toolRenderer?: ToolHtmlRenderer;
+	/** App/Host exports are bounded; CLI file exports keep their existing unbounded behavior. */
+	enforceLimits?: boolean;
 }
 
 const USER_MESSAGE_COLOR_TOKENS = [
@@ -170,7 +179,7 @@ interface SessionData {
 /**
  * Core HTML generation logic shared by both export functions.
  */
-function generateHtml(sessionData: SessionData, themeName?: string): string {
+function generateHtml(sessionData: SessionData, themeName?: string, maxBytes = Number.POSITIVE_INFINITY): string {
 	const templateDir = getExportTemplateDir();
 	const template = readFileSync(join(templateDir, "template.html"), "utf-8");
 	const templateCss = readFileSync(join(templateDir, "template.css"), "utf-8");
@@ -186,10 +195,11 @@ function generateHtml(sessionData: SessionData, themeName?: string): string {
 	const containerBg = themeExport.cardBg ?? derivedExportColors.cardBg;
 	const infoBg = themeExport.infoBg ?? derivedExportColors.infoBg;
 
-	// Base64 encode session data to avoid escaping issues
-	const sessionDataBase64 = Buffer.from(JSON.stringify(sessionData)).toString("base64");
+	// Base64 encode session data to avoid escaping issues.
+	const sessionJson = JSON.stringify(sessionData);
+	const sessionDataBase64 = Buffer.from(sessionJson).toString("base64");
 
-	// Build the CSS with theme variables injected
+	// Build the CSS with theme variables injected.
 	// Function replacements insert the values verbatim; a string replacement would let a
 	// `$&`/`$`/`$'`/`$$` sequence in the injected content be reinterpreted by String.prototype.replace.
 	const css = templateCss
@@ -198,6 +208,20 @@ function generateHtml(sessionData: SessionData, themeName?: string): string {
 		.replace("{{CONTAINER_BG}}", () => containerBg)
 		.replace("{{INFO_BG}}", () => infoBg);
 
+	const replacements = [
+		["{{CSS}}", css],
+		["{{JS}}", templateJs],
+		["{{SESSION_DATA}}", sessionDataBase64],
+		["{{MARKED_JS}}", markedJs],
+		["{{HIGHLIGHT_JS}}", hljsJs],
+	] as const;
+	let outputBytes = Buffer.byteLength(template, "utf8");
+	for (const [placeholder, value] of replacements) {
+		outputBytes += Buffer.byteLength(value, "utf8") - Buffer.byteLength(placeholder, "utf8");
+	}
+	if (outputBytes > maxBytes) {
+		throw new SessionExportTooLargeError("outputBytes", "Exported session is too large");
+	}
 	return template
 		.replace("{{CSS}}", () => css)
 		.replace("{{JS}}", () => templateJs)
@@ -219,6 +243,50 @@ const TEMPLATE_RENDERED_TOOLS = new Set(["bash", "read", "write", "edit", "ls"])
  * observation must be removed here; otherwise a hand-edited record could render
  * a claim such as "Command exited with code null".
  */
+/** Image blocks with their bytes: an exported page is standalone, so attachment images are inlined again. */
+function inlineImageContent<T>(content: T, budget: { bytes: number }, enforceLimit: boolean): T {
+	if (!Array.isArray(content) || !content.some((block) => isAttachedImage(block))) return content;
+	return content.map((block) => {
+		if (!isAttachedImage(block)) return block;
+		const remaining = SESSION_EXPORT_LIMITS.inlineImageBytes - budget.bytes;
+		if (enforceLimit) {
+			const encodedBytes =
+				typeof block.data === "string" ? block.data.length : Math.ceil(block.attachment.bytes / 3) * 4;
+			if (encodedBytes > remaining) {
+				throw new SessionExportTooLargeError(
+					"inlineImageBytes",
+					"Session images are too large to inline for export",
+				);
+			}
+		}
+		const data = imageDataSync(
+			block,
+			enforceLimit ? Math.floor(Math.max(remaining, 0) / 4) * 3 : Number.POSITIVE_INFINITY,
+		);
+		if (data === undefined) return block;
+		budget.bytes += data.length;
+		if (enforceLimit && budget.bytes > SESSION_EXPORT_LIMITS.inlineImageBytes) {
+			throw new SessionExportTooLargeError("inlineImageBytes", "Session images are too large to inline for export");
+		}
+		return { type: "image", data, mimeType: block.mimeType };
+	}) as T;
+}
+
+function withInlineImages(entries: readonly SessionEntry[], enforceLimit: boolean): SessionEntry[] {
+	const budget = { bytes: 0 };
+	return entries.map((entry) => {
+		if (entry.type === "custom_message") {
+			const content = inlineImageContent(entry.content, budget, enforceLimit);
+			return content === entry.content ? entry : { ...entry, content };
+		}
+		if (entry.type !== "message" || !("content" in entry.message)) return entry;
+		const content = inlineImageContent(entry.message.content, budget, enforceLimit);
+		return content === entry.message.content
+			? entry
+			: ({ ...entry, message: { ...entry.message, content } } as SessionEntry);
+	});
+}
+
 function withValidatedCommandOutcomes(entries: SessionEntry[]): SessionEntry[] {
 	return entries.map((entry) => {
 		if (entry.type !== "message") return entry;
@@ -295,38 +363,44 @@ function preRenderCustomTools(
 	return renderedTools;
 }
 
-/**
- * Device+inode identity of an existing file, or undefined if it does not exist.
- * Two hardlinks to one file share this identity even though their pathnames — and
- * therefore their realpaths — differ, which the canonical-path compare below cannot see.
- */
-function fileIdentity(path: string): string | undefined {
-	try {
-		const stats = statSync(path, { bigint: true });
-		return `${stats.dev}:${stats.ino}`;
-	} catch {
-		return undefined;
+/** Render a standalone HTML page from an authoritative session snapshot without writing it. */
+export async function renderSessionToHtml(
+	snapshot: SessionExportSnapshot,
+	state?: AgentState,
+	options: ExportOptions = {},
+): Promise<string> {
+	if (options.enforceLimits !== false && snapshot.entries.length > SESSION_EXPORT_LIMITS.entries) {
+		throw new SessionExportTooLargeError("entries", "Session has too many entries to export from the app");
 	}
-}
+	const entries = withInlineImages(
+		withValidatedCommandOutcomes([...snapshot.entries]),
+		options.enforceLimits !== false,
+	);
 
-/**
- * Refuse to export a session on top of its own source file. The output path may be
- * relative (normalizePath keeps it as given) while the input path is absolute, so
- * canonicalize both before comparing — realpath collapses symlinks, and a not-yet-created
- * output falls back to its resolved path so distinct targets never match.
- *
- * realpath does NOT collapse hardlinks, though: a hardlink pointing at the session file has
- * a distinct pathname (so the canonical-path compare passes it) but shares the session's
- * inode, and the export write (O_TRUNC) would truncate that shared inode and destroy the
- * session. So when both files already exist, also compare their device+inode identity.
- */
-function assertOutputIsNotInput(outputPath: string, resolvedInputPath: string): void {
-	const resolvedOutputPath = resolvePath(outputPath);
-	const inputId = fileIdentity(resolvedInputPath);
-	const sameInode = inputId !== undefined && inputId === fileIdentity(resolvedOutputPath);
-	if (sameInode || canonicalizePath(resolvedOutputPath) === canonicalizePath(resolvedInputPath)) {
-		throw new Error(`Refusing to overwrite the input session file: ${resolvedInputPath}`);
+	// Pre-render custom tools if a tool renderer is provided.
+	let renderedTools: Record<string, RenderedToolHtml> | undefined;
+	if (options.toolRenderer) {
+		renderedTools = preRenderCustomTools(entries, options.toolRenderer);
+		if (Object.keys(renderedTools).length === 0) renderedTools = undefined;
 	}
+
+	const sessionData: SessionData = {
+		header: snapshot.header,
+		entries,
+		leafId: snapshot.leafId,
+		systemPrompt: state?.systemPrompt,
+		tools: state?.tools?.map((tool) => ({
+			name: tool.name,
+			description: tool.description,
+			parameters: tool.parameters,
+		})),
+		renderedTools,
+	};
+	return generateHtml(
+		sessionData,
+		options.themeName,
+		options.enforceLimits === false ? Number.POSITIVE_INFINITY : SESSION_EXPORT_LIMITS.outputBytes,
+	);
 }
 
 /**
@@ -339,7 +413,6 @@ export async function exportSessionToHtml(
 	options?: ExportOptions | string,
 ): Promise<string> {
 	const opts: ExportOptions = typeof options === "string" ? { outputPath: options } : options || {};
-
 	const sessionFile = sm.getSessionFile();
 	if (!sessionFile) {
 		throw new Error("Cannot export in-memory session to HTML");
@@ -348,71 +421,44 @@ export async function exportSessionToHtml(
 		throw new Error("Nothing to export yet - start a conversation first");
 	}
 
-	const entries = withValidatedCommandOutcomes(sm.getEntries());
-
-	// Pre-render custom tools if a tool renderer is provided
-	let renderedTools: Record<string, RenderedToolHtml> | undefined;
-	if (opts.toolRenderer) {
-		renderedTools = preRenderCustomTools(entries, opts.toolRenderer);
-		// Only include if we actually rendered something
-		if (Object.keys(renderedTools).length === 0) {
-			renderedTools = undefined;
-		}
-	}
-
-	const sessionData: SessionData = {
-		header: sm.getHeader(),
-		entries,
-		leafId: sm.getLeafId(),
-		systemPrompt: state?.systemPrompt,
-		tools: state?.tools?.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters })),
-		renderedTools,
-	};
-
-	const html = generateHtml(sessionData, opts.themeName);
-
+	const html = await renderSessionToHtml(snapshotSessionForExport(sm), state, { ...opts, enforceLimits: false });
 	let outputPath = opts.outputPath ? normalizePath(opts.outputPath) : undefined;
 	if (!outputPath) {
 		const sessionBasename = basename(sessionFile, ".jsonl");
 		outputPath = `${APP_NAME}-session-${sessionBasename}.html`;
 	}
-
 	assertOutputIsNotInput(outputPath, resolvePath(sessionFile));
-	writeFileSync(outputPath, html, "utf8");
+	writeFileSync(outputPath, html, { encoding: "utf8", mode: 0o600 });
 	return outputPath;
 }
 
 /**
  * Export session file to HTML (standalone, without AgentState).
- * Used by CLI for exporting arbitrary session files.
+ * Reads the source without migrating or repairing it on disk.
  */
 export async function exportFromFile(inputPath: string, options?: ExportOptions | string): Promise<string> {
 	const opts: ExportOptions = typeof options === "string" ? { outputPath: options } : options || {};
 	const resolvedInputPath = resolvePath(inputPath);
-
 	if (!existsSync(resolvedInputPath)) {
 		throw new Error(`File not found: ${resolvedInputPath}`);
 	}
-
-	const sm = SessionManager.open(resolvedInputPath);
-
-	const sessionData: SessionData = {
-		header: sm.getHeader(),
-		entries: withValidatedCommandOutcomes(sm.getEntries()),
-		leafId: sm.getLeafId(),
-		systemPrompt: undefined,
-		tools: undefined,
+	const loaded = await readSessionSnapshot(resolvedInputPath);
+	if (!loaded) throw new Error(`Session file is not a valid ${APP_NAME} session: ${resolvedInputPath}`);
+	const snapshot: SessionExportSnapshot = {
+		header: loaded.header,
+		entries: loaded.entries,
+		branch: loaded.branch,
+		leafId: loaded.leafId,
+		cwd: loaded.header.cwd ?? "",
+		sessionId: loaded.header.id,
 	};
-
-	const html = generateHtml(sessionData, opts.themeName);
-
+	const html = await renderSessionToHtml(snapshot, undefined, { ...opts, enforceLimits: false });
 	let outputPath = opts.outputPath ? normalizePath(opts.outputPath) : undefined;
 	if (!outputPath) {
 		const inputBasename = basename(resolvedInputPath, ".jsonl");
 		outputPath = `${APP_NAME}-session-${inputBasename}.html`;
 	}
-
 	assertOutputIsNotInput(outputPath, resolvedInputPath);
-	writeFileSync(outputPath, html, "utf8");
+	writeFileSync(outputPath, html, { encoding: "utf8", mode: 0o600 });
 	return outputPath;
 }

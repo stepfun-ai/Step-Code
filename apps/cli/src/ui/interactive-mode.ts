@@ -2499,6 +2499,9 @@ export class InteractiveMode {
 				})();
 			},
 			getSystemPrompt: () => this.session.systemPrompt,
+			stopTask: (reason) => this.session.stopTask(reason),
+			resumeTask: () => this.session.resumeTask(),
+			isTaskStopped: () => this.session.isTaskStopped(),
 		});
 
 		// Set up the extension shortcut handler on the default editor

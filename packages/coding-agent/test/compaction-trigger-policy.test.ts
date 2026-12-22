@@ -20,6 +20,7 @@ describe("compaction trigger policy", () => {
 		[128_000, 115_200],
 		[131_072, 117_964],
 		[200_000, 180_000],
+		[500_000, 450_000],
 		[1_000_000, 900_000],
 	])("triggers at 90%% of a %i-token window by default", (contextWindow, threshold) => {
 		const { settings, warnings } = resolveCompactionTriggerSettings();

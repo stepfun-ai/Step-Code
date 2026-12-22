@@ -1,5 +1,11 @@
 import { dirname } from "node:path";
-import { contentText, type Message, type ToolResultMessage } from "@step-harness/providers";
+import {
+	contentText,
+	estimateTextTokens,
+	type Message,
+	type ToolResultMessage,
+	truncateTextToTokens,
+} from "@step-harness/providers";
 import { resolvePath } from "../../utils/paths.ts";
 import { type ParsedSkillBlock, parseSkillBlock } from "../../utils/skill-block.ts";
 
@@ -136,13 +142,58 @@ function escapeAttribute(value: string): string {
 	return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+/**
+ * Ceilings for instructions re-attached to a summary, matching Claude Code's: one skill, then all of
+ * them. A `SKILL.md` can run to tens of thousands of characters, and re-attaching it whole at every
+ * compaction grows the summary until the next turn starts from a window that is already half full.
+ */
+const SKILL_INSTRUCTION_TOKENS = 5_000;
+const SKILL_INSTRUCTIONS_TOKENS = 25_000;
+
+function skillAttributes(skill: SkillInstruction): string {
+	const range = skill.range ? ` range="${escapeAttribute(skill.range)}"` : "";
+	return `location="${escapeAttribute(skill.location)}"${range}`;
+}
+
+function truncationNote(location: string, shown: number, total: number): string {
+	return `\n\n[... truncated: showing about ${shown} of ${total} estimated tokens. Read ${location} for the rest ...]`;
+}
+
+/** Bound one skill to its own ceiling, naming the file so the omitted part stays reachable. */
+function fitSkillContent(skill: SkillInstruction): string {
+	const total = estimateTextTokens(skill.content);
+	if (total <= SKILL_INSTRUCTION_TOKENS) return skill.content;
+	// Reserve the note's own size so the finished block, not just its body, stays inside the ceiling.
+	const note = estimateTextTokens(truncationNote(skill.location, SKILL_INSTRUCTION_TOKENS, total));
+	const content = truncateTextToTokens(skill.content, SKILL_INSTRUCTION_TOKENS - note);
+	return content + truncationNote(skill.location, estimateTextTokens(content), total);
+}
+
+function skillBlock(skill: SkillInstruction, content: string): string {
+	return `<skill ${skillAttributes(skill)}>\nReferences are relative to ${dirname(skill.location)}.\n\n${content}\n</skill>`;
+}
+
+function omittedSkillBlock(skill: SkillInstruction): string {
+	return `<skill ${skillAttributes(skill)}>\nInstructions omitted to keep the summary small. Read ${skill.location} if this skill applies again.\n</skill>`;
+}
+
 export function formatSkillInstructions(skills: readonly SkillInstruction[]): string {
 	if (skills.length === 0) return "";
-	const blocks = skills.map(
-		(skill) =>
-			`<skill location="${escapeAttribute(skill.location)}"${skill.range ? ` range="${escapeAttribute(skill.range)}"` : ""}>\nReferences are relative to ${dirname(skill.location)}.\n\n${skill.content}\n</skill>`,
+	const fitted = skills.map(fitSkillContent);
+	// Budget from the most recently loaded skill backwards: that is the one the next turn is most
+	// likely to need, and an entry that does not fit keeps its path so the model can read it again.
+	const kept = fitted.map(() => false);
+	let remaining = SKILL_INSTRUCTIONS_TOKENS;
+	for (let index = skills.length - 1; index >= 0; index--) {
+		const cost = estimateTextTokens(skillBlock(skills[index]!, fitted[index]!));
+		if (cost > remaining) break;
+		kept[index] = true;
+		remaining -= cost;
+	}
+	const blocks = skills.map((skill, index) =>
+		kept[index] ? skillBlock(skill, fitted[index]!) : omittedSkillBlock(skill),
 	);
-	return `\n\n<active_skill_instructions>\nPreviously loaded skill instructions, preserved verbatim:\n\n${blocks.join("\n\n")}\n</active_skill_instructions>`;
+	return `\n\n<active_skill_instructions>\nPreviously loaded skill instructions:\n\n${blocks.join("\n\n")}\n</active_skill_instructions>`;
 }
 
 /** Keep durable instructions outside the next model-generated summary. */

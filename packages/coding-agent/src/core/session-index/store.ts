@@ -1,6 +1,7 @@
 import { dirname } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { CHILD_SESSION_ORIGIN, isChildAgentSession } from "../child-session.ts";
+import { isStructurallyValidEntry } from "../session-entry-shape.ts";
 import type { SessionHeader } from "../session-manager.ts";
 import {
 	createSessionSummary,
@@ -393,7 +394,11 @@ export class SessionIndexStore {
 			}
 			const scheme = entryIdSchemeFor(result.header);
 			const entry = normalizeEntry(value, scheme, lineNo, previousId);
-			if (!entry) continue;
+			if (!entry) {
+				// Counted like unparsable lines: SessionManager skips these too.
+				if (!isStructurallyValidEntry(value)) result.malformed++;
+				continue;
+			}
 			previousId = entry.id;
 			foldSessionSummaryEntry(result.summary, entry);
 			const projected = projectEntry(entry, options.fallbackTs);
@@ -859,23 +864,25 @@ export class SessionIndexStore {
 	listSessions(query: SessionListQuery): SessionListPage {
 		const limit = Math.max(1, Math.floor(query.limit));
 		const params: SQLInputValue[] = [];
-		const where: string[] = ["origin IS NULL"];
+		const where: string[] = query.includeChildAgents === true ? [] : ["s.origin IS NULL"];
 		if (query.cwd !== undefined) {
-			where.push("cwd = ?");
+			where.push("s.cwd = ?");
 			params.push(query.cwd);
 		}
 		if (query.cursor !== undefined) {
 			const cursor = decodeCursor(query.cursor);
 			if (!cursor) throw new Error("Invalid session list cursor.");
-			where.push("(modified_at < ? OR (modified_at = ? AND sid < ?))");
+			where.push("(s.modified_at < ? OR (s.modified_at = ? AND s.sid < ?))");
 			params.push(cursor[0], cursor[0], cursor[1]);
 		}
 		params.push(limit + 1);
 		const rows = this.db
 			.prepare(
-				`SELECT sid, path, session_id, cwd, name, parent_session, created_at, modified_at, message_count, first_message
-				FROM sessions WHERE ${where.join(" AND ")}
-				ORDER BY modified_at DESC, sid DESC LIMIT ?`,
+				`SELECT s.sid, s.path, s.session_id, s.cwd, s.name, s.parent_session, s.origin, s.created_at, s.modified_at,
+					s.message_count, s.first_message, src.size, src.mtime_ms, src.status
+				FROM sessions s JOIN sources src ON src.path = s.path
+				${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+				ORDER BY s.modified_at DESC, s.sid DESC LIMIT ?`,
 			)
 			.all(...params);
 		const page = rows.slice(0, limit);
@@ -889,6 +896,8 @@ export class SessionIndexStore {
 			modified: new Date(num(row.modified_at)),
 			messageCount: num(row.message_count),
 			firstMessage: row.first_message === null ? "(no messages)" : String(row.first_message),
+			...(row.origin === CHILD_SESSION_ORIGIN ? { origin: CHILD_SESSION_ORIGIN } : {}),
+			...(row.status === "ok" ? { source: { size: num(row.size), mtimeMs: num(row.mtime_ms) } } : {}),
 		}));
 		const last = page.at(-1);
 		return {

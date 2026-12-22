@@ -5,7 +5,8 @@
  * tokens. Inheriting the session's thinking level lets reasoning consume most of
  * that budget (observed 40k-47k of a 64k cap), which truncates the summary body.
  * {@link resolveCompactionThinkingLevel} caps it, and
- * {@link resolveSummaryLengthBudget} gives the prompt an explicit target.
+ * {@link resolveSummaryLengthBudget} gives the prompt an explicit target and
+ * bounds the request's output cap.
  *
  * @module summary-policy
  */
@@ -21,44 +22,6 @@ export const DEFAULT_COMPACTION_SUMMARY_TARGET_TOKENS = 16_000;
 /** Default ceiling for summarization requests. */
 export const DEFAULT_COMPACTION_THINKING_LEVEL: CompactionThinkingLevelSetting = "low";
 
-/** Schema default / floor for `compaction.keepRecentTokens`. */
-export const DEFAULT_COMPACTION_KEEP_RECENT_TOKENS = 20_000;
-
-/**
- * Share of the context window retained verbatim after compaction when
- * `compaction.keepRecentTokens` is not explicitly configured.
- */
-export const DEFAULT_COMPACTION_KEEP_RECENT_RATIO = 0.12;
-
-/** Upper bound for window-scaled automatic `keepRecentTokens`. */
-export const MAX_AUTO_COMPACTION_KEEP_RECENT_TOKENS = 80_000;
-
-/**
- * Resolve the effective `keepRecentTokens` budget for a compaction.
- *
- * Explicit settings are always respected verbatim. When unset, larger context
- * windows scale retained tail history up to 12% of the window (floored at the
- * configured default and capped at `min(80k, maxAutoTokens)`) so recent tool
- * evidence survives compaction without ever growing past a tighter configured
- * trigger ceiling such as `tokenLimit`.
- */
-export function resolveEffectiveKeepRecentTokens(
-	configured: number,
-	contextWindow: number | undefined,
-	isExplicit: boolean,
-	maxAutoTokens?: number,
-): number {
-	if (isExplicit || !contextWindow || !Number.isFinite(contextWindow) || contextWindow <= 0) {
-		return configured;
-	}
-	const ceiling =
-		maxAutoTokens !== undefined && Number.isFinite(maxAutoTokens) && maxAutoTokens >= 0
-			? Math.min(MAX_AUTO_COMPACTION_KEEP_RECENT_TOKENS, Math.floor(maxAutoTokens))
-			: MAX_AUTO_COMPACTION_KEEP_RECENT_TOKENS;
-	const scaled = Math.min(ceiling, Math.floor(contextWindow * DEFAULT_COMPACTION_KEEP_RECENT_RATIO));
-	return Math.max(configured, scaled);
-}
-
 /**
  * Share of the output cap a summary targets. Reasoning must fit in the rest, so a
  * target above half the cap truncates whenever the model thinks at its default
@@ -66,7 +29,7 @@ export function resolveEffectiveKeepRecentTokens(
  */
 const SUMMARY_TARGET_FRACTION = 0.5;
 
-/** Upper prompt-guideline share of the model's output cap (never sent as HTTP max_tokens). */
+/** Upper prompt-guideline share of the model's output cap, also used as the HTTP summary cap. */
 const SUMMARY_PROMPT_CEILING_FRACTION = 0.75;
 
 /** Thinking levels ordered from cheapest to most expensive. */
@@ -122,22 +85,23 @@ export function resolveCompactionThinkingLevel(
 }
 
 /**
- * Prompt-level token guidance handed to the summary prompt.
- *
- * Distinct from the provider's HTTP output cap (`modelOutputCapTokens`): these
- * values only guide the prompt and mark oversized accepted checkpoints.
+ * Prompt-level token guidance handed to the summary prompt, plus the HTTP output
+ * cap derived from that guidance. The prompt values also mark oversized accepted
+ * checkpoints; `requestMaxTokens` is the cap actually sent to the provider.
  */
 export interface SummaryLengthBudget {
 	/** Prompt target the summary should stay under. */
 	targetTokens: number;
 	/**
-	 * Upper prompt-length guideline (not an HTTP `max_tokens` cap). Complete
-	 * summaries above this guideline are still accepted and flagged via
-	 * `summaryOverBudget`.
+	 * Upper prompt-length guideline. Complete summaries above this guideline are
+	 * still accepted when the provider permits them and flagged via
+	 * `summaryOverBudget`; the same value also seeds `requestMaxTokens`.
 	 */
 	promptCeilingTokens: number;
 	/** Model's declared output cap shared between reasoning and summary text, if finite. */
 	modelOutputCapTokens?: number;
+	/** HTTP output cap for the summary request, including reasoning tokens. */
+	requestMaxTokens: number;
 }
 
 /**
@@ -158,6 +122,7 @@ export function resolveSummaryLengthBudget(model: Model<any>, setting: number | 
 	return {
 		targetTokens,
 		promptCeilingTokens,
+		requestMaxTokens: Math.min(modelOutputCapTokens ?? Number.POSITIVE_INFINITY, promptCeilingTokens),
 		...(modelOutputCapTokens !== undefined ? { modelOutputCapTokens } : {}),
 	};
 }

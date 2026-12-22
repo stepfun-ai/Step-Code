@@ -1,11 +1,12 @@
 import type { AgentMessage } from "@step-harness/agent-core";
 import type { Message, TextContent } from "@step-harness/providers";
+import { isStructurallyValidEntry } from "./session-entry-shape.ts";
 import type { SessionEntry, SessionHeader, SessionMessageEntry } from "./session-manager.ts";
 
 /**
  * Session list fields derived from entries. SessionManager.list() and the
  * session index both fold entries through this module so the two lists agree.
- * Kept free of runtime imports because the index worker loads it directly.
+ * Imports only the pure entry-shape check because the index worker loads it directly.
  */
 export interface SessionSummaryFields {
 	/** Latest session_info name; an empty name clears it. */
@@ -67,6 +68,8 @@ export function foldSessionSummaryEntry(
 	}
 
 	if (entry.type !== "message") return;
+	// A message entry the session cannot load is not a message.
+	if (!isStructurallyValidEntry(entry)) return;
 	summary.messageCount++;
 
 	const activityTime = getMessageActivityTime(entry);

@@ -202,6 +202,16 @@ export function toJsonEvent(
 ): JsonAgentSessionEvent | undefined {
 	if (isEphemeralSessionEvent(event) && options.includeLiveEvents !== true) return undefined;
 	switch (event.type) {
+		case "message_start":
+		case "message_end": {
+			// A record describes the message, not which entry it was written as. One
+			// path knows that id when it emits and another learns it when it persists,
+			// so keeping it would give two records of the same message two shapes.
+			if (event.message.role !== "custom" || event.message.entryId === undefined) return event;
+			const message = { ...event.message };
+			delete message.entryId;
+			return { ...event, message };
+		}
 		case "tool_execution_update":
 			return boundedToolUpdate(event);
 		case "message_update":

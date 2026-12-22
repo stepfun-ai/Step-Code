@@ -70,6 +70,11 @@ export interface BeforeToolCallResult {
 	 */
 	terminate?: boolean;
 	/**
+	 * End the turn when this blocked call settles, regardless of sibling results.
+	 * Use this for an explicit user stop; `terminate` remains the all-or-nothing hint.
+	 */
+	stopTurn?: boolean;
+	/**
 	 * Who blocked the call, as a host-defined code (for example a permission rule
 	 * or a mode that forbids the tool). The loop does not interpret it; it is
 	 * forwarded on `tool_execution_end.notExecuted` so a host can record why the
@@ -84,7 +89,7 @@ export interface BeforeToolCallResult {
  * - `tool_not_found`: no tool with that name is registered for the run.
  * - `invalid_arguments`: argument preparation or schema validation failed.
  * - `output_truncated`: the assistant message hit the output limit, so its arguments may be incomplete.
- * - `skipped_after_stop`: an earlier call in a sequential batch ended the turn.
+ * - `skipped_after_stop`: a control call ended the turn before this call started.
  * - `aborted_before_start`: the run was aborted before the call started.
  */
 export type ToolNotRunReason =

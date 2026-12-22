@@ -23,7 +23,6 @@ async function setup(
 			compaction: {
 				contextProjection: "clm-v1",
 				reserveTokens: 8192,
-				keepRecentTokens: 20000,
 				autoClm: { enabled: false },
 			},
 		},

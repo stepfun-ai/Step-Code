@@ -78,7 +78,13 @@ function createRuntimeHost(assistantMessage: AssistantMessage): FakeRuntimeHost 
 			return () => {};
 		}),
 		getUnknownToolSelectors: () => ({ tools: [], excludeTools: [], knownTools: [] }),
-		prompt: vi.fn(async () => {}),
+		// A prompt starts a turn and ends with its answer, which the session reports
+		// the way a real one does. An answer already in the list belongs to an earlier
+		// run and is never announced again.
+		prompt: vi.fn(async () => {
+			state.messages.push(assistantMessage);
+			for (const listener of listeners) listener({ type: "message_end", message: assistantMessage });
+		}),
 		reload: vi.fn(async () => {}),
 		setIncompleteTurnRecoveryEnabled: vi.fn(),
 		emitToListeners: (event: unknown) => {
@@ -142,6 +148,70 @@ describe("runPrintMode", () => {
 			completionReview: true,
 		});
 		expect(checked.session.setIncompleteTurnRecoveryEnabled.mock.calls).toEqual([[false]]);
+	});
+
+	it("does not print a previous assistant answer", async () => {
+		const runtimeHost = createRuntimeHost(createAssistantMessage({ text: "previous session answer" }));
+		const { session } = runtimeHost;
+		// A resumed session whose last turn ended with context after its answer, and a
+		// prompt that writes only context of its own: a command that starts no turn.
+		const contextMessage = () =>
+			({
+				role: "custom",
+				customType: "step-plan-mode",
+				content: [],
+				display: false,
+				timestamp: Date.now(),
+			}) as never;
+		session.state.messages.push(contextMessage());
+		session.prompt = vi.fn(async () => {
+			session.state.messages.push(contextMessage());
+		});
+		const stdout = vi.spyOn(process.stdout, "write").mockImplementation(capturedWrite);
+		try {
+			const exitCode = await runPrintMode(runtimeHost as unknown as Parameters<typeof runPrintMode>[0], {
+				mode: "text",
+				initialMessage: "/plan off",
+			});
+
+			expect(exitCode).toBe(0);
+			expect(stdout.mock.calls.map(([chunk]) => String(chunk)).join("")).toBe("");
+		} finally {
+			stdout.mockRestore();
+		}
+	});
+
+	it("prints what this run answered after automatic compaction replaced the list", async () => {
+		const runtimeHost = createRuntimeHost(createAssistantMessage({ text: "old answer" }));
+		const { session } = runtimeHost;
+		// A resumed session with a history of its own: the run starts well after it.
+		for (let index = 0; index < 4; index++)
+			session.state.messages.push(createAssistantMessage({ text: `old ${index}` }));
+		let turn = 0;
+		session.prompt = vi.fn(async () => {
+			turn += 1;
+			if (turn === 1) {
+				// Automatic compaction swaps the whole list for a summary mid-run, so a
+				// position recorded at launch no longer means anything.
+				session.state.messages.length = 0;
+				session.state.messages.push(createAssistantMessage({ stopReason: "stop", text: "" }));
+			}
+			const answer = createAssistantMessage({ text: turn === 1 ? "first answer" : "second answer" });
+			session.state.messages.push(answer);
+			session.emitToListeners({ type: "message_end", message: answer });
+		});
+		const stdout = vi.spyOn(process.stdout, "write").mockImplementation(capturedWrite);
+		try {
+			const exitCode = await runPrintMode(runtimeHost as unknown as Parameters<typeof runPrintMode>[0], {
+				mode: "text",
+				messages: ["first", "second"],
+			});
+
+			expect(exitCode).toBe(0);
+			expect(stdout.mock.calls.map(([chunk]) => String(chunk)).join("")).toBe("second answer\n");
+		} finally {
+			stdout.mockRestore();
+		}
 	});
 
 	it("emits session_shutdown in json mode", async () => {
@@ -265,6 +335,91 @@ describe("runPrintMode", () => {
 		);
 	});
 
+	it("keeps a terminating tool block sticky across explicit messages", async () => {
+		const runtimeHost = createRuntimeHost(createAssistantMessage({ text: "" }));
+		const { session } = runtimeHost;
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		session.prompt.mockImplementation(async () => {
+			session.emitToListeners({
+				type: "tool_execution_end",
+				toolCallId: "call_1",
+				toolName: "run_command",
+				isError: true,
+				result: {
+					content: [{ type: "text", text: "approval required" }],
+					details: {},
+					terminate: true,
+				},
+			});
+		});
+
+		const exitCode = await runPrintMode(runtimeHost as unknown as Parameters<typeof runPrintMode>[0], {
+			mode: "text",
+			messages: ["first", "second"],
+			completionReview: true,
+		});
+
+		expect(exitCode).toBe(1);
+		expect(session.prompt).toHaveBeenCalledTimes(1);
+	});
+
+	it("reports a settled guard stop without printing degenerate assistant text", async () => {
+		const runtimeHost = createRuntimeHost(createAssistantMessage({ text: "loop loop loop" }));
+		const { session } = runtimeHost;
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		const stdout = vi.spyOn(process.stdout, "write").mockImplementation(capturedWrite);
+		session.prompt.mockImplementation(async () => {
+			session.emitToListeners({
+				type: "agent_settled",
+				failure: {
+					kind: "guard_stop",
+					reason: "single_turn_loop",
+					message: "Model output repeated in a single turn.",
+				},
+			});
+		});
+
+		const exitCode = await runPrintMode(runtimeHost as unknown as Parameters<typeof runPrintMode>[0], {
+			mode: "text",
+			initialMessage: "keep going",
+		});
+
+		expect(exitCode).toBe(1);
+		expect(errorSpy).toHaveBeenCalledWith("Model output repeated in a single turn.");
+		expect(stdout.mock.calls.map(([chunk]) => String(chunk)).join("")).not.toContain("loop loop loop");
+	});
+
+	it("does not carry a guard stop into a later explicit prompt", async () => {
+		const runtimeHost = createRuntimeHost(createAssistantMessage({ text: "loop loop loop" }));
+		const { session } = runtimeHost;
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		let prompt = 0;
+		session.prompt.mockImplementation(async () => {
+			prompt += 1;
+			if (prompt === 1) {
+				session.emitToListeners({
+					type: "agent_settled",
+					failure: {
+						kind: "guard_stop",
+						reason: "single_turn_loop",
+						message: "Model output repeated in a single turn.",
+					},
+				});
+				return;
+			}
+			session.state.messages = [createAssistantMessage({ text: "recovered" })];
+		});
+
+		const exitCode = await runPrintMode(runtimeHost as unknown as Parameters<typeof runPrintMode>[0], {
+			mode: "text",
+			messages: ["first", "second"],
+		});
+
+		expect(exitCode).toBe(0);
+		expect(errorSpy).not.toHaveBeenCalled();
+		expect(session.prompt).toHaveBeenCalledTimes(2);
+	});
+
 	it("leaves a recoverable tool error alone", async () => {
 		const runtimeHost = createRuntimeHost(createAssistantMessage({ text: "recovered" }));
 		const { session } = runtimeHost;
@@ -320,6 +475,7 @@ describe("runPrintMode", () => {
 
 		const exitCode = await runPrintMode(runtimeHost as unknown as Parameters<typeof runPrintMode>[0], {
 			mode: "text",
+			initialMessage: "Say done",
 		});
 
 		expect(exitCode).toBe(1);

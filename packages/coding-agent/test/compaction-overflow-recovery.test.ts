@@ -38,7 +38,6 @@ const customInstructions = "Preserve the failing command verbatim and explain wh
 const overflowMessage = "prompt is too long: 234567 tokens > 200000 maximum";
 const retryPolicy: RetryPolicy = { enabled: true, maxRetries: 2, baseDelayMs: 0 };
 
-type SummaryPath = "history" | "prefix";
 interface Request {
 	context: Context;
 	options: SimpleStreamOptions | undefined;
@@ -116,11 +115,11 @@ function toolGroup(name: string, outputSize = 1200): AgentMessage[] {
 	];
 }
 
-function history(path: SummaryPath = "history"): AgentMessage[] {
+function history(): AgentMessage[] {
 	return [
-		user(path === "prefix" ? latestRequest : "An older, resolved request."),
+		user("An older, resolved request."),
 		...Array.from({ length: 16 }, (_, index) => toolGroup(`older-${index}`)).flat(),
-		...(path === "history" ? [user(latestRequest)] : []),
+		user(latestRequest),
 		{
 			role: "custom",
 			customType: "status",
@@ -160,16 +159,13 @@ function requestTokens(request: Request): number {
 	return Math.ceil((request.context.systemPrompt?.length ?? 0) / 4) + Math.ceil(prompt(request).length / 4);
 }
 
-function preparation(messages: AgentMessage[], isSplitTurn: boolean): CompactionPreparation {
+function preparation(messages: AgentMessage[]): CompactionPreparation {
 	return {
-		firstKeptEntryId: "retained-suffix",
-		messagesToSummarize: isSplitTurn ? [] : messages,
-		turnPrefixMessages: isSplitTurn ? messages : [],
-		isSplitTurn,
+		messagesToSummarize: messages,
 		tokensBefore: 123456,
 		previousSummary,
 		fileOps: { read: new Set(), written: new Set(), edited: new Set() },
-		settings: { enabled: true, reserveTokens: 24576, keepRecentTokens: 20 },
+		settings: { enabled: true, reserveTokens: 24576 },
 	};
 }
 
@@ -181,33 +177,17 @@ interface RunOptions {
 	callbacks?: RetryCallbacks;
 }
 
-async function summarize(path: SummaryPath, streamFn: StreamFn, options: RunOptions = {}) {
-	const messages = options.messages ?? history(path);
-	if (path === "history") {
-		return generateSummaryWithUsage(
-			messages,
-			model,
-			24576,
-			"test-key",
-			{ "x-test": "summary" },
-			options.signal,
-			customInstructions,
-			options.previous ?? previousSummary,
-			"medium",
-			streamFn,
-			{ TEST_SUMMARY_ENV: "value" },
-			options.retry,
-			options.callbacks,
-			"summary-session",
-		);
-	}
-	const result = await compact(
-		preparation(messages, true),
+async function summarize(streamFn: StreamFn, options: RunOptions = {}) {
+	const messages = options.messages ?? history();
+	return generateSummaryWithUsage(
+		messages,
 		model,
+		24576,
 		"test-key",
 		{ "x-test": "summary" },
-		customInstructions,
 		options.signal,
+		customInstructions,
+		options.previous ?? previousSummary,
 		"medium",
 		streamFn,
 		{ TEST_SUMMARY_ENV: "value" },
@@ -215,7 +195,6 @@ async function summarize(path: SummaryPath, streamFn: StreamFn, options: RunOpti
 		options.callbacks,
 		"summary-session",
 	);
-	return { text: result.summary, usage: result.usage };
 }
 
 function expectProtectedContent(request: Request): void {
@@ -232,13 +211,13 @@ function expectProtectedContent(request: Request): void {
 	}
 }
 
-describe.each<SummaryPath>(["history", "prefix"])("%s summary context overflow recovery", (path) => {
+describe("summary context overflow recovery", () => {
 	it("recovers with less history while preserving instructions, user request, tool pairs and usage", async () => {
-		const messages = history(path);
+		const messages = history();
 		const original = structuredClone(messages);
 		const { streamFn, requests } = scriptedStream([failure(overflowMessage, 2), reply("  exact summary\n", 3)]);
 
-		const result = await summarize(path, streamFn, { messages });
+		const result = await summarize(streamFn, { messages });
 
 		expect(result.text).toContain("  exact summary\n");
 		expect(result.usage).toEqual(usage(5));
@@ -256,16 +235,12 @@ describe.each<SummaryPath>(["history", "prefix"])("%s summary context overflow r
 				env: { TEST_SUMMARY_ENV: "value" },
 				reasoning: "medium",
 			});
-			expect(request.options).not.toHaveProperty("maxTokens");
+			expect(request.options).toMatchObject({ maxTokens: 32_000 });
 		}
 		// Everything after the source conversation is fixed, including previous-summary whitespace.
 		expect(prompt(requests[1]!).split("</conversation>")[1]).toBe(prompt(requests[0]!).split("</conversation>")[1]);
-		if (path === "history") {
-			expect(prompt(requests[1]!)).toContain(`<previous-summary>\n${previousSummary}\n</previous-summary>`);
-			expect(prompt(requests[1]!)).toContain(`Additional focus: ${customInstructions}`);
-		} else {
-			expect(prompt(requests[1]!)).toContain("the PREFIX of a single turn that was too large to keep in context");
-		}
+		expect(prompt(requests[1]!)).toContain(`<previous-summary>\n${previousSummary}\n</previous-summary>`);
+		expect(prompt(requests[1]!)).toContain(`Additional focus: ${customInstructions}`);
 		expect(messages).toEqual(original);
 	});
 
@@ -283,7 +258,7 @@ describe.each<SummaryPath>(["history", "prefix"])("%s summary context overflow r
 			const original = structuredClone(messages);
 			const { streamFn, requests } = scriptedStream([failure(), reply("image request summary")]);
 
-			const result = await summarize(path, streamFn, { messages });
+			const result = await summarize(streamFn, { messages });
 
 			expect(result.text).toContain("image request summary");
 			expect(requests).toHaveLength(2);
@@ -308,7 +283,7 @@ describe.each<SummaryPath>(["history", "prefix"])("%s summary context overflow r
 			const original = structuredClone(messages);
 			const { streamFn, requests } = scriptedStream([failure(), reply("image follow-up summary")]);
 
-			const result = await summarize(path, streamFn, { messages });
+			const result = await summarize(streamFn, { messages });
 
 			expect(result.text).toContain("image follow-up summary");
 			expect(requests).toHaveLength(2);
@@ -323,7 +298,7 @@ describe.each<SummaryPath>(["history", "prefix"])("%s summary context overflow r
 	it("bounds reductions to 70%, 50% and 35% of the original rejected request", async () => {
 		const { streamFn, requests } = scriptedStream([failure()]);
 
-		await expect(summarize(path, streamFn)).rejects.toThrow(/context overflow/i);
+		await expect(summarize(streamFn)).rejects.toThrow(/context overflow/i);
 
 		expect(requests).toHaveLength(4);
 		for (const [index, fraction] of [0.7, 0.5, 0.35].entries()) {
@@ -339,7 +314,7 @@ describe.each<SummaryPath>(["history", "prefix"])("%s summary context overflow r
 		const { streamFn, requests } = scriptedStream([failure()]);
 
 		await expect(
-			summarize(path, streamFn, { messages: [user(latestRequest), ...toolGroup("newest", 100)] }),
+			summarize(streamFn, { messages: [user(latestRequest), ...toolGroup("newest", 100)] }),
 		).rejects.toThrow(/cannot reduce.*(protected|user|tool)/i);
 		expect(requests).toHaveLength(1);
 	});
@@ -349,9 +324,9 @@ describe.each<SummaryPath>(["history", "prefix"])("%s summary context overflow r
 		async (errorMessage) => {
 			const { streamFn, requests } = scriptedStream([failure(errorMessage), reply()]);
 
-			await expect(summarize(path, streamFn, { retry: retryPolicy })).rejects.toThrow(errorMessage);
+			await expect(summarize(streamFn, { retry: retryPolicy })).rejects.toThrow(errorMessage);
 			expect(requests).toHaveLength(1);
-			expect(prompt(requests[0]!)).toContain(serializeConversation(convertToLlm(history(path))));
+			expect(prompt(requests[0]!)).toContain(serializeConversation(convertToLlm(history())));
 		},
 	);
 
@@ -372,19 +347,19 @@ describe.each<SummaryPath>(["history", "prefix"])("%s summary context overflow r
 		// Output integrity has separate coverage; here acceptance/rejection must never cause source reduction.
 		// A length stop does run the truncation ladder (drop reasoning, then tighten the target), but that
 		// ladder only rewrites the request's options and prompt tail — the summarized source is untouched.
-		await summarize(path, streamFn, { retry: retryPolicy }).catch(() => undefined);
+		await summarize(streamFn, { retry: retryPolicy }).catch(() => undefined);
 		expect(requests.length).toBeGreaterThanOrEqual(1);
-		const conversation = serializeConversation(convertToLlm(history(path)));
+		const conversation = serializeConversation(convertToLlm(history()));
 		for (const request of requests) {
 			expect(prompt(request!)).toContain(conversation);
 		}
 	});
 
 	it("sends the unchanged standalone request when the first attempt succeeds", async () => {
-		const messages = history(path);
+		const messages = history();
 		const { streamFn, requests } = scriptedStream([reply("  normal summary\n", 7)]);
 
-		const result = await summarize(path, streamFn, { messages });
+		const result = await summarize(streamFn, { messages });
 
 		expect(result.text).toContain("  normal summary\n");
 		expect(result.usage).toEqual(usage(7));
@@ -409,7 +384,7 @@ describe.each<SummaryPath>(["history", "prefix"])("%s summary context overflow r
 			reply("recovered", 7),
 		]);
 
-		const result = await summarize(path, streamFn, { retry: retryPolicy, callbacks });
+		const result = await summarize(streamFn, { retry: retryPolicy, callbacks });
 
 		expect(result.usage).toEqual(usage(17));
 		expect(requests).toHaveLength(4);
@@ -430,7 +405,7 @@ describe.each<SummaryPath>(["history", "prefix"])("%s summary context overflow r
 			reply(),
 		]);
 
-		await summarize(path, streamFn, { retry: retryPolicy, callbacks });
+		await summarize(streamFn, { retry: retryPolicy, callbacks });
 
 		expect(requests).toHaveLength(2);
 		expect(requestTokens(requests[1]!)).toBeLessThan(requestTokens(requests[0]!));
@@ -440,9 +415,7 @@ describe.each<SummaryPath>(["history", "prefix"])("%s summary context overflow r
 	it("does not reset the transient retry budget after reducing history", async () => {
 		const { streamFn, requests } = scriptedStream([failure("terminated"), failure(), failure("terminated"), reply()]);
 
-		await expect(summarize(path, streamFn, { retry: { ...retryPolicy, maxRetries: 1 } })).rejects.toThrow(
-			"terminated",
-		);
+		await expect(summarize(streamFn, { retry: { ...retryPolicy, maxRetries: 1 } })).rejects.toThrow("terminated");
 		expect(requests).toHaveLength(3);
 	});
 
@@ -450,13 +423,13 @@ describe.each<SummaryPath>(["history", "prefix"])("%s summary context overflow r
 		const controller = new AbortController();
 		const { streamFn, requests } = scriptedStream([failure(), reply()], () => controller.abort());
 
-		await expect(summarize(path, streamFn, { signal: controller.signal })).rejects.toThrow(/cancelled|aborted/i);
+		await expect(summarize(streamFn, { signal: controller.signal })).rejects.toThrow(/cancelled|aborted/i);
 		expect(requests).toHaveLength(1);
 	});
 
 	it("makes no request when already cancelled", async () => {
 		const { streamFn, requests } = scriptedStream([reply()]);
-		await expect(summarize(path, streamFn, { signal: AbortSignal.abort() })).rejects.toThrow(/cancelled|aborted/i);
+		await expect(summarize(streamFn, { signal: AbortSignal.abort() })).rejects.toThrow(/cancelled|aborted/i);
 		expect(requests).toHaveLength(0);
 	});
 
@@ -474,7 +447,7 @@ describe.each<SummaryPath>(["history", "prefix"])("%s summary context overflow r
 	])("rejects an invalid reduced $name response without another request", async ({ response }) => {
 		const { streamFn, requests } = scriptedStream([failure(), response, reply()]);
 
-		await expect(summarize(path, streamFn)).rejects.toThrow(/aborted|no summary text/i);
+		await expect(summarize(streamFn)).rejects.toThrow(/aborted|no summary text/i);
 		expect(requests).toHaveLength(2);
 	});
 
@@ -483,9 +456,7 @@ describe.each<SummaryPath>(["history", "prefix"])("%s summary context overflow r
 		const { streamFn, requests } = scriptedStream([failure("terminated"), reply()]);
 		const callbacks = { onRetryAttemptStart: () => controller.abort(), onRetryFinished: vi.fn() };
 
-		await summarize(path, streamFn, { signal: controller.signal, retry: retryPolicy, callbacks }).catch(
-			() => undefined,
-		);
+		await summarize(streamFn, { signal: controller.signal, retry: retryPolicy, callbacks }).catch(() => undefined);
 		expect(requests).toHaveLength(1);
 		expect(callbacks.onRetryFinished).toHaveBeenCalledExactlyOnceWith(false, 1, expect.any(String));
 	});
@@ -495,7 +466,7 @@ describe.each<SummaryPath>(["history", "prefix"])("%s summary context overflow r
 		const callbacks = { onRetryFinished: vi.fn() };
 
 		await expect(
-			summarize(path, streamFn, {
+			summarize(streamFn, {
 				messages: [user(latestRequest), ...toolGroup("newest", 100)],
 				retry: retryPolicy,
 				callbacks,
@@ -517,9 +488,7 @@ describe.each<SummaryPath>(["history", "prefix"])("%s summary context overflow r
 			onRetryFinished: vi.fn(),
 		};
 
-		await summarize(path, streamFn, { signal: controller.signal, retry: retryPolicy, callbacks }).catch(
-			() => undefined,
-		);
+		await summarize(streamFn, { signal: controller.signal, retry: retryPolicy, callbacks }).catch(() => undefined);
 		expect(requests).toHaveLength(1);
 		expect(callbacks.onRetryFinished).toHaveBeenCalledExactlyOnceWith(false, 1, "terminated");
 	});
@@ -530,7 +499,7 @@ describe("compaction overflow protection and accounting", () => {
 		const previous = previousSummary.repeat(2000);
 		const { streamFn, requests } = scriptedStream([failure()]);
 
-		await expect(summarize("history", streamFn, { previous })).rejects.toThrow(/cannot reduce.*protected/i);
+		await expect(summarize(streamFn, { previous })).rejects.toThrow(/cannot reduce.*protected/i);
 		expect(requests).toHaveLength(1);
 		expect(prompt(requests[0]!)).toContain(`<previous-summary>\n${previous}\n</previous-summary>`);
 	});
@@ -539,7 +508,7 @@ describe("compaction overflow protection and accounting", () => {
 		const messages = [user(latestRequest), reply("old bulk history ".repeat(10000)), ...toolGroup("newest", 100)];
 		const { streamFn, requests } = scriptedStream([failure()]);
 
-		await expect(summarize("history", streamFn, { messages })).rejects.toThrow(/cannot reduce/i);
+		await expect(summarize(streamFn, { messages })).rejects.toThrow(/cannot reduce/i);
 		expect(requests).toHaveLength(2);
 		expectProtectedContent(requests[1]!);
 	});
@@ -553,7 +522,7 @@ describe("compaction overflow protection and accounting", () => {
 		];
 		const { streamFn, requests } = scriptedStream([failure(), failure(), failure(), reply()]);
 
-		await summarize("history", streamFn, { messages });
+		await summarize(streamFn, { messages });
 
 		expect(requests).toHaveLength(4);
 		for (let index = 1; index < requests.length; index++) {
@@ -566,7 +535,7 @@ describe("compaction overflow protection and accounting", () => {
 		const messages = [...history().slice(0, -3), newest[0]!, user(latestRequest), newest[1]!, newest[2]!];
 		const { streamFn, requests } = scriptedStream([failure(), reply()]);
 
-		await summarize("history", streamFn, { messages });
+		await summarize(streamFn, { messages });
 
 		expectProtectedContent(requests[1]!);
 		expect(prompt(requests[1]!)).toContain(serializeConversation(convertToLlm(messages.slice(-4))));
@@ -577,7 +546,7 @@ describe("compaction overflow protection and accounting", () => {
 		const messages = [...(kind === "missing result" ? broken.slice(0, 2) : broken.slice(1)), ...history()];
 		const { streamFn, requests } = scriptedStream([failure(), reply()]);
 
-		await expect(summarize("history", streamFn, { messages })).rejects.toThrow(/cannot reduce.*tool/i);
+		await expect(summarize(streamFn, { messages })).rejects.toThrow(/cannot reduce.*tool/i);
 		expect(requests).toHaveLength(1);
 	});
 
@@ -585,7 +554,7 @@ describe("compaction overflow protection and accounting", () => {
 		const messages = [...history(), reply("The newest assistant conclusion.")];
 		const { streamFn, requests } = scriptedStream([failure(), reply()]);
 
-		await summarize("history", streamFn, { messages });
+		await summarize(streamFn, { messages });
 
 		expectProtectedContent(requests[1]!);
 		expect(prompt(requests[1]!)).toContain("The newest assistant conclusion.");
@@ -600,7 +569,7 @@ describe("compaction overflow protection and accounting", () => {
 		];
 		const { streamFn, requests } = scriptedStream([failure(), reply()]);
 
-		await summarize("history", streamFn, { messages });
+		await summarize(streamFn, { messages });
 
 		expect(requests).toHaveLength(2);
 		expectProtectedContent(requests[1]!);
@@ -624,7 +593,7 @@ describe("compaction overflow protection and accounting", () => {
 		];
 		const { streamFn, requests } = scriptedStream([failure(), reply("summary with branch context")]);
 
-		await summarize("history", streamFn, { messages });
+		await summarize(streamFn, { messages });
 
 		expect(requests).toHaveLength(2);
 		expect(prompt(requests[1]!)).toContain(branchSummary.summary);
@@ -635,23 +604,16 @@ describe("compaction overflow protection and accounting", () => {
 		response.usage = { ...usage(0), input: model.contextWindow + 1, totalTokens: model.contextWindow + 1 };
 		const { streamFn, requests } = scriptedStream([response]);
 
-		const result = await summarize("history", streamFn);
+		const result = await summarize(streamFn);
 
 		expect(result.text).toBe("successful summary");
 		expect(result.usage).toEqual(response.usage);
 		expect(requests).toHaveLength(1);
 	});
 
-	it("adds failed and successful usage from both history and prefix summary requests", async () => {
-		const input = preparation(history(), false);
-		input.isSplitTurn = true;
-		input.turnPrefixMessages = history("prefix");
-		const { streamFn, requests } = scriptedStream([
-			failure(overflowMessage, 2),
-			reply("history summary", 3),
-			failure(overflowMessage, 5),
-			reply("prefix summary", 7),
-		]);
+	it("adds failed and successful usage from one compaction request", async () => {
+		const input = preparation(history());
+		const { streamFn, requests } = scriptedStream([failure(overflowMessage, 2), reply("history summary", 3)]);
 
 		const result = await compact(
 			input,
@@ -664,14 +626,13 @@ describe("compaction overflow protection and accounting", () => {
 			streamFn,
 		);
 
-		expect(result.summary).toBe("history summary\n\n---\n\n**Turn Context (split turn):**\n\nprefix summary");
-		expect(result.usage).toEqual(usage(17));
-		expect(result.firstKeptEntryId).toBe("retained-suffix");
+		expect(result.summary).toBe("history summary");
+		expect(result.usage).toEqual(usage(5));
+		// Nothing is kept: the summary is the whole context after the checkpoint.
+		expect(result.firstKeptEntryId).toBeUndefined();
 		expect(result.tokensBefore).toBe(123456);
-		expect(requests).toHaveLength(4);
+		expect(requests).toHaveLength(2);
 		expect(requests[0]!.options?.sessionId).toBe(requests[1]!.options?.sessionId);
-		expect(requests[2]!.options?.sessionId).toBe(requests[3]!.options?.sessionId);
-		expect(requests[0]!.options?.sessionId).not.toBe(requests[2]!.options?.sessionId);
 	});
 
 	it("preserves branch-summary overflow behavior", async () => {
@@ -699,7 +660,7 @@ describe("unnamed provider rejection", () => {
 	it("reduces the summary request when the rejection is near the window", async () => {
 		// A 20K window with an 8K output reservation gates at 19K requested tokens.
 		const tightModel: Model<"anthropic-messages"> = { ...model, contextWindow: 20_000, maxTokens: 8_000 };
-		const messages = [...history("history"), ...toolGroup("huge-a", 12_000), ...toolGroup("huge-b", 12_000)];
+		const messages = [...history(), ...toolGroup("huge-a", 12_000), ...toolGroup("huge-b", 12_000)];
 		const { streamFn, requests } = scriptedStream([failure(unnamedMessage), reply("recovered summary")]);
 
 		const result = await generateSummaryWithUsage(
@@ -729,7 +690,7 @@ describe("unnamed provider rejection", () => {
 
 		await expect(
 			generateSummaryWithUsage(
-				history("history"),
+				history(),
 				roomyModel,
 				24576,
 				"test-key",
@@ -749,59 +710,56 @@ describe("unnamed provider rejection", () => {
 	});
 });
 
-describe.each<SummaryPath>(["history", "prefix"])(
-	"%s interleaved output truncation and input overflow recovery",
-	(path) => {
-		it("preserves the tight-target prompt directive across subsequent input-overflow reductions", async () => {
-			// Initial attempt has reasoning enabled (`medium`):
-			// 1. length -> drops reasoning (`thinking-off`)
-			// 2. length -> activates `tight-target`
-			// 3. context overflow -> reduces conversation while keeping `tight-target` active
-			// 4. stop -> succeeds
-			const { streamFn, requests } = scriptedStream([
-				{ ...reply("partial 1"), stopReason: "length" },
-				{ ...reply("partial 2"), stopReason: "length" },
-				failure(),
-				reply("concise recovered summary"),
-			]);
+describe("interleaved output truncation and input overflow recovery", () => {
+	it("preserves the tight-target prompt directive across subsequent input-overflow reductions", async () => {
+		// Initial attempt has reasoning enabled (`medium`):
+		// 1. length -> drops reasoning (`thinking-off`)
+		// 2. length -> activates `tight-target`
+		// 3. context overflow -> reduces conversation while keeping `tight-target` active
+		// 4. stop -> succeeds
+		const { streamFn, requests } = scriptedStream([
+			{ ...reply("partial 1"), stopReason: "length" },
+			{ ...reply("partial 2"), stopReason: "length" },
+			failure(),
+			reply("concise recovered summary"),
+		]);
 
-			const result = await summarize(path, streamFn, { retry: retryPolicy });
+		const result = await summarize(streamFn, { retry: retryPolicy });
 
-			expect(result.text).toContain("concise recovered summary");
-			expect(requests).toHaveLength(4);
-			expect(requests[0]!.options?.reasoning).toBe("medium");
-			expect(requests[1]!.options).not.toHaveProperty("reasoning");
-			expect(requests[2]!.options).not.toHaveProperty("reasoning");
-			expect(requests[3]!.options).not.toHaveProperty("reasoning");
+		expect(result.text).toContain("concise recovered summary");
+		expect(requests).toHaveLength(4);
+		expect(requests[0]!.options?.reasoning).toBe("medium");
+		expect(requests[1]!.options).not.toHaveProperty("reasoning");
+		expect(requests[2]!.options).not.toHaveProperty("reasoning");
+		expect(requests[3]!.options).not.toHaveProperty("reasoning");
 
-			expect(prompt(requests[1]!)).not.toContain("Rewrite the summary at half the length");
-			expect(prompt(requests[2]!)).toContain("Rewrite the summary at half the length");
-			// The overflow-reduced retry must keep the tight-target directive and shrink the source.
-			expect(prompt(requests[3]!)).toContain("Rewrite the summary at half the length");
-			expect(prompt(requests[3]!)).toContain("older message groups omitted after context overflow");
-			expect(prompt(requests[3]!).length).toBeLessThan(prompt(requests[2]!).length);
-		});
+		expect(prompt(requests[1]!)).not.toContain("Rewrite the summary at half the length");
+		expect(prompt(requests[2]!)).toContain("Rewrite the summary at half the length");
+		// The overflow-reduced retry must keep the tight-target directive and shrink the source.
+		expect(prompt(requests[3]!)).toContain("Rewrite the summary at half the length");
+		expect(prompt(requests[3]!)).toContain("older message groups omitted after context overflow");
+		expect(prompt(requests[3]!).length).toBeLessThan(prompt(requests[2]!).length);
+	});
 
-		it("keeps the reduced conversation when truncation follows input-overflow recovery", async () => {
-			// 1. context overflow -> reduces conversation
-			// 2. length -> drops reasoning on the reduced conversation
-			// 3. length -> applies tight-target on the reduced conversation
-			// 4. stop -> succeeds
-			const { streamFn, requests } = scriptedStream([
-				failure(),
-				{ ...reply("partial 1"), stopReason: "length" },
-				{ ...reply("partial 2"), stopReason: "length" },
-				reply("recovered after both"),
-			]);
+	it("keeps the reduced conversation when truncation follows input-overflow recovery", async () => {
+		// 1. context overflow -> reduces conversation
+		// 2. length -> drops reasoning on the reduced conversation
+		// 3. length -> applies tight-target on the reduced conversation
+		// 4. stop -> succeeds
+		const { streamFn, requests } = scriptedStream([
+			failure(),
+			{ ...reply("partial 1"), stopReason: "length" },
+			{ ...reply("partial 2"), stopReason: "length" },
+			reply("recovered after both"),
+		]);
 
-			const result = await summarize(path, streamFn, { retry: retryPolicy });
+		const result = await summarize(streamFn, { retry: retryPolicy });
 
-			expect(result.text).toContain("recovered after both");
-			expect(requests).toHaveLength(4);
-			expect(prompt(requests[1]!)).toContain("older message groups omitted after context overflow");
-			expect(prompt(requests[2]!)).toContain("older message groups omitted after context overflow");
-			expect(prompt(requests[3]!)).toContain("older message groups omitted after context overflow");
-			expect(prompt(requests[3]!)).toContain("Rewrite the summary at half the length");
-		});
-	},
-);
+		expect(result.text).toContain("recovered after both");
+		expect(requests).toHaveLength(4);
+		expect(prompt(requests[1]!)).toContain("older message groups omitted after context overflow");
+		expect(prompt(requests[2]!)).toContain("older message groups omitted after context overflow");
+		expect(prompt(requests[3]!)).toContain("older message groups omitted after context overflow");
+		expect(prompt(requests[3]!)).toContain("Rewrite the summary at half the length");
+	});
+});

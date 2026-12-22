@@ -11,11 +11,12 @@ import { SUMMARIZATION_SYSTEM_PROMPT } from "../../../src/core/compaction/utils.
 import { createHarness, getMessageText, type Harness } from "../harness.ts";
 
 const SYSTEM_SHA256 = "7f4677db342c3991df3ed0ba729c514db1772ef7af4c39155d2a0d87d08b12bb";
-const TEMPLATE_SHA256 = {
-	history: "8df6d6f54358496bd8901b5ef8f7386aa6c5b287a891234580dfccc4c2ec14c9",
-	prefix: "a386a951237b664188f099fe3fb762c8d3097fa2755ca9832d89ebb2d5ffaa02",
-	update: "7eaeb501641e7c8b6fce9e74871578e7b04374ec455299515783b82cf40665ea",
-};
+/**
+ * Only the warm instruction is pinned here: every compaction in this scenario replays the
+ * request it follows. The cold history and update templates are pinned by
+ * `test/compaction-warm-summary.test.ts`, which captures a standalone request.
+ */
+const WARM_TEMPLATE_SHA256 = "aa6855a68ab63a222536d8e9df7fc1626ebcd15b990bf377ef6fb80031732e79";
 const GOAL = "SYNTHETIC_GOAL: preserve the parser API and finish the existing plan.";
 const ZERO_USAGE = {
 	input: 0,
@@ -26,7 +27,7 @@ const ZERO_USAGE = {
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
 
-type RequestKind = "main" | keyof typeof TEMPLATE_SHA256;
+type RequestKind = "main" | "warm";
 interface CapturedRequest {
 	kind: RequestKind;
 	body: Record<string, unknown>;
@@ -50,7 +51,7 @@ it("uses the resolved model output budget for adaptive main and compaction reque
 	const h = await createHarness({
 		modelsJson,
 		settings: {
-			compaction: { contextProjection: "off", enabled: true, reserveTokens: 851968, keepRecentTokens: 20000 },
+			compaction: { contextProjection: "off", enabled: true, reserveTokens: 851968 },
 			retry: { enabled: false },
 		},
 	});
@@ -75,24 +76,31 @@ it("uses the resolved model output budget for adaptive main and compaction reque
 		throw new Error("All HTTP must use the offline serialization interceptor");
 	});
 	const requests: CapturedRequest[] = [];
+	// The previous main request's messages: a warm summary must replay exactly this prefix.
+	let lastMain: Context["messages"] | undefined;
+	let lastMainSystem: string | undefined;
 	const productionStream = h.session.agent.streamFunction;
 	h.session.agent.streamFunction = (requestModel, context, options) => {
 		let kind: RequestKind = "main";
-		if (context.systemPrompt === SUMMARIZATION_SYSTEM_PROMPT) {
-			const text = getMessageText(context.messages[0]);
-			// Controlled synthetic input: extract the generated static instruction
-			// suffix to pin it. External auditing must also check the system hash,
-			// message shape, exact suffix and framing (docs/compaction-integrity.md).
-			let suffix = text.slice(text.lastIndexOf("\n</conversation>\n\n") + "\n</conversation>\n\n".length);
-			if (suffix.startsWith("<previous-summary>\n")) {
-				kind = "update";
-				suffix = suffix.slice(suffix.lastIndexOf("\n</previous-summary>\n\n") + "\n</previous-summary>\n\n".length);
-			} else {
-				kind = suffix.startsWith("The messages above are the PREFIX") ? "prefix" : "history";
-			}
-			expect(createHash("sha256").update(suffix, "utf8").digest("hex")).toBe(TEMPLATE_SHA256[kind]);
-			expect(Object.hasOwn(options ?? {}, "reasoning")).toBe(false);
-			expect(context.tools).toBeUndefined();
+		const last = context.messages.at(-1);
+		const instruction = last ? getMessageText(last) : "";
+		if (instruction.includes("Respond with TEXT ONLY")) {
+			// A warm summary replays the session's own request, so it is identifiable only by the
+			// instruction appended after it, and its system prompt is the session's, not a summary one.
+			kind = "warm";
+			expect(createHash("sha256").update(instruction, "utf8").digest("hex")).toBe(WARM_TEMPLATE_SHA256);
+			expect(context.systemPrompt).not.toBe(SUMMARIZATION_SYSTEM_PROMPT);
+			// The cached prefix is the previous main request, message for message; whatever follows it
+			// was produced after that request (its reply, then the tool results it triggered) and is
+			// what keeps the summary covering the newest turn.
+			const replayed = context.messages.slice(0, -1);
+			const previous = lastMain ?? [];
+			expect(replayed.slice(0, previous.length)).toEqual(previous);
+			expect(replayed.length).toBeGreaterThanOrEqual(previous.length);
+		} else if (context.systemPrompt === SUMMARIZATION_SYSTEM_PROMPT) {
+			// A standalone compaction request belongs to the cold path this scenario does not take;
+			// reaching one means the warm prefix was refused somewhere the test does not expect.
+			throw new Error("Unexpected standalone compaction request");
 		}
 		const fetch: typeof globalThis.fetch = async (input, init) => {
 			const url = input instanceof Request ? input.url : String(input);
@@ -109,6 +117,10 @@ it("uses the resolved model output budget for adaptive main and compaction reque
 					sessionId: options?.sessionId,
 				},
 			});
+			if (kind === "main") {
+				lastMain = context.messages;
+				lastMainSystem = context.systemPrompt;
+			}
 			const response = await streamSimple(h.getModel(), context, { ...options, cacheRetention: "none" }).result();
 			if (response.stopReason !== "stop") throw new Error(response.errorMessage ?? "Unexpected faux stop reason");
 			const content = getMessageText(response);
@@ -170,11 +182,9 @@ it("uses the resolved model output budget for adaptive main and compaction reque
 		expect(JSON.stringify(context.messages)).toContain(GOAL);
 		return fauxAssistantMessage(`## User Goal\n${GOAL}\n## Next Actions\nContinue the existing plan.`);
 	};
-	h.setResponses([
-		historySummary,
-		fauxAssistantMessage("## Next Actions\nInspect retained evidence and continue."),
-		fauxAssistantMessage("Continued after automatic compaction."),
-	]);
+	// A threshold compaction replays the request just sent, so it is a warm summary now that no
+	// turn prefix needs its own cold request.
+	h.setResponses([historySummary, fauxAssistantMessage("Continued after automatic compaction.")]);
 	await h.session.prompt("Continue the existing task.");
 	expect(h.eventsOfType("compaction_end")).toMatchObject([{ reason: "threshold", aborted: false, willRetry: false }]);
 	expect(JSON.stringify(h.session.messages)).toContain(GOAL);
@@ -191,22 +201,30 @@ it("uses the resolved model output budget for adaptive main and compaction reque
 	h.setResponses([fauxAssistantMessage("Continued after history update.")]);
 	await h.session.prompt("Continue the existing plan.");
 	expect(h.getPendingResponseCount()).toBe(0);
-	expect(requests.map((request) => request.kind)).toEqual(["main", "history", "prefix", "main", "update", "main"]);
+	expect(requests.map((request) => request.kind)).toEqual(["main", "warm", "main", "warm", "main"]);
 	expect(createHash("sha256").update(SUMMARIZATION_SYSTEM_PROMPT, "utf8").digest("hex")).toBe(SYSTEM_SHA256);
 
 	for (const { kind, body, options } of requests) {
-		expect(body.max_completion_tokens).toBe(65536);
+		expect(body.max_completion_tokens).toBe(kind === "main" ? 65536 : 32_000);
 		expect(Object.hasOwn(body, "max_tokens")).toBe(false);
 		for (const field of ["reasoning_effort", "thinking", "reasoning", "enable_thinking", "thinking_token_budget"]) {
 			expect(Object.hasOwn(body, field), `${kind}: ${field}`).toBe(false);
 		}
-		if (kind !== "main") {
-			expect(options.maxTokens).toBeUndefined();
+		if (kind === "warm") {
+			// A warm summary replays the conversation prefix with the explicit summary output budget
+			// and reads the cache the conversation already wrote instead of disabling it.
+			expect(options.maxTokens).toBe(32_000);
 			const messages = body.messages as Array<{ role: string; content: unknown }>;
-			expect(messages.map((message) => message.role)).toEqual(["system", "user"]);
-			expect(createHash("sha256").update(getMessageText(messages[0]), "utf8").digest("hex")).toBe(SYSTEM_SHA256);
-			expect(options.cacheRetention).toBe("none");
-			expect(Object.hasOwn(body, "tools")).toBe(false);
+			expect(messages[0]?.role).toBe("system");
+			expect(getMessageText(messages[0]!)).toBe(lastMainSystem);
+			expect(messages.at(-1)?.role).toBe("user");
+			expect(messages.length).toBeGreaterThan(2);
+			expect(options.cacheRetention).toBe("short");
+			continue;
+		}
+		if (kind === "main" && options?.cacheRetention === "none") {
+			// A standalone summary would disable cache writes; no request in this scenario is one.
+			throw new Error("Unexpected cache-disabled summary request");
 		}
 	}
 	// Optional audit output is test-only; normal suite runs write no evidence files.

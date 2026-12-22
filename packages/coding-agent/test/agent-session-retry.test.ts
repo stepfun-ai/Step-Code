@@ -74,6 +74,10 @@ describe("AgentSession retry", () => {
 		failCount?: number;
 		maxRetries?: number;
 		rateLimitMaxRetries?: number;
+		/** Elapsed-time budget for the run; `0` (default here) keeps the attempt counts as the only limit. */
+		maxElapsedMs?: number;
+		/** Backoff base; 1ms by default so a case does not sleep. */
+		baseDelayMs?: number;
 		errors?: Array<string | Pick<AssistantMessage, "errorMessage" | "errorKind">>;
 		toolBeforeFailure?: boolean;
 		delayAssistantMessageEndMs?: number;
@@ -136,7 +140,15 @@ describe("AgentSession retry", () => {
 		const modelRegistry = await createModelRegistry(authStorage, tempDir);
 		await authStorage.modify("step", async () => ({ type: "api_key", key: "test-key" }));
 		settingsManager.applyOverrides({
-			retry: { enabled: true, maxRetries, rateLimitMaxRetries: options?.rateLimitMaxRetries, baseDelayMs: 1 },
+			// These cases are about the attempt counts; the elapsed-time budget they
+			// now share a run with is disabled so a case does not sit for minutes.
+			retry: {
+				enabled: true,
+				maxRetries,
+				rateLimitMaxRetries: options?.rateLimitMaxRetries,
+				baseDelayMs: options?.baseDelayMs ?? 1,
+				maxElapsedMs: options?.maxElapsedMs ?? 0,
+			},
 		});
 
 		session = new AgentSession({
@@ -178,6 +190,54 @@ describe("AgentSession retry", () => {
 		expect(created.session.isRetrying).toBe(false);
 	});
 
+	it("retries past the attempt cap while an elapsed-time budget is set", async () => {
+		// Five consecutive failures: the configured count (3) would end the run, and
+		// an elapsed-time budget is what carries it through an outage.
+		const created = await createSession({
+			maxRetries: 3,
+			maxElapsedMs: 10 * 60_000,
+			errors: [
+				"Connection error.",
+				"Connection error.",
+				"Connection error.",
+				"Connection error.",
+				"Connection error.",
+			],
+		});
+		const retries: Array<{ attempt: number; maxAttempts: number }> = [];
+		created.session.subscribe((event) => {
+			if (event.type === "auto_retry_start")
+				retries.push({ attempt: event.attempt, maxAttempts: event.maxAttempts });
+		});
+
+		await created.session.prompt("Test");
+
+		expect(created.getCallCount()).toBe(6);
+		// `maxAttempts: 0` tells the page the series is bounded by time, not count.
+		expect(retries).toHaveLength(5);
+		expect(retries.every((retry) => retry.maxAttempts === 0)).toBe(true);
+	});
+
+	it("ends the run once the elapsed-time budget is spent", async () => {
+		// The window starts at the first retryable failure, so a 1 ms budget is
+		// already gone by the time the first backoff ends: exactly one retry runs.
+		const created = await createSession({ maxRetries: 10, maxElapsedMs: 1, failCount: 5 });
+		await created.session.prompt("Test");
+		expect(created.getCallCount()).toBe(2);
+	});
+
+	it("applies the configured budget with no goal and no owner asking for it", async () => {
+		// No goal, no Autopilot, no setRetryElapsedBudgetMs call: the setting alone
+		// keeps an ordinary run retrying past its attempt cap.
+		const created = await createSession({
+			maxRetries: 1,
+			maxElapsedMs: 10 * 60_000,
+			errors: ["terminated", "terminated", "terminated"],
+		});
+		await created.session.prompt("Test");
+		expect(created.getCallCount()).toBe(4);
+	});
+
 	it("uses independent rate-limit and transient retry budgets, resetting after success", async () => {
 		const created = await createSession({
 			maxRetries: 1,
@@ -200,6 +260,71 @@ describe("AgentSession retry", () => {
 			{ attempt: 2, maxAttempts: 2, reason: "rate_limit", delayMs: 0 },
 		]);
 		expect(created.session.retryAttempt).toBe(0);
+	});
+
+	it("extends a throttle past its attempt cap under a time budget too", async () => {
+		// The budget's ladder is 2s/4s/8s/16s/32s/60s…, roughly eight requests in ten
+		// minutes. That pace does not worsen a token or request limit, and a throttled
+		// run that gives up cannot finish its work either, so the clock governs every
+		// failure kind once a budget is set.
+		const created = await createSession({
+			maxRetries: 1,
+			rateLimitMaxRetries: 2,
+			maxElapsedMs: 10 * 60_000,
+			errors: [THROTTLED, THROTTLED, THROTTLED, THROTTLED, THROTTLED],
+		});
+		await created.session.prompt("Test");
+		// Every one of the five failures is retried, so the run makes six calls: the
+		// cap of 2 no longer ends it while the clock still has room.
+		expect(created.getCallCount()).toBe(6);
+	});
+
+	it("an attempt limit of 0 turns that kind of retry off even under a time budget", async () => {
+		// Reported in review: with the default ten-minute budget the counts were ignored entirely, so a
+		// person who set `maxRetries = 0` still got ten minutes of retries.
+		const transport = await createSession({ maxRetries: 0, maxElapsedMs: 10 * 60_000, errors: ["terminated"] });
+		await transport.session.prompt("Test");
+		expect(transport.getCallCount()).toBe(1);
+		transport.session.dispose();
+
+		const throttled = await createSession({
+			maxRetries: 3,
+			rateLimitMaxRetries: 0,
+			maxElapsedMs: 10 * 60_000,
+			errors: [THROTTLED],
+		});
+		await throttled.session.prompt("Test");
+		expect(throttled.getCallCount()).toBe(1);
+	});
+
+	it("under a budget, a throttle with Retry-After 0 still waits the budget's backoff", async () => {
+		// Reported in review: `Retry-After: 0` gave no wait at all, so a budgeted run resent a throttled
+		// request back to back for ten minutes. The wait is now at least the budget's own backoff.
+		const budgeted = await createSession({
+			rateLimitMaxRetries: 2,
+			maxElapsedMs: 10 * 60_000,
+			baseDelayMs: 40,
+			errors: [THROTTLED, THROTTLED],
+		});
+		const delays: number[] = [];
+		budgeted.session.subscribe((event) => {
+			if (event.type === "auto_retry_start") delays.push(event.delayMs);
+		});
+		await budgeted.session.prompt("Test");
+		expect(delays).toHaveLength(2);
+		// 40ms then 80ms, each with up to 25% jitter either way.
+		expect(delays[0]).toBeGreaterThanOrEqual(30);
+		expect(delays[1]).toBeGreaterThanOrEqual(60);
+		budgeted.session.dispose();
+
+		// Without a budget the provider's hint is taken as given, as before.
+		const counted = await createSession({ rateLimitMaxRetries: 2, baseDelayMs: 40, errors: [THROTTLED, THROTTLED] });
+		const counts: number[] = [];
+		counted.session.subscribe((event) => {
+			if (event.type === "auto_retry_start") counts.push(event.delayMs);
+		});
+		await counted.session.prompt("Test");
+		expect(counts).toEqual([0, 0]);
 	});
 
 	it("stops rate-limit retries at their own limit", async () => {

@@ -338,7 +338,7 @@ describe("incomplete assistant turn recovery", () => {
 	it("compacts a silent overflow before spending the recovery continuation", async () => {
 		const harness = await createHarness({
 			models: [{ id: "faux-1", contextWindow: 1, maxTokens: 100 }],
-			settings: { compaction: { contextProjection: "off", enabled: true, keepRecentTokens: 1, reserveTokens: 0 } },
+			settings: { compaction: { contextProjection: "off", enabled: true, reserveTokens: 0 } },
 			extensionFactories: [
 				(pi) => {
 					pi.on("session_before_compact", async (event) => ({
@@ -380,7 +380,7 @@ describe("incomplete assistant turn recovery", () => {
 		const harness = await createHarness({
 			sessionPersistence: true,
 			models: [{ id: "faux-1", contextWindow: 1, maxTokens: 100 }],
-			settings: { compaction: { contextProjection: "off", enabled: true, keepRecentTokens: 1, reserveTokens: 0 } },
+			settings: { compaction: { contextProjection: "off", enabled: true, reserveTokens: 0 } },
 			extensionFactories: [
 				(pi) => {
 					pi.on("session_before_compact", () => ({ cancel: true }));
@@ -458,7 +458,7 @@ describe("incomplete assistant turn recovery", () => {
 	it("explains why an uncommittable silent overflow could not compact", async () => {
 		const harness = await createHarness({
 			models: [{ id: "faux-1", contextWindow: 1, maxTokens: 100 }],
-			settings: { compaction: { contextProjection: "off", enabled: true, keepRecentTokens: 1, reserveTokens: 0 } },
+			settings: { compaction: { contextProjection: "off", enabled: true, reserveTokens: 0 } },
 			extensionFactories: [
 				(pi) => {
 					pi.on("session_before_compact", () => ({ cancel: true }));
@@ -505,7 +505,7 @@ describe("incomplete assistant turn recovery", () => {
 		const harness = await createHarness({
 			sessionPersistence: true,
 			models: [{ id: "faux-1", contextWindow: 1, maxTokens: 100 }],
-			settings: { compaction: { contextProjection: "off", enabled: true, keepRecentTokens: 1, reserveTokens: 0 } },
+			settings: { compaction: { contextProjection: "off", enabled: true, reserveTokens: 0 } },
 			extensionFactories: [
 				(pi) => {
 					pi.on("session_before_compact", async (event) => ({
@@ -616,7 +616,7 @@ describe("incomplete assistant turn recovery", () => {
 		const harness = await createHarness({
 			tools: [blocker],
 			models: [{ id: "faux-1", contextWindow: 1, maxTokens: 100 }],
-			settings: { compaction: { contextProjection: "off", enabled: true, keepRecentTokens: 1, reserveTokens: 0 } },
+			settings: { compaction: { contextProjection: "off", enabled: true, reserveTokens: 0 } },
 		});
 		harnesses.push(harness);
 		harness.setResponses([fauxAssistantMessage(fauxToolCall("blocker", {}), { stopReason: "toolUse" })]);
@@ -638,7 +638,7 @@ describe("incomplete assistant turn recovery", () => {
 		let harness: Harness;
 		harness = await createHarness({
 			models: [{ id: "faux-1", contextWindow: 1, maxTokens: 100 }],
-			settings: { compaction: { contextProjection: "off", enabled: true, keepRecentTokens: 1, reserveTokens: 0 } },
+			settings: { compaction: { contextProjection: "off", enabled: true, reserveTokens: 0 } },
 			extensionFactories: [
 				(pi) => {
 					pi.on("session_before_compact", () => {
@@ -739,13 +739,23 @@ describe("incomplete assistant turn recovery", () => {
 	it("does not recover a truncated turn", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);
-		harness.setResponses([fauxAssistantMessage(fauxThinking("truncated reasoning"), { stopReason: "length" })]);
+		harness.setResponses([
+			() => {
+				const message = fauxAssistantMessage(fauxThinking("truncated reasoning"), { stopReason: "length" });
+				// The provider spent no output and produced nothing actionable: this is the
+				// terminal truncated shape, not a context-clamped response to recover.
+				message.usage.output = 0;
+				message.usage.totalTokens = message.usage.input + message.usage.cacheRead + message.usage.cacheWrite;
+				return message;
+			},
+		]);
 
 		await harness.session.prompt("Inspect the workspace");
 
 		expect(harness.faux.state.callCount).toBe(1);
 		expect(recoveryEntries(harness)).toHaveLength(0);
-		expect(assistants(harness).some((message) => message.incomplete !== undefined)).toBe(false);
+		expect(assistants(harness)[0].incomplete).toBe("truncated_without_output");
+		expect(settledFailures(harness)).toMatchObject([{ kind: "incomplete_turn", reason: "truncated_without_output" }]);
 	});
 
 	it("does not treat tool-call-like text as an incomplete turn", async () => {
@@ -955,7 +965,7 @@ describe("incomplete assistant turn recovery", () => {
 		let harness: Harness;
 		harness = await createHarness({
 			models: [{ id: "faux-1", contextWindow: 1, maxTokens: 100 }],
-			settings: { compaction: { contextProjection: "off", enabled: true, keepRecentTokens: 1, reserveTokens: 0 } },
+			settings: { compaction: { contextProjection: "off", enabled: true, reserveTokens: 0 } },
 			extensionFactories: [
 				(pi) => {
 					pi.on("session_before_compact", async (event) => {

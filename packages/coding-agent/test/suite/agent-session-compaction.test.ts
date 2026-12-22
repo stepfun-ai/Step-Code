@@ -78,7 +78,7 @@ function useSummaryStreamFn(
 }
 
 function seedCompactableSession(harness: Harness): void {
-	harness.settingsManager.applyOverrides({ compaction: { keepRecentTokens: 1 } });
+	harness.settingsManager.applyOverrides({ compaction: {} });
 	const now = Date.now();
 	harness.sessionManager.appendMessage({
 		role: "user",
@@ -116,7 +116,7 @@ describe("AgentSession compaction characterization", () => {
 			cost: { input: 0.1, output: 0.2, cacheRead: 0.3, cacheWrite: 0.4, total: 1 },
 		};
 		const harness = await createHarness({
-			settings: { compaction: { keepRecentTokens: 1 } },
+			settings: { compaction: {} },
 			extensionFactories: [
 				(pi) => {
 					pi.on("session_before_compact", async (event) => ({
@@ -160,7 +160,7 @@ describe("AgentSession compaction characterization", () => {
 
 	it("allows a queued prompt to start when manual compaction ends", async () => {
 		const harness = await createHarness({
-			settings: { compaction: { keepRecentTokens: 1 } },
+			settings: { compaction: {} },
 			extensionFactories: [
 				(pi) => {
 					pi.on("session_before_compact", async (event) => ({
@@ -222,7 +222,7 @@ describe("AgentSession compaction characterization", () => {
 	});
 
 	it("does not persist a compaction when the summary response is aborted", async () => {
-		const harness = await createHarness({ settings: { compaction: { keepRecentTokens: 1 } } });
+		const harness = await createHarness({ settings: { compaction: {} } });
 		harnesses.push(harness);
 		seedCompactableSession(harness);
 		const model = harness.getModel();
@@ -282,7 +282,7 @@ describe("AgentSession compaction characterization", () => {
 	});
 
 	it("uses the standalone compaction request context", async () => {
-		const harness = await createHarness({ settings: { compaction: { keepRecentTokens: 1 } } });
+		const harness = await createHarness({ settings: { compaction: {} } });
 		harnesses.push(harness);
 		seedCompactableSession(harness);
 
@@ -388,7 +388,7 @@ describe("AgentSession compaction characterization", () => {
 	it("compacts and resumes after a length stop below the desired output limit", async () => {
 		const harness = await createHarness({
 			models: [{ id: "faux-1", contextWindow: 1000, maxTokens: 100 }],
-			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 0 } },
+			settings: { compaction: { reserveTokens: 0 } },
 			extensionFactories: [
 				(pi) => {
 					pi.on("session_before_compact", async (event) => ({
@@ -431,7 +431,7 @@ describe("AgentSession compaction characterization", () => {
 		const order: string[] = [];
 		const harness = await createHarness({
 			models: [{ id: "faux-1", contextWindow: 2600, maxTokens: 100 }],
-			settings: { compaction: { enabled: true, reserveTokens: 400, keepRecentTokens: 1750 } },
+			settings: { compaction: { enabled: true, reserveTokens: 400 } },
 			tools: [largeTool],
 			extensionFactories: [
 				(pi) => {
@@ -474,7 +474,8 @@ describe("AgentSession compaction characterization", () => {
 			reason: "threshold",
 		});
 		expect(resumedRequest).toContain("compacted history");
-		expect(resumedRequest).toContain("large-tool-result");
+		// Nothing is kept: the tool result the turn just produced is folded into the handoff.
+		expect(resumedRequest).not.toContain("large-tool-result");
 		expect(harness.session.getLastAssistantText()).toBe("finished after compaction");
 	});
 
@@ -499,7 +500,7 @@ describe("AgentSession compaction characterization", () => {
 		});
 		const harness = await createHarness({
 			models: [{ id: "faux-1", contextWindow: 2600, maxTokens: 100 }],
-			settings: { compaction: { enabled: true, reserveTokens: 400, keepRecentTokens: 1750 } },
+			settings: { compaction: { enabled: true, reserveTokens: 400 } },
 			tools: [largeTool],
 			extensionFactories: [
 				(pi) => {
@@ -558,7 +559,7 @@ describe("AgentSession compaction characterization", () => {
 		const harness = await createHarness({
 			models: [{ id: "faux-1", contextWindow: 2600, maxTokens: 100 }],
 			settings: {
-				compaction: { contextProjection: "off", enabled: true, reserveTokens: 400, keepRecentTokens: 1750 },
+				compaction: { contextProjection: "off", enabled: true, reserveTokens: 400 },
 			},
 			tools: [terminatingTool],
 			extensionFactories: [
@@ -606,7 +607,7 @@ describe("AgentSession compaction characterization", () => {
 	it("stops after one compact-and-retry when a second response is also truncated", async () => {
 		const harness = await createHarness({
 			models: [{ id: "faux-1", contextWindow: 1_000_000, maxTokens: 100 }],
-			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 0 } },
+			settings: { compaction: { reserveTokens: 0 } },
 			extensionFactories: [
 				(pi) => {
 					pi.on("session_before_compact", async (event) => ({
@@ -669,7 +670,7 @@ describe("AgentSession compaction characterization", () => {
 		// dead end, so the retry still happens once.
 		const harness = await createHarness({
 			models: [{ id: "faux-1", contextWindow: 1_000_000, maxTokens: 100 }],
-			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 0 } },
+			settings: { compaction: { reserveTokens: 0 } },
 			bindings: { mode: "print" },
 			extensionFactories: [
 				(pi) => {
@@ -702,7 +703,7 @@ describe("AgentSession compaction characterization", () => {
 
 	it("cancels in-progress manual compaction when abortCompaction is called", async () => {
 		const harness = await createHarness({
-			settings: { compaction: { keepRecentTokens: 1 } },
+			settings: { compaction: {} },
 			extensionFactories: [
 				(pi) => {
 					pi.on("session_before_compact", async (event) => {
@@ -728,7 +729,7 @@ describe("AgentSession compaction characterization", () => {
 	it("resumes after threshold compaction when only agent-level queued messages exist", async () => {
 		vi.useFakeTimers();
 		const harness = await createHarness({
-			settings: { compaction: { keepRecentTokens: 1 } },
+			settings: { compaction: {} },
 			extensionFactories: [
 				(pi) => {
 					pi.on("session_before_compact", async (event) => ({
@@ -788,7 +789,7 @@ describe("AgentSession compaction characterization", () => {
 
 	it("compacts successful overflow responses without retrying", async () => {
 		const harness = await createHarness({
-			settings: { compaction: { contextProjection: "off", enabled: true, keepRecentTokens: 1, reserveTokens: 0 } },
+			settings: { compaction: { contextProjection: "off", enabled: true, reserveTokens: 0 } },
 			models: [{ id: "faux-1", contextWindow: 1, maxTokens: 100 }],
 			extensionFactories: [
 				(pi) => {
@@ -1003,7 +1004,7 @@ describe("AgentSession compaction characterization", () => {
 	it("compacts and retries once after an unnamed gateway rejection", async () => {
 		const harness = await createHarness({
 			models: [{ id: "faux-1", contextWindow: 64_000, maxTokens: 8192 }],
-			settings: { compaction: { keepRecentTokens: 1 } },
+			settings: { compaction: {} },
 			extensionFactories: [
 				(pi) => {
 					pi.on("session_before_compact", async (event) => ({

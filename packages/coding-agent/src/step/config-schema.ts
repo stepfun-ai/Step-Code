@@ -215,6 +215,11 @@ const McpServerSchema = Type.Object(
 		args: Type.Optional(Type.Array(Type.String(), { description: "Arguments for `command`." })),
 		cwd: Type.Optional(Type.String({ description: "Working directory for `command`." })),
 		url: Type.Optional(Type.String({ description: "Endpoint for an HTTP or SSE server." })),
+		transport: Type.Optional(
+			Type.Literal("sse", {
+				description: "Legacy Server-Sent Events transport for a URL declaration; omitted means Streamable HTTP.",
+			}),
+		),
 		env: Type.Optional(
 			Type.Record(Type.String(), Type.String(), { description: "Extra environment for `command`." }),
 		),
@@ -234,6 +239,17 @@ const McpServerSchema = Type.Object(
 		startup_timeout_sec: Type.Optional(Type.Number({ minimum: 0, description: "Connection timeout in seconds." })),
 		enabled_tools: Type.Optional(Type.Array(Type.String(), { description: "Publish only these tools." })),
 		disabled_tools: Type.Optional(Type.Array(Type.String(), { description: "Never publish these tools." })),
+		shared: Type.Optional(
+			Type.Boolean({
+				description:
+					"Share one process-wide connection across sessions (default true). `false` gives each session its own.",
+			}),
+		),
+		stepcode_source: Type.Optional(
+			Type.Literal("market", {
+				description: "Internal source marker for the connector management projection; ignored by the MCP runtime.",
+			}),
+		),
 		oauth: Type.Optional(McpOauthSchema),
 	},
 	{ additionalProperties: false, description: "One MCP server declaration." },
@@ -259,7 +275,22 @@ const StepProductProperties = {
 	fullAccessAcknowledged: Type.Optional(Type.Boolean({ description: "Recorded Full Access risk acknowledgment." })),
 	feedbackEnabled: Type.Optional(Type.Boolean({ description: "Allow the feedback submission flow (default true)." })),
 	repeatToolCallGuard: Type.Optional(
-		Type.Boolean({ description: "Notice and stop tool calls that keep returning identical output (default true)." }),
+		Type.Boolean({
+			description:
+				"Notice repeated identical tool calls and outputs across turns, then ask before stopping in an interactive session (default true).",
+		}),
+	),
+	repeatReasoningGuard: Type.Optional(
+		Type.Boolean({
+			description:
+				"Notice an unchanged exact exposed-thinking fingerprint across turns, then ask before stopping in an interactive session (default true).",
+		}),
+	),
+	repeatSingleTurnGuard: Type.Optional(
+		Type.Boolean({
+			description:
+				"Notice repeated reasoning/text units, run-on output, or duplicate tool calls within one assistant response (default true).",
+		}),
 	),
 	subagentBackground: Type.Optional(Type.Boolean({ description: "Flat form of `[subagent] background`." })),
 	subagentBackgroundTimeoutSeconds: Type.Optional(
@@ -279,7 +310,20 @@ const StepProductProperties = {
 				approval: Type.Optional(ApprovalTableSchema),
 				repeat_call_guard: Type.Optional(
 					Type.Boolean({
-						description: "Notice and stop tool calls that keep returning identical output (default true).",
+						description:
+							"Notice repeated identical tool calls and outputs across turns, then ask before stopping in an interactive session (default true).",
+					}),
+				),
+				repeat_reasoning_guard: Type.Optional(
+					Type.Boolean({
+						description:
+							"Notice an unchanged exact exposed-thinking fingerprint across turns, then ask before stopping in an interactive session (default true).",
+					}),
+				),
+				repeat_single_turn_guard: Type.Optional(
+					Type.Boolean({
+						description:
+							"Notice repeated reasoning/text units, run-on output, or duplicate tool calls within one assistant response (default true).",
 					}),
 				),
 			},
@@ -313,6 +357,20 @@ const StepProductProperties = {
 	retry: Type.Optional(LegacyRetryTableSchema),
 	search: Type.Optional(SearchTableSchema),
 	telemetry: Type.Optional(TelemetryTableSchema),
+	plugins: Type.Optional(
+		Type.Record(
+			Type.String(),
+			Type.Object(
+				{
+					enabled: Type.Optional(
+						Type.Boolean({ description: "Set `false` to keep a plugin installed but inactive." }),
+					),
+				},
+				{ additionalProperties: false, description: "One plugin's own settings." },
+			),
+			{ description: "Per-plugin settings keyed by plugin id; `enabled = false` disables it." },
+		),
+	),
 	mcp_servers: Type.Optional(
 		Type.Record(Type.String(), McpServerSchema, { description: "MCP servers keyed by the name shown in `/mcp`." }),
 	),

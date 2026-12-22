@@ -35,6 +35,7 @@ import type {
 	ExtensionRuntime,
 	ExtensionShortcut,
 	ExtensionUIContext,
+	GuardStopReason,
 	InputEvent,
 	InputEventResult,
 	InputSource,
@@ -284,6 +285,9 @@ export class ExtensionRunner {
 	private getSignalFn: () => AbortSignal | undefined = () => undefined;
 	private waitForIdleFn: () => Promise<void> = async () => {};
 	private abortFn: () => void = () => {};
+	private stopTaskFn: (reason: GuardStopReason) => void = () => {};
+	private resumeTaskFn: () => void = () => {};
+	private isTaskStoppedFn: () => boolean = () => false;
 	private hasPendingMessagesFn: () => boolean = () => false;
 	private hasPendingUserDecisionFn: () => boolean = () => false;
 	private registerAutomaticTurnGuardFn: (guard: () => boolean) => () => void = () => () => {};
@@ -354,6 +358,9 @@ export class ExtensionRunner {
 		this.hasPlanReviewSurfaceFn = contextActions.hasPlanReviewSurface ?? (() => false);
 		this.getSignalFn = contextActions.getSignal;
 		this.abortFn = contextActions.abort;
+		this.stopTaskFn = contextActions.stopTask ?? (() => {});
+		this.resumeTaskFn = contextActions.resumeTask ?? (() => {});
+		this.isTaskStoppedFn = contextActions.isTaskStopped ?? (() => false);
 		this.hasPendingMessagesFn = contextActions.hasPendingMessages;
 		this.hasPendingUserDecisionFn = contextActions.hasPendingUserDecision ?? (() => false);
 		this.registerAutomaticTurnGuardFn = contextActions.registerAutomaticTurnGuard ?? (() => () => {});
@@ -451,8 +458,15 @@ export class ExtensionRunner {
 	}
 
 	private wrapUIPromptContext(ui: ExtensionUIContext): ExtensionUIContext {
+		const clarify = ui.clarify;
 		return {
 			...ui,
+			...(clarify
+				? {
+						clarify: (questions: Parameters<typeof clarify>[0], signal?: AbortSignal) =>
+							this.withUIPrompt("custom", undefined, () => clarify.call(ui, questions, signal)),
+					}
+				: {}),
 			onDecision: (listener) => this.uiDecisions.subscribe(listener),
 			select: (title, options, opts) =>
 				this.withUIPrompt("select", title, () =>
@@ -822,6 +836,18 @@ export class ExtensionRunner {
 				runner.assertActive();
 				runner.abortFn();
 			},
+			stopTask: (reason) => {
+				runner.assertActive();
+				runner.stopTaskFn(reason);
+			},
+			resumeTask: () => {
+				runner.assertActive();
+				runner.resumeTaskFn();
+			},
+			isTaskStopped: () => {
+				runner.assertActive();
+				return runner.isTaskStoppedFn();
+			},
 			hasPendingMessages: () => {
 				runner.assertActive();
 				return runner.hasPendingMessagesFn();
@@ -915,7 +941,10 @@ export class ExtensionRunner {
 		);
 	}
 
-	async emit<TEvent extends RunnerEmitEvent>(event: TEvent): Promise<RunnerEmitResult<TEvent>> {
+	async emit<TEvent extends RunnerEmitEvent>(
+		event: TEvent,
+		options: { failOnError?: boolean } = {},
+	): Promise<RunnerEmitResult<TEvent>> {
 		const ctx = this.createContext();
 		let result: SessionBeforeEventResult | undefined;
 
@@ -942,6 +971,7 @@ export class ExtensionRunner {
 						error: message,
 						stack,
 					});
+					if (options.failOnError) throw err;
 				}
 			}
 		}

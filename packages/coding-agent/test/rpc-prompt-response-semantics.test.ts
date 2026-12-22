@@ -336,7 +336,7 @@ describe("RPC prompt response semantics", () => {
 			responseDelayMs: 0,
 			model: { ...stepModel()!, contextWindow: 1_000, maxTokens: 100 },
 			settingsOverrides: {
-				compaction: { enabled: true, contextProjection: "off", keepRecentTokens: 1, reserveTokens: 0 },
+				compaction: { enabled: true, contextProjection: "off", reserveTokens: 0 },
 			},
 			streamFn,
 		});

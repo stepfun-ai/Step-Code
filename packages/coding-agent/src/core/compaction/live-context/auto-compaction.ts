@@ -235,8 +235,18 @@ export class AutoClmController {
 				return result;
 			}
 			await this.live.prepare(input.context.messages, input.canonical);
+			if (input.signal?.aborted || input.isInterrupted()) {
+				result.fallback = false;
+				result.reason = "interrupted";
+				return result;
+			}
 			for (let attempt = 0; attempt < input.settings.maxRequests; attempt++) {
 				input.controller.signal.throwIfAborted();
+				if (input.signal?.aborted || input.isInterrupted()) {
+					result.fallback = false;
+					result.reason = "interrupted";
+					break;
+				}
 				if (!scopeIsCurrent()) {
 					contextChanged();
 					break;

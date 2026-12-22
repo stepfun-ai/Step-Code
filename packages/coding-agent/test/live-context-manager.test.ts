@@ -308,15 +308,13 @@ describe("live context manager", () => {
 		const preparation: CompactionPreparation = {
 			firstKeptEntryId: ids[3],
 			messagesToSummarize: raw.slice(0, 3),
-			turnPrefixMessages: [],
-			isSplitTurn: false,
 			tokensBefore: 100,
 			fileOps: createFileOps(),
-			settings: { enabled: true, keepRecentTokens: 20, reserveTokens: 100 },
+			settings: { enabled: true, reserveTokens: 100 },
 		};
 		const prepared = manager.prepareCompaction(preparation, raw);
-		expect(JSON.stringify(prepared.preparation.messagesToSummarize)).not.toContain("EDITED SECOND OCCURRENCE");
-		expect(JSON.stringify(prepared.tail.messages)).toContain("EDITED SECOND OCCURRENCE");
+		expect(JSON.stringify(prepared!.preparation.messagesToSummarize)).not.toContain("EDITED SECOND OCCURRENCE");
+		expect(JSON.stringify(prepared!.tail.messages)).toContain("EDITED SECOND OCCURRENCE");
 	});
 
 	it("preserves projected retained history across consecutive native compactions", async () => {
@@ -325,18 +323,16 @@ describe("live context manager", () => {
 		edit(manager, "OLD DETAIL to replace", "EDITED KEPT DETAIL");
 		await manager.accept(raw);
 		const keptEntry = session.getBranch().find((e) => e.type === "message" && e.message === raw[1])!;
-		const settings = { enabled: true, keepRecentTokens: 10000, reserveTokens: 100 };
+		const settings = { enabled: true, reserveTokens: 100 };
 		const preparation: CompactionPreparation = {
 			firstKeptEntryId: keptEntry.id,
 			messagesToSummarize: [raw[0]],
-			turnPrefixMessages: [],
-			isSplitTurn: false,
 			tokensBefore: 100,
 			fileOps: createFileOps(),
 			settings,
 		};
 		const first = manager.prepareCompaction(preparation, raw);
-		session.appendCompaction("first summary", keptEntry.id, 100, { liveContext: first.tail });
+		session.appendCompaction("first summary", keptEntry.id, 100, { liveContext: first!.tail });
 		let rebuilt = session.buildSessionContext().messages;
 		expect(JSON.stringify(manager.project(rebuilt))).toContain("EDITED KEPT DETAIL");
 		session.appendMessage({ role: "user", content: "continue", timestamp: 20 });
@@ -344,10 +340,67 @@ describe("live context manager", () => {
 		rebuilt = session.buildSessionContext().messages;
 		const secondPreparation = { ...preparation, messagesToSummarize: [rebuilt[0]], previousSummary: "first summary" };
 		const second = manager.prepareCompaction(secondPreparation, rebuilt);
-		session.appendCompaction("second summary", keptEntry.id, 100, { liveContext: second.tail });
+		session.appendCompaction("second summary", keptEntry.id, 100, { liveContext: second!.tail });
 		const next = manager.project(session.buildSessionContext().messages);
 		expect(JSON.stringify(next)).toContain("EDITED KEPT DETAIL");
 		expect(JSON.stringify(next)).not.toContain("OLD DETAIL to replace");
+	});
+
+	it("keeps runtime identity out of the checkpoint and takes it back from the source", async () => {
+		const { manager, raw, session, directory } = fixture();
+		const notification = {
+			role: "custom" as const,
+			customType: "agent-notification",
+			display: false,
+			content: "PROTECTED_EVIDENCE",
+			timestamp: 5,
+		};
+		raw.push(notification);
+		const entryId = session.appendCustomMessageEntry(
+			notification.customType,
+			notification.content,
+			notification.display,
+		);
+		await manager.prepare(raw);
+		edit(manager, "OLD DETAIL to replace", "persistent finding");
+		await manager.accept(raw);
+
+		// The checkpoint holds what the document says. The entry a message was written
+		// as is runtime identity: storing it would put it in the session file, and a
+		// checkpoint written before it existed would come back without it.
+		const stored = session
+			.getEntries()
+			.find((entry) => entry.type === "custom" && entry.customType === "step-live-context");
+		expect(JSON.stringify(stored)).not.toContain("entryId");
+
+		const restored = new LiveContextManager(session, { directory });
+		const next = restored.project(session.buildSessionContext().messages);
+		expect(JSON.stringify(next)).toContain("persistent finding");
+		expect(next.find((message) => message.role === "custom")).toMatchObject({ entryId });
+	});
+
+	it("keeps the entry identity of a projected duplicate custom message", async () => {
+		const { directory } = fixture();
+		const session = SessionManager.inMemory();
+		session.appendMessage({ role: "user", content: "task", timestamp: 1 });
+		session.appendMessage(fauxAssistantMessage("OLD DETAIL to replace", { timestamp: 2 }));
+		const firstId = session.appendCustomMessageEntry("step-plan-mode", "same", false, { mode: "default" });
+		const secondId = session.appendCustomMessageEntry("step-plan-mode", "same", false, { mode: "default" });
+		session.appendMessage(fauxAssistantMessage("current state", { timestamp: 3 }));
+		const canonical = session.buildSessionContext().messages;
+		const projected = canonical.filter((_message, index) => index !== 2);
+		const manager = new LiveContextManager(session, { directory });
+		await manager.prepare(projected, canonical);
+		edit(manager, "OLD DETAIL to replace", "persistent finding");
+		const accepted = await manager.accept(canonical);
+		expect(accepted?.reason).toBeUndefined();
+		expect(accepted?.accepted).toBe(true);
+
+		const restored = new LiveContextManager(session, { directory });
+		const custom = restored.project(canonical).filter((message) => message.role === "custom");
+		expect(custom).toHaveLength(1);
+		expect(custom[0]).toMatchObject({ entryId: secondId });
+		expect(firstId).not.toBe(secondId);
 	});
 
 	it("matches persisted custom messages without relying on their enqueue timestamp", async () => {

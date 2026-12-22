@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@step-harness/agent-core";
-import type { AssistantMessage, Context, Model } from "@step-harness/providers";
+import type { AssistantMessage, Model } from "@step-harness/providers";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	type CompactionDetails,
@@ -100,14 +100,24 @@ describe("generateSummary reasoning options", () => {
 	});
 
 	it.each([
-		{ modelMax: 8192, reserve: 2000 },
-		{ modelMax: 65536, reserve: 2000 },
-		{ modelMax: 65536, reserve: 851968 },
-	])("does not impose an output cap for model=$modelMax and reserve=$reserve", async ({ modelMax, reserve }) => {
-		await generateSummaryWithUsage(messages, createModel(true, modelMax), reserve, "test-key");
+		{ modelMax: 8192, reserve: 2000, expected: 6144 },
+		{ modelMax: 65536, reserve: 2000, expected: 32_000 },
+		{ modelMax: 65536, reserve: 851968, expected: 32_000 },
+		{ modelMax: 500_000, reserve: 2000, expected: 32_000 },
+	])(
+		"caps summary output at $expected tokens for model=$modelMax and reserve=$reserve",
+		async ({ modelMax, reserve, expected }) => {
+			await generateSummaryWithUsage(messages, createModel(true, modelMax), reserve, "test-key");
 
-		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
-		expect(completeSimpleMock.mock.calls[0][2]).not.toHaveProperty("maxTokens");
+			expect(completeSimpleMock).toHaveBeenCalledTimes(1);
+			expect(completeSimpleMock.mock.calls[0][2]).toMatchObject({ maxTokens: expected });
+		},
+	);
+
+	it("caps a 500K summary at 32K instead of spending all remaining context on output", async () => {
+		const model = { ...createModel(true, 500_000), contextWindow: 500_000 };
+		await generateSummaryWithUsage(messages, model, 2000, "test-key");
+		expect(completeSimpleMock.mock.calls[0][2]).toMatchObject({ maxTokens: 32_000 });
 	});
 
 	it("preserves the string result from generateSummary", async () => {
@@ -142,47 +152,11 @@ describe("generateSummary reasoning options", () => {
 		});
 	});
 
-	it("preserves the standalone split-turn summary prompt", async () => {
-		const preparation: CompactionPreparation = {
-			firstKeptEntryId: "entry-keep",
-			messagesToSummarize: [],
-			turnPrefixMessages: messages,
-			isSplitTurn: true,
-			tokensBefore: 100,
-			fileOps: { read: new Set(), written: new Set(), edited: new Set() },
-			settings: { enabled: true, reserveTokens: 2000, keepRecentTokens: 20 },
-		};
-
-		await compact(preparation, createModel(false), "test-key");
-
-		const requestContext = completeSimpleMock.mock.calls[0][1] as Context;
-		const prompt = JSON.stringify(requestContext.messages);
-		expect(prompt).toContain("the PREFIX of a single turn that was too large to keep in context");
-		expect(prompt).toContain("<conversation>");
-	});
-
 	it("rejects tool calls from conversation summaries", async () => {
 		completeSimpleMock.mockResolvedValueOnce(mockToolCallResponse);
 
 		await expect(generateSummaryWithUsage(messages, createModel(false), 2000, "test-key")).rejects.toThrow(
 			"Summarization attempted to call a tool",
-		);
-	});
-
-	it("rejects tool calls from split-turn summaries", async () => {
-		completeSimpleMock.mockResolvedValueOnce(mockToolCallResponse);
-		const preparation: CompactionPreparation = {
-			firstKeptEntryId: "entry-keep",
-			messagesToSummarize: [],
-			turnPrefixMessages: messages,
-			isSplitTurn: true,
-			tokensBefore: 100,
-			fileOps: { read: new Set(), written: new Set(), edited: new Set() },
-			settings: { enabled: true, reserveTokens: 2000, keepRecentTokens: 20 },
-		};
-
-		await expect(compact(preparation, createModel(false), "test-key")).rejects.toThrow(
-			"Turn prefix summarization attempted to call a tool",
 		);
 	});
 
@@ -203,6 +177,7 @@ describe("generateSummary reasoning options", () => {
 		expect((caught as Error).message).toContain("generation hit the token cap");
 		// Reasoning was not enabled, so thinking-off is skipped: initial attempt + tight-target only.
 		expect(completeSimpleMock).toHaveBeenCalledTimes(2);
+		expect(completeSimpleMock.mock.calls.map((call) => call[2]?.maxTokens)).toEqual([6144, 6144]);
 		const firstPrompt = JSON.stringify(completeSimpleMock.mock.calls[0]![1]);
 		const secondPrompt = JSON.stringify(completeSimpleMock.mock.calls[1]![1]);
 		expect(secondPrompt).not.toBe(firstPrompt);
@@ -314,34 +289,6 @@ describe("generateSummary reasoning options", () => {
 		expect(result.diagnostics?.attemptDetails).toHaveLength(2);
 	});
 
-	it("rejects a length-limited split-turn summary after applicable truncation steps are spent", async () => {
-		completeSimpleMock.mockImplementation(async () => ({
-			...mockSummaryResponse,
-			stopReason: "length",
-			content: [{ type: "text", text: "partial" }],
-		}));
-		const preparation: CompactionPreparation = {
-			firstKeptEntryId: "entry-keep",
-			messagesToSummarize: [],
-			turnPrefixMessages: messages,
-			isSplitTurn: true,
-			tokensBefore: 100,
-			fileOps: { read: new Set(), written: new Set(), edited: new Set() },
-			settings: { enabled: true, reserveTokens: 2000, keepRecentTokens: 20 },
-		};
-
-		await expect(compact(preparation, createModel(false), "test-key")).rejects.toThrow(
-			"generation hit the token cap",
-		);
-		expect(completeSimpleMock).toHaveBeenCalledTimes(2);
-
-		completeSimpleMock.mockClear();
-		await expect(
-			compact(preparation, createModel(true), "test-key", undefined, undefined, undefined, "low"),
-		).rejects.toThrow("generation hit the token cap");
-		expect(completeSimpleMock).toHaveBeenCalledTimes(3);
-	});
-
 	it("records summary size, previous summary size, stage usage, degradations, and summaryOverBudget on completed compactions", async () => {
 		const historyUsage = {
 			...mockSummaryResponse.usage,
@@ -350,7 +297,6 @@ describe("generateSummary reasoning options", () => {
 			reasoning: 100,
 			totalTokens: 1300,
 		};
-		const prefixUsage = { ...mockSummaryResponse.usage, input: 400, output: 150, reasoning: 0, totalTokens: 550 };
 		completeSimpleMock
 			.mockResolvedValueOnce({
 				...mockSummaryResponse,
@@ -360,24 +306,18 @@ describe("generateSummary reasoning options", () => {
 			})
 			.mockResolvedValueOnce({
 				...mockSummaryResponse,
-				content: [{ type: "text", text: `## Goal\n${"Detailed summary line. ".repeat(40)}` }],
+				content: [
+					{ type: "text", text: `1. Primary Request and Intent:\n${"Detailed summary line. ".repeat(40)}` },
+				],
 				usage: historyUsage,
-			})
-			.mockResolvedValueOnce({
-				...mockSummaryResponse,
-				content: [{ type: "text", text: `## Turn Prefix\n${"Prefix detail. ".repeat(20)}` }],
-				usage: prefixUsage,
 			});
 
 		const preparation: CompactionPreparation = {
-			firstKeptEntryId: "entry-keep",
 			messagesToSummarize: messages,
-			turnPrefixMessages: messages,
-			isSplitTurn: true,
 			tokensBefore: 5000,
-			previousSummary: "## Goal\nPrior checkpoint summary text",
+			previousSummary: "1. Primary Request and Intent:\nPrior checkpoint summary text",
 			fileOps: { read: new Set(["a.ts"]), written: new Set(), edited: new Set(["b.ts"]) },
-			settings: { enabled: true, reserveTokens: 2000, keepRecentTokens: 20, summaryTargetTokens: 60 },
+			settings: { enabled: true, reserveTokens: 2000, summaryTargetTokens: 60 },
 		};
 
 		const result = await compact(
@@ -394,15 +334,14 @@ describe("generateSummary reasoning options", () => {
 		// Complete summary exceeding the prompt ceiling is accepted (never locally truncated) and flagged.
 		expect(details.summaryTargetTokens).toBe(60);
 		expect(details.summaryPromptCeilingTokens).toBe(120);
+		expect(details.summaryRequestMaxTokens).toBe(120);
 		expect(details.modelOutputCapTokens).toBe(8192);
 		expect(details.summaryTokens).toBeGreaterThan(120);
 		expect(details.previousSummaryTokens).toBeGreaterThan(0);
 		expect(details.summaryOverBudget).toBe(true);
 		expect(details.stageUsage?.history?.output).toBe(8192 + 300);
-		expect(details.stageUsage?.turnPrefix).toEqual(prefixUsage);
 		expect(details.degradations).toEqual({ history: ["thinking-off"] });
 	});
-
 	it("does not set reasoning when thinking is off", async () => {
 		await generateSummary(
 			messages,
@@ -470,12 +409,9 @@ describe("generateSummary reasoning options", () => {
 		expect(completeSimpleMock.mock.calls[0][2]).not.toHaveProperty("refusalFallbacks");
 	});
 
-	it("leaves both split-turn summary output budgets to the provider", async () => {
+	it("caps the single compaction request's summary output budget", async () => {
 		const preparation: CompactionPreparation = {
-			firstKeptEntryId: "entry-keep",
 			messagesToSummarize: messages,
-			turnPrefixMessages: messages,
-			isSplitTurn: true,
 			tokensBefore: 600000,
 			fileOps: { read: new Set(), written: new Set(), edited: new Set() },
 			settings: DEFAULT_COMPACTION_SETTINGS,
@@ -485,14 +421,10 @@ describe("generateSummary reasoning options", () => {
 
 		expect(result.usage).toEqual({
 			...mockSummaryResponse.usage,
-			input: 20,
-			output: 20,
-			totalTokens: 40,
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		});
-		expect(completeSimpleMock.mock.calls).toHaveLength(2);
-		for (const call of completeSimpleMock.mock.calls) {
-			expect(call[2]).not.toHaveProperty("maxTokens");
-		}
+		// One compaction is one request now that the turn prefix has no separate summary.
+		expect(completeSimpleMock.mock.calls).toHaveLength(1);
+		expect(completeSimpleMock.mock.calls[0][2]).toMatchObject({ maxTokens: 32_000 });
 	});
 });

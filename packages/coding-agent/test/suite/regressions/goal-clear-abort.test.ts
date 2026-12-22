@@ -106,7 +106,7 @@ describe("goal clear cancels the host run", () => {
 		let compactionSignal: AbortSignal | undefined;
 		const harness = await setup(mode, {
 			models: [{ id: "faux-1", contextWindow: 1000, maxTokens: 100 }],
-			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 0 } },
+			settings: { compaction: { enabled: true, reserveTokens: 0 } },
 			extensionFactories: [
 				(pi) => {
 					pi.on("session_before_compact", async (event) => {
@@ -146,7 +146,7 @@ describe("goal clear cancels the host run", () => {
 	it.each(["tui", "rpc"] as const)("%s: clear at compaction_end prevents overflow continuation", async (mode) => {
 		const harness = await setup(mode, {
 			models: [{ id: "faux-1", contextWindow: 1000, maxTokens: 100 }],
-			settings: { compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 0 } },
+			settings: { compaction: { enabled: true, reserveTokens: 0 } },
 			extensionFactories: [
 				(pi) => {
 					pi.on("session_before_compact", (event) => ({

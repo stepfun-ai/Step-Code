@@ -2,8 +2,9 @@ import type { AgentTool } from "@step-harness/agent-core";
 import type { ExtensionAPI } from "@step-harness/coding-agent";
 import { fauxAssistantMessage, fauxToolCall } from "@step-harness/providers";
 import { Type } from "typebox";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHarness, getAssistantTexts, getMessageText, getUserTexts, type Harness } from "./harness.ts";
+import { expectCustomMessagesMatchTranscript } from "./invariants.ts";
 
 async function createWaitingHarness(
 	options: {
@@ -289,6 +290,7 @@ describe("AgentSession queue characterization", () => {
 		expect(
 			harness.session.messages.some((message) => message.role === "custom" && message.customType === "queue-test"),
 		).toBe(true);
+		expectCustomMessagesMatchTranscript(harness);
 	});
 
 	it("queues custom messages with deliverAs followUp while streaming", async () => {
@@ -323,6 +325,7 @@ describe("AgentSession queue characterization", () => {
 		expect(
 			harness.session.messages.some((message) => message.role === "custom" && message.customType === "queue-test"),
 		).toBe(true);
+		expectCustomMessagesMatchTranscript(harness);
 	});
 
 	it("injects nextTurn custom messages into the next prompt", async () => {
@@ -351,6 +354,32 @@ describe("AgentSession queue characterization", () => {
 
 		expect(sawCustomMessage).toBe(true);
 		expect(harness.session.messages.map((message) => message.role)).toEqual(["user", "custom", "assistant"]);
+		expectCustomMessagesMatchTranscript(harness);
+	});
+
+	it("records a custom message with the timestamp of its session entry", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		// A second clock read at queue time can land on the next millisecond, and a
+		// reopened runtime replays the entry. One fact has to carry one time.
+		const timestamp = Date.now();
+		const spy = vi.spyOn(Date, "now").mockReturnValue(timestamp);
+		try {
+			await harness.session.sendCustomMessage(
+				{ customType: "queue-test", content: "recorded", display: false, details: {} },
+				{ triggerTurn: false },
+			);
+		} finally {
+			spy.mockRestore();
+		}
+
+		const live = harness.session.messages.find((message) => message.role === "custom");
+		const entry = harness.sessionManager
+			.getEntries()
+			.find((candidate) => candidate.type === "custom_message" && candidate.customType === "queue-test");
+		expect(entry?.type).toBe("custom_message");
+		expect(live?.timestamp).toBe(timestamp);
+		expect(live?.timestamp).toBe(Date.parse(entry!.timestamp));
 	});
 
 	it("updates pendingMessageCount and removes queued text before message_start is emitted", async () => {

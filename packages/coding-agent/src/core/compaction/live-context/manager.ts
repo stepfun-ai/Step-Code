@@ -129,9 +129,7 @@ function validMessage(value: unknown): value is AgentMessage {
 			return (
 				typeof value.summary === "string" &&
 				finiteNumber(value.tokensBefore) &&
-				(value.retainedUserMessages === undefined ||
-					(Array.isArray(value.retainedUserMessages) &&
-						value.retainedUserMessages.every((item) => typeof item === "string")))
+				(value.transcriptPath === undefined || typeof value.transcriptPath === "string")
 			);
 		case "branchSummary":
 			return typeof value.summary === "string" && typeof value.fromId === "string";
@@ -175,12 +173,30 @@ function checkpoint(value: unknown): Checkpoint | undefined {
 		return undefined;
 	return c as Checkpoint;
 }
-/** Queued custom messages acquire a persistence timestamp; their content/control identity is unchanged. */
+/**
+ * Queued custom messages acquire a persistence timestamp and the entry they were
+ * written as; their content/control identity is unchanged, so neither is part of
+ * what this document compares.
+ */
 function sourceMessage(message: AgentMessage): AgentMessage {
-	return message.role === "custom" ? { ...message, timestamp: 0 } : message;
+	if (message.role !== "custom") return message;
+	const source = { ...message, timestamp: 0 };
+	delete source.entryId;
+	return source;
 }
 function sourceHash(message: AgentMessage): string {
 	return digestMessages([sourceMessage(message)]);
+}
+function matchesSource(message: AgentMessage, candidate: AgentMessage): boolean {
+	if (
+		message.role === "custom" &&
+		candidate.role === "custom" &&
+		message.entryId !== undefined &&
+		candidate.entryId !== undefined
+	) {
+		return message.entryId === candidate.entryId;
+	}
+	return sourceHash(candidate) === sourceHash(message);
 }
 function sourceDigest(messages: AgentMessage[]): string {
 	return digestMessages(messages.map(sourceMessage));
@@ -200,9 +216,35 @@ function sourceIdentity(messages: AgentMessage[]) {
 	};
 }
 /** Only reconcile known failed provider responses; a changed user/tool/successful message invalidates the overlay. */
+/**
+ * A stored custom message stands for the canonical one it came from, so it carries
+ * that message's runtime identity. The checkpoint stores what the document says,
+ * never which entry an announcement was written as.
+ */
+function withEntryIdentity(message: AgentMessage, source: AgentMessage | undefined): AgentMessage {
+	if (message.role !== "custom" || source?.role !== "custom" || !source.entryId) return message;
+	if (message.entryId === source.entryId) return message;
+	return { ...message, entryId: source.entryId };
+}
+
+/** What a checkpoint stores: the document's own text, without runtime identity. */
+function storedMessage(message: AgentMessage): AgentMessage {
+	if (message.role !== "custom" || message.entryId === undefined) return message;
+	const stored = { ...message };
+	delete stored.entryId;
+	return stored;
+}
+
 function alignCheckpoint(saved: Checkpoint, raw: AgentMessage[]): Checkpoint | undefined {
-	if (raw.length >= saved.sourceCount && sourceDigest(raw.slice(0, saved.sourceCount)) === saved.sourceDigest)
-		return saved;
+	if (raw.length >= saved.sourceCount && sourceDigest(raw.slice(0, saved.sourceCount)) === saved.sourceDigest) {
+		return {
+			...saved,
+			messages: saved.messages.map((message, index) => {
+				const source = saved.sourceIndexes[index];
+				return withEntryIdentity(message, source === null ? undefined : raw[source]);
+			}),
+		};
+	}
 	if (!Array.isArray(saved.sourceHashes) || saved.sourceHashes.length !== saved.sourceCount) return undefined;
 	const retryIndexes = new Set([...(saved.retrySourceIndexes ?? []), ...(saved.hostExcludedIndexes ?? [])]);
 	const positions = new Map<number, number>();
@@ -220,7 +262,7 @@ function alignCheckpoint(saved: Checkpoint, raw: AgentMessage[]): Checkpoint | u
 		const source = saved.sourceIndexes[i];
 		const position = source === null ? null : positions.get(source);
 		if (position === undefined) return;
-		messages.push(message);
+		messages.push(withEntryIdentity(message, position === null ? undefined : raw[position]));
 		sourceIndexes.push(position);
 	});
 	return {
@@ -378,7 +420,7 @@ export class LiveContextManager {
 		const positions: number[] = [];
 		let cursor = 0;
 		for (const message of raw) {
-			while (cursor < canonical.length && sourceHash(canonical[cursor]) !== sourceHash(message)) cursor++;
+			while (cursor < canonical.length && !matchesSource(message, canonical[cursor]!)) cursor++;
 			if (cursor >= canonical.length) throw new Error("Request context is not a subsequence of canonical state.");
 			positions.push(cursor++);
 		}
@@ -445,7 +487,7 @@ export class LiveContextManager {
 				sourceDigest: pending.sourceDigest,
 				...sourceIdentity(pending.raw),
 				hostExcludedIndexes: pending.hostExcludedIndexes,
-				messages: applied.messages,
+				messages: applied.messages.map(storedMessage),
 				sourceIndexes,
 				diff: applied.diff,
 				archivePath,
@@ -594,15 +636,26 @@ export class LiveContextManager {
 			this.factor = Math.max(0.5, Math.min(4, 0.75 * this.factor + (0.25 * observed) / request.tokens));
 	}
 
-	/** Project the same source ranges chosen by the existing compactor; retain its prompts and skill/file tracking. */
+	/**
+	 * Project the mirror's edited messages into the span a compaction is about to summarize.
+	 *
+	 * A native compaction keeps nothing, so there is no retained span to carry into the mirror:
+	 * the checkpoint that comes back is empty. What still matters is the other direction — the
+	 * summary must be generated from the mirror's text, or every accepted edit is thrown away at
+	 * the next compaction. An extension-supplied `firstKeptEntryId` keeps the older behaviour,
+	 * where the messages from that entry onward become the new checkpoint.
+	 */
 	prepareCompaction(
 		preparation: CompactionPreparation,
 		raw: AgentMessage[],
 	): { preparation: CompactionPreparation; tail: Checkpoint } {
+		const keptEntryId = preparation.firstKeptEntryId;
 		const mapped = this.map(raw);
 		const branch = this.session.getBranch();
-		const keptIndex = branch.findIndex((entry) => entry.id === preparation.firstKeptEntryId);
-		if (keptIndex < 0) throw new Error("Native compaction selected an unknown retained entry.");
+		const keptIndex = keptEntryId === undefined ? -1 : branch.findIndex((entry) => entry.id === keptEntryId);
+		if (keptEntryId !== undefined && keptIndex < 0) {
+			throw new Error("Compaction selected an unknown retained entry.");
+		}
 		const contextEntries = buildContextEntries(branch).flatMap((entry) =>
 			sessionEntryToContextMessages(entry).map((message) => ({ id: entry.id, message })),
 		);
@@ -616,34 +669,23 @@ export class LiveContextManager {
 			occurrences.set(hash, ids);
 		}
 		const rawEntries = raw.map((message) => occurrences.get(sourceHash(message))?.shift());
-		const prefixIds = new Set<string>();
-		let cursor = keptIndex - 1;
-		for (const message of [...preparation.turnPrefixMessages].reverse()) {
-			for (; cursor >= 0; cursor--) {
-				const entry = branch[cursor];
-				if (
-					sessionEntryToContextMessages(entry).some((candidate) => sourceHash(candidate) === sourceHash(message))
-				) {
-					prefixIds.add(entry.id);
-					cursor--;
-					break;
-				}
-			}
-		}
 		// Native buildSessionContext retains the chronological suffix, including any
 		// previous compaction entries inside it; preserve that exact source baseline.
-		const kept = branch
-			.slice(keptIndex)
-			.flatMap((entry) => sessionEntryToContextMessages(entry).map((message) => ({ id: entry.id, message })));
+		const kept =
+			keptIndex < 0
+				? []
+				: branch
+						.slice(keptIndex)
+						.flatMap((entry) =>
+							sessionEntryToContextMessages(entry).map((message) => ({ id: entry.id, message })),
+						);
 		const keptIds = new Set(kept.map((entry) => entry.id));
 		const messagesToSummarize: AgentMessage[] = [];
-		const turnPrefixMessages: AgentMessage[] = [];
 		const projectedByEntry = new Map<string, AgentMessage>();
 		mapped.messages.forEach((message, index) => {
 			const source = mapped.sourceIndexes[index];
 			const entryId = source === null ? undefined : rawEntries[source];
 			if (entryId && keptIds.has(entryId)) projectedByEntry.set(entryId, message);
-			else if (entryId && prefixIds.has(entryId)) turnPrefixMessages.push(message);
 			else if (message.role !== "compactionSummary" || !preparation.previousSummary)
 				messagesToSummarize.push(message);
 		});
@@ -661,8 +703,6 @@ export class LiveContextManager {
 			preparation: {
 				...preparation,
 				messagesToSummarize,
-				turnPrefixMessages,
-				isSplitTurn: preparation.isSplitTurn && turnPrefixMessages.length > 0,
 				tokensBefore: sumTokens(mapped.messages),
 			},
 			tail: {

@@ -1,5 +1,15 @@
 import { constants as bufferConstants } from "buffer";
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from "fs";
+import {
+	appendFileSync,
+	closeSync,
+	mkdirSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+	writeSync,
+} from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,7 +17,10 @@ import {
 	findMostRecentSession,
 	getDefaultSessionDir,
 	loadEntriesFromFile,
+	loadSessionFile,
+	type SessionEntry,
 	SessionManager,
+	sessionEntryToContextMessages,
 } from "../../src/core/session-manager.ts";
 
 const HEADER_SCAN_LIMIT_BYTES = 1024 * 1024;
@@ -179,6 +192,152 @@ describe("loadEntriesFromFile", () => {
 		expect(sessionManager.getSessionId()).toBe("abc");
 		expect(sessionManager.getEntries()).toHaveLength(1);
 		expect(sessionManager.buildSessionContext().messages).toEqual([{ role: "user", content: "hi", timestamp: 1 }]);
+	});
+});
+
+// Regression: corrupted session files listed as "(no messages)" and failed
+// to open with "Cannot read properties of undefined (reading 'content')".
+describe("loading corrupted session files", () => {
+	let tempDir: string;
+
+	beforeEach(() => {
+		tempDir = join(tmpdir(), `session-corrupt-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+		mkdirSync(tempDir, { recursive: true });
+	});
+
+	afterEach(() => {
+		rmSync(tempDir, { recursive: true, force: true });
+	});
+
+	const header = '{"type":"session","version":3,"id":"abc","timestamp":"2025-01-01T00:00:00Z","cwd":"/tmp"}';
+	const message = (id: string, parentId: string | null, text: string) =>
+		JSON.stringify({
+			type: "message",
+			id,
+			parentId,
+			timestamp: "2025-01-01T00:00:01Z",
+			message: { role: "user", content: text, timestamp: 1 },
+		});
+
+	it("skips entries that parse as JSON but are not entries, and counts them", () => {
+		const file = join(tempDir, "shapes.jsonl");
+		writeFileSync(
+			file,
+			[
+				header,
+				'{"type":"message","id":"m0","parentId":null,"timestamp":"2025-01-01T00:00:01Z"}',
+				"123",
+				'"s"',
+				"[]",
+				"null",
+				'{"type":"message","id":"m1","parentId":null,"timestamp":"t","message":{"content":"no role"}}',
+				'{"type":"message","id":"m2","parentId":null,"timestamp":"t","message":{"role":"user","content":5}}',
+				'{"type":"message","id":"m3","parentId":null,"timestamp":"t","message":{"role":"user","content":[null]}}',
+				'{"type":"custom_message","id":"c1","parentId":null,"timestamp":"t","customType":"x","content":{}}',
+				'{"type":"session_info","id":"i1","parentId":null,"timestamp":"t","name":7}',
+				'{"no":"type"}',
+				"",
+				message("ok", null, "hi"),
+				'{"type":"message","id":"half","parentId":"ok","timestamp":"2025-01-01T00:00:02Z","message":{"role":"us',
+			].join("\n"),
+		);
+
+		const loaded = loadSessionFile(file);
+		expect(loaded.entries.map((entry) => (entry.type === "session" ? "header" : entry.id))).toEqual(["header", "ok"]);
+		expect(loaded.skippedLines).toBe(12);
+
+		const manager = SessionManager.open(file, tempDir);
+		expect(manager.getLoadDiagnostics()).toEqual({ skippedLines: 12 });
+		expect(manager.buildSessionContext().messages).toEqual([{ role: "user", content: "hi", timestamp: 1 }]);
+		// The half line was terminated, so an append starts a line of its own and survives a reload.
+		manager.appendMessage({ role: "user", content: "after", timestamp: 2 });
+		const reopened = SessionManager.open(file, tempDir);
+		expect(reopened.buildSessionContext().messages.map((m) => (m as { content: unknown }).content)).toEqual([
+			"hi",
+			"after",
+		]);
+		expect(reopened.getLoadDiagnostics()).toEqual({ skippedLines: 12 });
+	});
+
+	it("keeps an entry whose string holds invalid UTF-8", () => {
+		const file = join(tempDir, "utf8.jsonl");
+		const [before, after] = message("bad", null, "X").split("X");
+		writeFileSync(
+			file,
+			Buffer.concat([
+				Buffer.from(`${header}\n${before}a`),
+				Buffer.from([0xff, 0xfe, 0xc3]),
+				Buffer.from(`b${after}\n`),
+			]),
+		);
+
+		const loaded = loadSessionFile(file);
+		expect(loaded.skippedLines).toBe(0);
+		expect(loaded.entries).toHaveLength(2);
+		const manager = SessionManager.open(file, tempDir);
+		expect(manager.getLoadDiagnostics()).toEqual({ skippedLines: 0 });
+		expect(manager.buildSessionContext().messages).toHaveLength(1);
+	});
+
+	it("drops a line longer than the cap instead of throwing", () => {
+		const file = join(tempDir, "long.jsonl");
+		// Spans several 1 MiB read buffers; the cap is lowered so the test stays small.
+		writeFileSync(file, `${header}\n${"x".repeat(3 * 1024 * 1024)}\n${message("ok", null, "hi")}\n`);
+		const loaded = loadSessionFile(file, 512 * 1024);
+		expect(loaded.entries.map((entry) => entry.type)).toEqual(["session", "message"]);
+		expect(loaded.skippedLines).toBe(1);
+	});
+
+	it("terminates an over-long unfinished last line so later appends stay readable", () => {
+		const file = join(tempDir, "long-tail.jsonl");
+		writeFileSync(file, `${header}\n${message("ok", null, "hi")}\n{"type":"message",${"x".repeat(3 * 1024 * 1024)}`);
+		const loaded = loadSessionFile(file, 512 * 1024);
+		expect(loaded.skippedLines).toBe(1);
+		expect(loaded.entries).toHaveLength(2);
+		expect(readFileSync(file, "utf8").endsWith("\n")).toBe(true);
+		appendFileSync(file, `${message("next", "ok", "after")}\n`);
+		expect(loadSessionFile(file, 512 * 1024).entries.map((entry) => entry.type)).toEqual([
+			"session",
+			"message",
+			"message",
+		]);
+	});
+
+	it("backs up a v1 file before its migration rewrite drops skipped lines", () => {
+		const file = join(tempDir, "v1.jsonl");
+		const original = [
+			'{"type":"session","id":"old","timestamp":"2025-01-01T00:00:00Z","cwd":"/tmp"}',
+			'{"type":"message","timestamp":"2025-01-01T00:00:01Z","message":{"role":"user","content":"hi","timestamp":1}}',
+			'{"type":"message","timestamp":"2025-01-01T00:00:02Z"}',
+			"",
+		].join("\n");
+		writeFileSync(file, original);
+
+		const manager = SessionManager.open(file, tempDir);
+		expect(manager.getLoadDiagnostics()).toEqual({ skippedLines: 1 });
+		expect(manager.buildSessionContext().messages).toHaveLength(1);
+		const backups = readdirSync(tempDir).filter((name) => name.endsWith(".unreadable.bak"));
+		expect(backups).toHaveLength(1);
+		expect(readFileSync(join(tempDir, backups[0]!), "utf8")).toBe(original);
+		// The rewritten file is the migrated, readable part only.
+		expect(loadSessionFile(file).skippedLines).toBe(0);
+		expect(SessionManager.open(file, tempDir).getHeader()?.version).toBe(3);
+	});
+
+	it("does not back up a migrated file that loaded completely", () => {
+		const file = join(tempDir, "v1-clean.jsonl");
+		writeFileSync(
+			file,
+			'{"type":"session","id":"old","timestamp":"2025-01-01T00:00:00Z","cwd":"/tmp"}\n' +
+				'{"type":"message","timestamp":"2025-01-01T00:00:01Z","message":{"role":"user","content":"hi","timestamp":1}}\n',
+		);
+		SessionManager.open(file, tempDir);
+		expect(readdirSync(tempDir).filter((name) => name.endsWith(".bak"))).toEqual([]);
+	});
+
+	it("projects a message entry without a message to nothing", () => {
+		const entry = { type: "message", id: "x", parentId: null, timestamp: "t" } as unknown as SessionEntry;
+		expect(sessionEntryToContextMessages(entry)).toEqual([]);
 	});
 });
 

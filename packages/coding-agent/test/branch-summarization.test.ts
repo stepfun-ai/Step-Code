@@ -44,7 +44,7 @@ function response(content: AssistantMessage["content"]): AssistantMessage {
 }
 
 describe("branch summarization", () => {
-	it("leaves the output budget and tool choice to the provider", async () => {
+	it("caps the summary output while leaving tool choice to the provider", async () => {
 		let requestOptions: SimpleStreamOptions | undefined;
 		const streamFn: StreamFn = (_model, _context, options) => {
 			requestOptions = options;
@@ -62,7 +62,7 @@ describe("branch summarization", () => {
 		});
 
 		expect(requestOptions?.toolChoice).toBeUndefined();
-		expect(requestOptions).not.toHaveProperty("maxTokens");
+		expect(requestOptions?.maxTokens).toBe(6144);
 	});
 
 	it("rejects tool calls from branch summaries", async () => {
@@ -109,7 +109,7 @@ describe("branch summarization", () => {
 		});
 
 		expect(result.error).toBe(
-			"Branch summarization failed: generation hit the token cap and the summary is incomplete",
+			"Branch summarization failed: generation hit the token cap and the summary is incomplete (6144-token selected output cap; check model output limits and request context headroom)",
 		);
 	});
 });

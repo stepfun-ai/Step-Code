@@ -1,4 +1,9 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { contentText } from "@step-harness/providers";
 import { describe, expect, it } from "vitest";
+import { convertToLlm } from "../../src/core/messages.ts";
 import {
 	type BranchSummaryEntry,
 	buildContextEntries,
@@ -7,6 +12,7 @@ import {
 	type CustomEntry,
 	type ModelChangeEntry,
 	type SessionEntry,
+	SessionManager,
 	type SessionMessageEntry,
 	type ThinkingLevelChangeEntry,
 } from "../../src/core/session-manager.ts";
@@ -300,6 +306,47 @@ describe("buildSessionContext", () => {
 			const ctx = buildSessionContext(entries, "2");
 			// Should only get the orphan since parent chain is broken
 			expect(ctx.messages).toHaveLength(1);
+		});
+	});
+
+	describe("transcript path escape hatch", () => {
+		it("attaches sessionFile on persisted flushed sessions and omits it in memory or before flush", () => {
+			const dir = mkdtempSync(join(tmpdir(), "pi-build-context-"));
+			try {
+				const persisted = SessionManager.create(dir, dir);
+				persisted.appendMessage({ role: "user", content: "Inspect the parser", timestamp: 1 });
+				persisted.appendCompaction("1. Primary Request and Intent:\nInspect the parser", undefined, 1000);
+				const persistedContext = persisted.buildSessionContext();
+				const persistedSummary = persistedContext.messages[0];
+				expect(persistedSummary?.role).toBe("compactionSummary");
+				const sessionFile = persisted.getSessionFile();
+				expect(sessionFile).toBeTruthy();
+				expect(persistedSummary?.role === "compactionSummary" ? persistedSummary.transcriptPath : undefined).toBe(
+					sessionFile,
+				);
+				expect(contentText(convertToLlm(persistedContext.messages)[0]!.content)).toContain(
+					`read the full transcript at: ${sessionFile}`,
+				);
+
+				// An unflushed persisted session has no file on disk yet and must not advertise a missing path.
+				const unflushed = SessionManager.create(dir, dir);
+				unflushed.appendCompaction("Summary without conversation", undefined, 1000);
+				const unflushedSummary = unflushed.buildSessionContext().messages[0];
+				expect(
+					unflushedSummary?.role === "compactionSummary" ? unflushedSummary.transcriptPath : undefined,
+				).toBeUndefined();
+
+				// In-memory sessions have no transcript file.
+				const inMemory = SessionManager.inMemory();
+				inMemory.appendMessage({ role: "user", content: "In-memory prompt", timestamp: 1 });
+				inMemory.appendCompaction("In-memory summary", undefined, 1000);
+				const inMemorySummary = inMemory.buildSessionContext().messages[0];
+				expect(
+					inMemorySummary?.role === "compactionSummary" ? inMemorySummary.transcriptPath : undefined,
+				).toBeUndefined();
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
 		});
 	});
 });
