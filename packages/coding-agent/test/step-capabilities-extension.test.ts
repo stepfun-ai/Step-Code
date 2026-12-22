@@ -67,6 +67,14 @@ function textResult(value: string): StepSubagentRunResult {
 	};
 }
 
+/**
+ * Entries the extensions persist through `appendEntry`, read back by the
+ * session-manager stub's `getBranch()`. Plan mode's `tool_call` guard reads
+ * persisted plan state, so a stub that dropped these would leave it blind.
+ * `createApi()` resets it; tests build their context afterwards.
+ */
+let persistedEntries: Array<{ type: "custom"; customType: string; data?: unknown }> = [];
+
 function createApi(): {
 	api: ExtensionAPI;
 	tools: Map<string, ToolDefinition>;
@@ -79,6 +87,7 @@ function createApi(): {
 	const commands = new Map<string, { handler: (args: string, ctx: ExtensionContext) => unknown }>();
 	const handlers = new Map<string, Array<(event: never, ctx: ExtensionContext) => unknown>>();
 	let active = ["read_file", "find_files", "search_files", "list_directory", "run_command", "write_file", "edit_file"];
+	persistedEntries = [];
 	const api = {
 		registerTool(tool: ToolDefinition) {
 			tools.set(tool.name, tool);
@@ -99,7 +108,9 @@ function createApi(): {
 			active = [...names];
 		},
 		getFlag: () => false,
-		appendEntry: () => {},
+		appendEntry: (customType: string, data: unknown) => {
+			persistedEntries.push({ type: "custom", customType, data });
+		},
 		sendMessage: () => {},
 		sendUserMessage: () => {},
 	} as unknown as ExtensionAPI;
@@ -174,7 +185,12 @@ function createContext(cwd: string, model?: Model<string>): ExtensionContext {
 			getToolsExpanded: () => false,
 			setToolsExpanded: () => {},
 		},
-		sessionManager: { getEntries: () => [], getBranch: () => [], getSessionId: () => "test-session" },
+		sessionManager: {
+			getEntries: () => persistedEntries,
+			getBranch: () => persistedEntries,
+			buildContextEntries: () => persistedEntries,
+			getSessionId: () => "test-session",
+		},
 		modelRegistry: {} as never,
 		scopedModels: [],
 	} as unknown as ExtensionContext;
@@ -246,10 +262,16 @@ test("subagent rejects unknown fields and ignores an empty chain beside parallel
 	expect(schema.properties).toHaveProperty("tasks");
 	expect(schema.properties).toHaveProperty("chain");
 	expect(schema.properties).toHaveProperty("agentScope");
+	// Every field another harness taught the model is either accepted here or
+	// reported by name below; none of them is silently dropped.
+	expect(schema.properties).toHaveProperty("confirmProjectAgents");
+	expect(schema.properties).toHaveProperty("subscribe");
 	expect(tool!.prepareArguments).toBeUndefined();
 
 	// Fields outside the schema are rejected rather than silently dropped, so a
-	// model that invents parameters gets a validation error it can correct.
+	// model that invents parameters gets a validation error it can correct. The
+	// error must name them: a bare "must not have additional properties" leaves the
+	// model guessing which argument to remove, and it re-sends the same shape.
 	const staleCall = {
 		agent: "",
 		alias: "",
@@ -263,7 +285,7 @@ test("subagent rejects unknown fields and ignores an empty chain beside parallel
 		],
 	};
 	expect(() => validateToolArguments(tool as never, { name: "subagent", arguments: staleCall } as never)).toThrow(
-		/Validation failed/u,
+		/must not have additional properties: .*alias.*group|must not have additional properties: .*group.*alias/u,
 	);
 	const { alias: _alias, group: _group, ...currentCall } = staleCall;
 	const validated = validateToolArguments(
