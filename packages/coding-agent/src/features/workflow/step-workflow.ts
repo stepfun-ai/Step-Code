@@ -8,6 +8,7 @@ import type {
 	InlineExtension,
 } from "../../core/extensions/types.ts";
 import { resolveStepStorageRoot } from "../../step/storage-root.ts";
+import type { StepChildRoute } from "../../step/subagent-route.ts";
 import type { StepTelemetryReporter } from "../../step/telemetry.ts";
 import { createDefaultWorkflowAgentRunner } from "./agent-runner.ts";
 import { configuredWorkflowConcurrencyLimit } from "./budget.ts";
@@ -55,6 +56,10 @@ export interface StepWorkflowExtensionOptions {
 	telemetry?: StepTelemetryReporter;
 	enabled?: boolean;
 	runner?: WorkflowAgentRunner;
+	/** CLI entry the default agent runner launches. Ignored with a custom runner. */
+	cliPath?: string;
+	/** Parent session's billing route for the default agent runner. Ignored with a custom runner. */
+	childRoute?: () => StepChildRoute | null | undefined;
 	vmExecutor?: typeof runInQuickJs;
 	maxConcurrency?: number;
 	maxAgents?: number;
@@ -138,7 +143,9 @@ export function createStepWorkflowExtension(options: StepWorkflowExtensionOption
 	return (pi: ExtensionAPI): void => {
 		if (!resolveWorkflowRegistration(options).enabled) return;
 		const activeRuns = new Set<AbortController>();
-		const runner = options.runner ?? createDefaultWorkflowAgentRunner();
+		const runner =
+			options.runner ??
+			createDefaultWorkflowAgentRunner({ cliPath: options.cliPath, childRoute: options.childRoute });
 		const homeRoot = options.homeRoot ?? resolveStepStorageRoot();
 
 		pi.registerTool<typeof WorkflowParams, WorkflowProgress | WorkflowRunResult, WorkflowRenderState>({

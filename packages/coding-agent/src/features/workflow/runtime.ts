@@ -256,7 +256,8 @@ export class WorkflowRuntime {
 			});
 			// The computed result is authoritative; a failed final disk write must not turn a
 			// completed run into a thrown error.
-			await Promise.all([this.journal.flush(), this.progress.flush()]).catch(() => undefined);
+			// A storage failure must not stop waiting for the other owned writer.
+			await Promise.allSettled([this.journal.flush(), this.progress.flush()]);
 			return {
 				schemaVersion: 1,
 				runId: this.runId,
@@ -320,7 +321,7 @@ export class WorkflowRuntime {
 				cache_hits: this.cacheHits,
 				spent_tokens: this.budget.spent(),
 			});
-			await Promise.all([this.journal.flush(), this.progress.flush()]).catch(() => undefined);
+			await Promise.allSettled([this.journal.flush(), this.progress.flush()]);
 			throw error;
 		} finally {
 			this.lifecycle = "closed";

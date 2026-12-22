@@ -13,6 +13,49 @@ import { liveRoster } from "./projection.ts";
 
 /** Live-only channel; it never steers the model or appends progress to its transcript. */
 export const SUBAGENT_LANE_CHANNEL = "step:subagent-lane";
+
+/**
+ * The host's "stop this lane" request, the one lane control a graphical host
+ * offers directly.
+ *
+ * In the terminal a person stops a lane by asking the model (`agent_send
+ * action:"stop"`). A page has a stop button on the row itself, so it needs the
+ * same verb without a model call in between; the lane lifecycle listens here and
+ * runs exactly the `stopLane` the tool path runs. The request names one lane id
+ * and is ignored when that lane is unknown.
+ *
+ * A request may name one task's child session id instead. That stops only that
+ * child, foreground or background: a parallel lane's rows share one lane id, so
+ * a row's own stop must not reach for the lane.
+ */
+export const SUBAGENT_LANE_CONTROL_CHANNEL = "step:subagent-lane-control";
+
+/**
+ * A validated stop request from the host: a whole background lane by `laneId`,
+ * or one running task (foreground or background) by its child `sessionId`.
+ * `onResult`, when the host passes one, is called synchronously with whether
+ * something running was stopped, so a route can answer 404 for a stale id.
+ */
+export type SubagentLaneControl = (
+	| { readonly action: "stop"; readonly laneId: string }
+	| { readonly action: "stop"; readonly sessionId: string }
+) & { readonly onResult?: (stopped: boolean) => void };
+
+const controlId = (value: unknown): string | undefined =>
+	typeof value === "string" && value.length > 0 && value.length <= 200 ? value : undefined;
+
+/** Read a control request off the bus boundary; anything else is ignored. */
+export function readLaneControl(value: unknown): SubagentLaneControl | undefined {
+	if (!isRecordValue(value) || value.action !== "stop") return;
+	const onResult = typeof value.onResult === "function" ? (value.onResult as (stopped: boolean) => void) : undefined;
+	const ack = onResult ? { onResult } : {};
+	const laneId = controlId(value.laneId);
+	if (laneId) return { action: "stop", laneId, ...ack };
+	const sessionId = controlId(value.sessionId);
+	if (sessionId) return { action: "stop", sessionId, ...ack };
+	return;
+}
+
 export const SUBAGENT_RESPONSE_ENTRY = "step-subagent-response";
 
 export interface CompletedSubagentResponse {
@@ -40,7 +83,10 @@ const LIVE_STRING_FIELDS = [
 	"model",
 	"stopReason",
 	"errorMessage",
+	"failureKind",
+	"reasonCode",
 	"activeText",
+	"activeThinking",
 	"activeTool",
 	"activeToolArgs",
 	"activeToolOutput",
@@ -52,6 +98,23 @@ const LIVE_STRING_FIELDS = [
 ];
 const nonnegativeNumber = (value: unknown): value is number =>
 	typeof value === "number" && Number.isFinite(value) && value >= 0;
+
+function isRunFailure(value: unknown): value is NonNullable<StepSubagentResultRecord["failure"]> {
+	if (!isRecordValue(value) || typeof value.message !== "string") return false;
+	if (value.kind === "incomplete_turn") {
+		return (
+			value.reason === "missing_tool_call" ||
+			value.reason === "no_visible_output" ||
+			value.reason === "truncated_without_output"
+		);
+	}
+	return (
+		value.kind === "guard_stop" &&
+		(value.reason === "single_turn_loop" ||
+			value.reason === "repeated_reasoning_no_progress" ||
+			value.reason === "repeated_tool_calls")
+	);
+}
 
 function validLaneSnapshot(value: unknown): value is SubagentLaneSnapshot {
 	if (
@@ -124,6 +187,7 @@ function validLaneSnapshot(value: unknown): value is SubagentLaneSnapshot {
 					(field) => field === undefined || nonnegativeNumber(field),
 				) &&
 				(record.pendingReply === undefined || typeof record.pendingReply === "boolean") &&
+				(record.failure === undefined || isRunFailure(record.failure)) &&
 				(record.queue === undefined ||
 					(isRecordValue(record.queue) &&
 						(record.queue.state === "waiting" || record.queue.state === "ready") &&
@@ -224,16 +288,27 @@ export interface AgentNotificationResult {
 	sessionId?: string;
 	startedAt?: number;
 	endedAt?: number;
+	failure?: StepSubagentResultRecord["failure"];
+	failureKind?: StepSubagentResultRecord["failureKind"];
+	reasonCode?: StepSubagentResultRecord["reasonCode"];
 }
 
 function notificationResults(records: readonly StepSubagentResultRecord[]): AgentNotificationResult[] {
-	return records.map((record) => ({
-		agent: record.agent,
-		status: record.status,
-		...(record.sessionId === undefined ? {} : { sessionId: record.sessionId }),
-		...(record.startedAt === undefined ? {} : { startedAt: record.startedAt }),
-		...(record.endedAt === undefined ? {} : { endedAt: record.endedAt }),
-	}));
+	return records.map((record) => {
+		const failure = record.failure ? { ...record.failure } : undefined;
+		const failureKind = record.failureKind ?? failure?.kind;
+		const reasonCode = record.reasonCode ?? failure?.reason;
+		return {
+			agent: record.agent,
+			status: record.status,
+			...(record.sessionId === undefined ? {} : { sessionId: record.sessionId }),
+			...(record.startedAt === undefined ? {} : { startedAt: record.startedAt }),
+			...(record.endedAt === undefined ? {} : { endedAt: record.endedAt }),
+			...(failure === undefined ? {} : { failure }),
+			...(failureKind === undefined ? {} : { failureKind }),
+			...(reasonCode === undefined ? {} : { reasonCode }),
+		};
+	});
 }
 
 /** Minimum interval between background_progress notifications per lane. */
@@ -280,7 +355,7 @@ function laneHeadline(lane: BackgroundAgentLane, event: BackgroundLaneEvent): st
 		case "background_restarted":
 			return `Lane ${lane.id} restarted its child process.`;
 		case "background_interrupted":
-			return `Lane ${lane.id} was stopped: ${laneTaskCounts(lane.details.results, totalResults(lane.details))}.`;
+			return `Lane ${lane.id} was stopped${lane.quietStopReason ? ` because ${lane.quietStopReason}` : ""}: ${laneTaskCounts(lane.details.results, totalResults(lane.details))}.`;
 		default:
 			return `Lane ${lane.id} finished: ${laneTaskCounts(lane.details.results, totalResults(lane.details))}.`;
 	}
@@ -332,7 +407,13 @@ export function notifyLaneEvent(
 		// arrives every 15s per lane, so completion notices would wait behind that
 		// backlog. triggerTurn: false lands them as context instead: appended at
 		// once while idle, or batched in at the end of the running turn.
-		WAKING_EVENTS.has(event) ? { deliverAs: "steer", triggerTurn: true } : { triggerTurn: false },
+		//
+		// A lane the host stopped on its own (its goal was paused or ran out of
+		// budget) must not wake the parent either: the wake turn would be exactly
+		// the work the stop was meant to end. Its notice lands as context too.
+		WAKING_EVENTS.has(event) && !(event === "background_interrupted" && lane.quietStopReason)
+			? { deliverAs: "steer", triggerTurn: true }
+			: { triggerTurn: false },
 	);
 }
 

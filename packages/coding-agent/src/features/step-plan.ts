@@ -20,7 +20,10 @@ import type {
 	ExtensionFactory,
 	ToolCallEventResult,
 } from "../core/extensions/types.ts";
+import type { CustomMessage } from "../core/messages.ts";
+import { type SessionEntry, sessionEntryToContextMessages } from "../core/session-manager.ts";
 import { resolveToCwd } from "../core/tools/path-utils.ts";
+import { patchTargetPaths } from "../step/apply-patch.ts";
 import { type StepTelemetryReporter, trackStepTelemetry } from "../step/telemetry.ts";
 import { getThenRunCommand } from "../step/then-run.ts";
 import { findLegacyUnansweredHandoff } from "./plan-handoff.ts";
@@ -48,9 +51,10 @@ const PLAN_TOOLS = [
 	"clarify_user",
 	"write_file",
 	"edit_file",
+	"apply_patch",
 	"exit_plan_mode",
 ];
-const MUTATING_TOOLS = new Set(["write_file", "edit_file", "write", "edit"]);
+const MUTATING_TOOLS = new Set(["write_file", "edit_file", "apply_patch", "write", "edit"]);
 const PLAN_TASK_TOOLS = new Set(["exit_plan_mode", "task_create", "task_update", "task_get", "task_list"]);
 
 /**
@@ -99,22 +103,158 @@ interface AnnouncementRecord {
 	details?: unknown;
 }
 
-/** Last announcement in the selected context; only runtime-authored custom messages count. */
+/** The mode a recorded `step-plan-mode` block announced, or undefined if it is not one. */
+function announcementOf(details: unknown): PlanModeAnnouncement | undefined {
+	if (!details || typeof details !== "object" || !("mode" in details)) return undefined;
+	if (details.mode === "default") return { mode: "default" };
+	if (details.mode !== "plan") return undefined;
+	const planFilePath =
+		"planFilePath" in details && typeof details.planFilePath === "string" ? details.planFilePath : undefined;
+	const version = "version" in details && typeof details.version === "number" ? details.version : undefined;
+	return { mode: "plan", planFilePath, ...(version === undefined ? {} : { version }) };
+}
+
+/** Last announcement among these records; only runtime-authored custom messages count. */
 function lastAnnouncement(records: readonly AnnouncementRecord[]): PlanModeAnnouncement | undefined {
 	for (let index = records.length - 1; index >= 0; index--) {
 		const record = records[index]!;
 		if (record.customType !== PLAN_MODE_MESSAGE_TYPE) continue;
-		const details = record.details;
-		if (!details || typeof details !== "object" || !("mode" in details)) continue;
-		if (details.mode === "default") return { mode: "default" };
-		if (details.mode === "plan") {
-			const planFilePath =
-				"planFilePath" in details && typeof details.planFilePath === "string" ? details.planFilePath : undefined;
-			const version = "version" in details && typeof details.version === "number" ? details.version : undefined;
-			return { mode: "plan", planFilePath, ...(version === undefined ? {} : { version }) };
-		}
+		const announcement = announcementOf(record.details);
+		if (announcement) return announcement;
 	}
 	return undefined;
+}
+
+/** A collaboration-mode block a request has to carry, and where it belongs. */
+interface ModeBlock {
+	/**
+	 * Messages that precede it in `ModeProjection.history`. A recorded block sits
+	 * at the boundary of its own entry; a repaired one sits after the last entry
+	 * that changed the mode or rewrote the history. A request that already carries
+	 * the block keeps it where the session put it — this index only places a block
+	 * the request is missing.
+	 */
+	index: number;
+	message: CustomMessage;
+}
+
+/** What a request derives from the mode's durable record. */
+interface ModeProjection {
+	/** The transcript as messages, in order. A request need not carry all of them. */
+	history: AgentMessage[];
+	/** Blocks the transcript records, each at its own boundary. */
+	recorded: ModeBlock[];
+	/** The one block a request has to add because the transcript lost it. */
+	owed: ModeBlock | undefined;
+}
+
+function isModeBlock(message: AgentMessage): boolean {
+	return message.role === "custom" && message.customType === PLAN_MODE_MESSAGE_TYPE;
+}
+
+/**
+ * The identity a projection does not rewrite: who wrote a message, when, and what
+ * kind it is. Content can be rewritten by a checkpoint; these cannot.
+ */
+function messageKey(message: AgentMessage): string {
+	if (message.role === "custom") return `custom:${message.entryId ?? `${message.customType}:${message.timestamp}`}`;
+	if (message.role === "toolResult") return `toolResult:${message.toolCallId}:${message.timestamp}`;
+	return `${message.role}:${message.timestamp}`;
+}
+
+/**
+ * Which history message each request message stands for.
+ *
+ * A request is neither a prefix nor a subsequence of the history: extensions add
+ * messages of their own (runtime context, task state) and a projection can drop
+ * history the transcript still has (live-context elision). Matching both lists on
+ * identity tells the two apart, so a boundary can be placed in the request itself
+ * instead of counted in the history and hoped to line up. A request-only message
+ * maps to `undefined`.
+ */
+function alignRequest(messages: readonly AgentMessage[], history: readonly AgentMessage[]): Array<number | undefined> {
+	// How many history messages still carry this identity. A request message whose
+	// identity is used up here did not come from the history.
+	const remaining = new Map<string, number>();
+	for (const message of history) {
+		const key = messageKey(message);
+		remaining.set(key, (remaining.get(key) ?? 0) + 1);
+	}
+	const mapped: Array<number | undefined> = [];
+	let index = 0;
+	for (const message of messages) {
+		const key = messageKey(message);
+		const left = remaining.get(key) ?? 0;
+		if (left === 0) {
+			mapped.push(undefined);
+			continue;
+		}
+		// Skip history messages the request does not carry.
+		while (index < history.length && messageKey(history[index]!) !== key) index += 1;
+		if (index >= history.length) {
+			mapped.push(undefined);
+			continue;
+		}
+		mapped.push(index);
+		remaining.set(key, left - 1);
+		index += 1;
+	}
+	return mapped;
+}
+
+/**
+ * Where a history boundary falls in the request: before the first request message
+ * that stands at or after it. That keeps a block after the request-only messages
+ * that were added in front of it, and before everything the transcript puts after.
+ */
+function boundaryPosition(alignment: readonly (number | undefined)[], boundary: number, length: number): number {
+	for (let position = 0; position < alignment.length; position++) {
+		const index = alignment[position];
+		if (index !== undefined && index >= boundary) return position;
+	}
+	return length;
+}
+
+/**
+ * The identity the session wrote a block with: the entry it was written as. A
+ * request carries the same message only when the identities agree, and the two
+ * blocks of a repeated mode differ here even though they say the same thing.
+ *
+ * A message that never became an entry — one an extension handed to the turn it
+ * started — has no entry to point at, so it falls back to its type and clock.
+ */
+function blockIdentity(message: AgentMessage): string {
+	const block = message as CustomMessage;
+	if (block.entryId) return `entry:${block.entryId}`;
+	return `${block.customType}:${block.timestamp}`;
+}
+
+/**
+ * What a block says, independent of when it was written.
+ *
+ * The details carry the mode, the plan path and the block version, and the
+ * content is built from them, so two blocks with the same key are the same
+ * announcement. Only a repair is matched this way: the transcript has no copy of
+ * it, so a request that already says the same thing does not need it again.
+ */
+function modeBlockKey(message: AgentMessage): string {
+	const announcement = announcementOf((message as { details?: unknown }).details);
+	return announcement ? JSON.stringify(announcement) : "null";
+}
+
+/**
+ * Hidden meta messages older builds wrote into the transcript. The request never
+ * carries them, so the position of a block must not count them.
+ */
+const SCRUBBED_MESSAGE_TYPES = new Set(["step-plan-context", "step-plan-execution-context"]);
+
+function isScrubbedMessage(message: AgentMessage & { customType?: string }): boolean {
+	return message.customType !== undefined && SCRUBBED_MESSAGE_TYPES.has(message.customType);
+}
+
+function timestampOf(entry: SessionEntry): number {
+	const parsed = Date.parse(entry.timestamp);
+	return Number.isFinite(parsed) ? parsed : 0;
 }
 
 /**
@@ -126,7 +266,8 @@ function lastAnnouncement(records: readonly AnnouncementRecord[]): PlanModeAnnou
  * away. An active mode must be visible, so a compacted Plan block is restored.
  * Leaving the mode is owed a Default block whenever Plan was the last recorded
  * announcement, even if that block was compacted: the summary can still carry
- * its rules. A branch that never announced plan mode needs no Default block.
+ * its rules. A visible Plan also needs retraction when no Default was recorded.
+ * A branch that never announced plan mode needs no Default block.
  */
 function announcementFor(
 	planFilePath: string | undefined,
@@ -150,9 +291,91 @@ function announcementFor(
 			details,
 		};
 	}
-	if (recorded?.mode !== "plan") return undefined;
+	if (visible?.mode === "default" || (visible?.mode !== "plan" && recorded?.mode !== "plan")) return undefined;
 	const details: PlanModeAnnouncement = { mode: "default" };
 	return { customType: PLAN_MODE_MESSAGE_TYPE, content: buildDefaultModePrompt(), display: false, details };
+}
+
+/**
+ * What this request carries from the mode's durable record.
+ *
+ * Every `step-plan` entry is the boundary where the mode changed, and every
+ * recorded block is the message that announced it, so both are rebuilt here from
+ * the transcript rather than remembered in memory: a resumed runtime computes the
+ * same request the first runtime sent.
+ *
+ * `recorded` are the blocks the transcript carries. A request that already holds
+ * one keeps it exactly where the session put it; only a request built before the
+ * block was recorded gets it added here — the Agent appends a block delivered
+ * mid-run to session state but not to the running loop.
+ *
+ * `owed` is the case the transcript cannot replay: compaction summarized the
+ * block away, or a session was resumed without one. It belongs after the last
+ * entry that rewrote the history or changed the mode, so the next request places
+ * it where this one did.
+ */
+function planModeProjection(context: {
+	entries: readonly SessionEntry[];
+	branch: readonly SessionEntry[];
+	planFilePath: string | undefined;
+}): ModeProjection {
+	const history: AgentMessage[] = [];
+	const recorded: ModeBlock[] = [];
+	const announced: AnnouncementRecord[] = [];
+	/** Messages before the last entry that changed the mode or rewrote the history. */
+	let boundary = 0;
+	let boundaryTimestamp = 0;
+	for (const entry of context.entries) {
+		// Scrubbed entries never reach the request, so they take no position in it.
+		if (entry.type === "custom_message" && SCRUBBED_MESSAGE_TYPES.has(entry.customType)) continue;
+		if (entry.type === "custom_message" && entry.customType === PLAN_MODE_MESSAGE_TYPE) {
+			if (announcementOf(entry.details)) {
+				const message: CustomMessage = {
+					role: "custom",
+					customType: PLAN_MODE_MESSAGE_TYPE,
+					content: entry.content ?? [],
+					display: entry.display ?? false,
+					details: entry.details,
+					timestamp: timestampOf(entry),
+					entryId: entry.id,
+				};
+				announced.push({ customType: entry.customType, details: entry.details });
+				recorded.push({ index: history.length, message });
+				// The block is a message the request carries like any other, so aligning
+				// a later boundary has to count it.
+				history.push(message);
+			}
+			continue;
+		}
+		if (entry.type === "compaction" || entry.type === "branch_summary") {
+			boundaryTimestamp = timestampOf(entry);
+			history.push(...sessionEntryToContextMessages(entry));
+			// A rewritten history continues after its summary, not before it.
+			boundary = history.length;
+			continue;
+		}
+		if (entry.type === "custom" && entry.customType === "step-plan") {
+			boundary = history.length;
+			boundaryTimestamp = timestampOf(entry);
+		}
+		history.push(...sessionEntryToContextMessages(entry));
+	}
+	// Only runtime-authored custom messages count, and only within the branch.
+	const announcements = context.branch.flatMap((entry) =>
+		entry.type === "custom_message" ? [{ customType: entry.customType, details: entry.details }] : [],
+	);
+	const announcement = announcementFor(
+		context.planFilePath,
+		lastAnnouncement(announced),
+		lastAnnouncement(announcements),
+	);
+	return {
+		history,
+		recorded,
+		owed: announcement
+			? { index: boundary, message: { role: "custom", ...announcement, timestamp: boundaryTimestamp } }
+			: undefined,
+	};
 }
 
 function unique(values: readonly string[]): string[] {
@@ -275,10 +498,22 @@ export function planModeToolCallDecision(options: {
 		state?.planFilePath ??
 		getPlanFilePath(options.manager.getSessionId(), options.cwd);
 	const input = options.input;
-	const targetPath =
+	const declaredPath =
 		input && typeof input === "object" && "path" in input && typeof input.path === "string" ? input.path : "";
+	// A patch names its files in its own text. A patch that does not parse names none, and the
+	// executor refuses it anyway, so it can never write the plan file either.
+	const patchPaths =
+		options.toolName === "apply_patch"
+			? patchTargetPaths(input && typeof input === "object" && "input" in input ? input.input : undefined)
+			: undefined;
+	const targetPaths = patchPaths ?? (declaredPath ? [declaredPath] : []);
+	const targetPath = targetPaths[0] ?? "";
+	const planAbsolutePath = resolveToCwd(planFilePath, options.cwd);
 	const thenRun = getThenRunCommand(options.toolName, input);
-	if (targetPath && resolveToCwd(targetPath, options.cwd) === resolveToCwd(planFilePath, options.cwd)) {
+	if (
+		targetPaths.length > 0 &&
+		targetPaths.every((target) => resolveToCwd(target, options.cwd) === planAbsolutePath)
+	) {
 		// `then_run` is a shell command fused into the mutation, and gates elsewhere
 		// already treat it as an embedded `run_command`. Writing the plan file is
 		// allowed; the command that would run with it is not, or plan mode would
@@ -312,7 +547,7 @@ export function planModeToolCallDecision(options: {
 				blockedBy: "plan_mode",
 				reason: [
 					`Plan mode is active, so this file mutation was blocked. Only the plan file may be written: ${planFilePath}`,
-					`Target: ${targetPath || "(no path provided)"}`,
+					`Target: ${targetPaths.join(", ") || "(no path provided)"}`,
 					`Command: ${thenRun}`,
 					"Plan mode is a permission restriction, not a missing tool: do not retry this edit or rephrase the path.",
 					"Write the implementation proposal to the plan file with write_file, then call exit_plan_mode to submit it for review.",
@@ -329,7 +564,7 @@ export function planModeToolCallDecision(options: {
 			blockedBy: "plan_mode",
 			reason: [
 				`Plan mode is active, so this file mutation was blocked. Only the plan file may be written: ${planFilePath}`,
-				`Target: ${targetPath || "(no path provided)"}`,
+				`Target: ${targetPaths.join(", ") || "(no path provided)"}`,
 				"Plan mode is a permission restriction, not a missing tool: do not retry this edit or rephrase the path.",
 				"run_command keeps its normal permissions, but stay read-only while planning: do not use it to write or patch files.",
 				"Write the implementation proposal to the plan file with write_file, then call exit_plan_mode to submit it for review.",
@@ -458,10 +693,31 @@ export const createStepPlanExtension =
 			const remaining = live.filter((name) => !added.includes(name));
 			if (remaining.length !== live.length) pi.setActiveTools(remaining);
 		};
-		const recordedAnnouncement = (ctx: ExtensionContext): PlanModeAnnouncement | undefined =>
-			lastAnnouncement(ctx.sessionManager.getBranch().filter((entry) => entry.type === "custom_message"));
 		const resolvePlanFilePath = (ctx: ExtensionContext): string =>
 			planFilePath ?? getPlanFilePath(ctx.sessionManager.getSessionId(), ctx.cwd);
+		/** What a request built from this transcript has to say about the mode. */
+		const projectMode = (ctx: ExtensionContext): ModeProjection =>
+			planModeProjection({
+				entries: ctx.sessionManager.buildContextEntries(),
+				branch: ctx.sessionManager.getBranch(),
+				planFilePath: enabled ? resolvePlanFilePath(ctx) : undefined,
+			});
+		/**
+		 * Record the live mode in the transcript.
+		 *
+		 * `triggerTurn: false` is the session's append path, not its turn path: a
+		 * change between turns is appended right away, and one made during a run is
+		 * appended when that turn ends — after its tool results, before the next
+		 * request. Either way the block becomes a transcript entry at the position
+		 * the model reads it, so the request and the session file say the same
+		 * thing and a reopened session replays the announcement instead of
+		 * repeating it at a new tail. Steering would look similar but is a queue:
+		 * a run that ends before draining it would record the block twice.
+		 */
+		const announceMode = (ctx: ExtensionContext): void => {
+			const block = projectMode(ctx).owed;
+			if (block) pi.sendMessage(block.message, { triggerTurn: false });
+		};
 		const enter = (ctx: ExtensionContext): void => {
 			markPlanExtensionMounted(ctx.sessionManager);
 			const previousPath = planFilePath;
@@ -487,6 +743,7 @@ export const createStepPlanExtension =
 			enable();
 			recordPlanEnter(options.telemetry, planSource);
 			updateStatus(ctx, enabled, planSource, planFilePath);
+			announceMode(ctx);
 			// Presentation state, not a transcript answer: a host that draws notices as
 			// rows would otherwise add one every time the mode is turned on.
 			ctx.ui.notify(
@@ -520,6 +777,7 @@ export const createStepPlanExtension =
 			planSource = undefined;
 			restoreTools();
 			updateStatus(ctx, enabled, planSource);
+			announceMode(ctx);
 		};
 		/**
 		 * Leave plan mode because the user said so.
@@ -585,6 +843,7 @@ export const createStepPlanExtension =
 			recordPlanExit(options.telemetry, previousSource, outcome);
 			restoreTools();
 			updateStatus(ctx, enabled, planSource);
+			announceMode(ctx);
 		};
 		const clearPendingProposal = (): void => {
 			if (pendingProposal === undefined) return;
@@ -760,25 +1019,13 @@ export const createStepPlanExtension =
 			return decision?.block;
 		});
 
-		// Announce mode changes by appending a collaboration-mode block, never by
-		// rewriting the system prompt or tool list. The block persists with the
-		// turn, so later requests reuse it from the cached history.
+		// A proposal the caller was handed has no surface left to answer it, even on a
+		// host that has one: opening such a session in the app must not lock it, so the
+		// next user turn is the decision. A host with a review surface asks its user
+		// while the mode is on, so there the fact stays until an explicit verb — a
+		// question is not consent.
 		pi.on("before_agent_start", async (_event, ctx) => {
-			// A proposal the caller was handed has no surface left to answer it, even
-			// on a host that has one: opening such a session in the app must not lock
-			// it, so the next user turn is the decision. A host with a review surface
-			// asks its user while the mode is on, so there the fact stays until an
-			// explicit verb — a question is not consent.
 			if (pendingProposal !== undefined && (!enabled || !ctx.planReviewSurface)) clearPendingProposal();
-			const visible = lastAnnouncement(
-				ctx.sessionManager.buildContextEntries().filter((entry) => entry.type === "custom_message"),
-			);
-			const message = announcementFor(
-				enabled ? resolvePlanFilePath(ctx) : undefined,
-				visible,
-				recordedAnnouncement(ctx),
-			);
-			return message ? { message } : undefined;
 		});
 
 		// A person's message settles a wait only where that wait has no other channel.
@@ -799,28 +1046,79 @@ export const createStepPlanExtension =
 			clearPendingProposal();
 		});
 
-		// The context hook reconciles the request view without writing history.
-		// Compaction can summarize the announcement away, and the mode can change
-		// mid-run (exit_plan_mode approval, /plan while streaming) without a new
-		// before_agent_start. It also scrubs hidden meta messages persisted by
-		// sessions from older versions of this extension.
+		// The context hook keeps the request view equal to what the transcript says.
+		// A block the request already carries stays exactly where the session put it,
+		// so a resumed runtime replays the same prefix the previous one sent instead
+		// of recomputing a position. The hook only adds what the request cannot carry
+		// yet — a block recorded after this request was built, or one a compaction
+		// summarized away — and scrubs hidden meta messages persisted by sessions from
+		// older versions of this extension.
+		//
+		// A repair is placed here and nowhere else. Delivering it as a turn's own
+		// message instead would write it into the transcript after that turn's user
+		// message, so the next request would carry the same rules at a new position
+		// and the prefix would break — the failure this whole change exists to stop.
 		pi.on("context", async (event, ctx) => {
-			const messages = event.messages.filter((message) => {
-				const candidate = message as AgentMessage & { customType?: string };
-				return (
-					candidate.customType !== "step-plan-context" && candidate.customType !== "step-plan-execution-context"
-				);
-			});
-			const visible = lastAnnouncement(
-				messages.filter((message) => message.role === "custom") as readonly AnnouncementRecord[],
+			const messages = event.messages.filter(
+				(message) => !isScrubbedMessage(message as AgentMessage & { customType?: string }),
 			);
-			const message = announcementFor(
-				enabled ? resolvePlanFilePath(ctx) : undefined,
-				visible,
-				recordedAnnouncement(ctx),
-			);
-			if (!message) return { messages };
-			return { messages: [...messages, { role: "custom" as const, ...message, timestamp: Date.now() }] };
+			const projection = projectMode(ctx);
+			if (projection.recorded.length === 0 && !projection.owed) return { messages };
+			// A recorded block is the message the transcript wrote, so a request carries
+			// it only when that message is there. What a block says cannot stand in for
+			// it: a mode that cycled writes blocks that say the same thing, and one copy
+			// must not excuse another the request left out.
+			const carried = new Map<string, number>();
+			for (const message of messages) {
+				if (!isModeBlock(message)) continue;
+				const identity = blockIdentity(message);
+				carried.set(identity, (carried.get(identity) ?? 0) + 1);
+			}
+			const requestMessages: AgentMessage[] = [...messages];
+			let alignment: Array<number | undefined> | undefined;
+			let inserted = 0;
+			for (const block of projection.recorded) {
+				const identity = blockIdentity(block.message);
+				const count = carried.get(identity) ?? 0;
+				if (count > 0) {
+					carried.set(identity, count - 1);
+					continue;
+				}
+				// Where the entry's boundary falls in this request, not in the whole
+				// history: a request can add messages of its own and leave out history the
+				// transcript still has, and a block must land in the same place from one
+				// request to the next.
+				alignment ??= alignRequest(messages, projection.history);
+				const position = boundaryPosition(alignment, block.index, messages.length);
+				requestMessages.splice(Math.min(position + inserted, requestMessages.length), 0, block.message);
+				inserted += 1;
+			}
+			const owed = projection.owed;
+			// A repair restates the mode as it is now, so it comes after everything the
+			// request already says about the mode — including a block an older build
+			// wrote, and one whose boundary this request no longer carries. Placing it at
+			// its entry's boundary alone would put the current rules ahead of the stale
+			// ones it is meant to replace.
+			if (owed) {
+				alignment ??= alignRequest(messages, projection.history);
+				const position = boundaryPosition(alignment, owed.index, messages.length);
+				let after = -1;
+				for (let index = 0; index < requestMessages.length; index++) {
+					if (isModeBlock(requestMessages[index]!)) after = index;
+				}
+				// Only the last thing the request says about the mode decides whether the
+				// repair is already there. An older block that happens to say the same
+				// thing cannot stand in for it: what the model reads last is the mode.
+				const current = after >= 0 ? requestMessages[after] : undefined;
+				if (!current || modeBlockKey(current) !== modeBlockKey(owed.message)) {
+					requestMessages.splice(
+						Math.max(Math.min(position + inserted, requestMessages.length), after + 1),
+						0,
+						owed.message,
+					);
+				}
+			}
+			return { messages: requestMessages };
 		});
 
 		const restorePlanState = (ctx: ExtensionContext, startWithPlan = false): void => {

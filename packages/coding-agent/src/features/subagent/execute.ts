@@ -43,7 +43,7 @@ import {
 import { acquireWorkflowAdmission } from "../workflow/admission.ts";
 import type { WorkflowSemaphore } from "../workflow/budget.ts";
 import { truncateText } from "./lane-events.ts";
-import type { StepSubagentLaneRuntime } from "./lane-lifecycle.ts";
+import { getLiveSubagentSession, type StepSubagentLaneRuntime } from "./lane-lifecycle.ts";
 import { matchCatalogRoute, parseSubagentModelRoute, type SubagentModelRoute } from "./model-route.ts";
 import { finalRoster, liveRoster } from "./projection.ts";
 
@@ -88,7 +88,10 @@ function resultRecord(
 	task: string,
 	result: StepSubagentRunResult,
 	extra: Partial<
-		Pick<StepSubagentResultRecord, "agentSource" | "step" | "worktreePath" | "worktreeBranch" | "description">
+		Pick<
+			StepSubagentResultRecord,
+			"agentSource" | "step" | "worktreePath" | "worktreeBranch" | "sessionId" | "description"
+		>
 	> = {},
 ): StepSubagentResultRecord {
 	const status = statusForResult(result);
@@ -290,7 +293,22 @@ export type SubagentExecutionOptions = Required<
 		worktreeManager: StepWorktreeManager;
 		runner: StepSubagentRunner;
 		telemetry?: StepTelemetryReporter;
+		/** The session's registry of running tasks, so one task can be stopped alone. */
+		taskControl?: SubagentTaskControl;
 	};
+
+/**
+ * Per-task stop. Each running task registers its own controller under its
+ * child session id; aborting it stops that child only, while the call's own
+ * signal still stops every task.
+ */
+export interface SubagentTaskControl {
+	/** Register a running task; returns the function that unregisters it. */
+	register(sessionId: string, controller: AbortController): () => void;
+}
+
+/** The error a task stopped on its own reports, so the parent does not mistake it for a crash. */
+export const SUBAGENT_TASK_STOPPED_MESSAGE = "Stopped by the user from the app.";
 
 /** A validated, approved call: discovery ran, exactly one mode was selected, and project agents were confirmed. */
 export interface PreparedSubagentRun {
@@ -616,6 +634,16 @@ export async function runPreparedSubagent(
 			updatedAt: Date.now(),
 		};
 		emit(mode);
+		// This task's own stop. The call's signal still stops every task; the
+		// registered controller lets the page stop this one child without
+		// touching its siblings in the same parallel call or lane.
+		const taskController = new AbortController();
+		const forwardAbort = (): void => taskController.abort();
+		if (signal?.aborted) taskController.abort();
+		else signal?.addEventListener("abort", forwardAbort, { once: true });
+		const unregisterTask = options.taskControl?.register(sessionId, taskController);
+		const taskSignal = taskController.signal;
+		const stoppedAlone = (): boolean => taskSignal.aborted && signal?.aborted !== true;
 		const baseCwd = path.resolve(ctx.cwd, task.cwd ?? ".");
 		let worktree: StepWorktreeLease | undefined;
 		let childCwd = baseCwd;
@@ -657,6 +685,7 @@ export async function runPreparedSubagent(
 				retainCompletedResponses(partial);
 				records[index] = resultRecord(agent.name, task.task, withSession(partial), {
 					agentSource: agent.source,
+					sessionId,
 					description: task.description,
 					worktreePath: worktree?.path,
 					worktreeBranch: worktree?.branch,
@@ -673,7 +702,7 @@ export async function runPreparedSubagent(
 				model: task.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined),
 				expectedModelRoute: task.authorizedRoute,
 				thinkingLevel: ctx.thinkingLevel,
-				signal,
+				signal: taskSignal,
 				onUpdate: update,
 				onNeedsInput: laneRuntime?.onNeedsInput,
 				onChildRespawn: laneRuntime?.onChildRespawn,
@@ -694,8 +723,18 @@ export async function runPreparedSubagent(
 					: {}),
 			});
 			retainCompletedResponses(child);
-			const completed = resultRecord(agent.name, task.task, withSession(child), {
+			// A parallel or chain lane never replies to one of its tasks, so a child
+			// stopped alone would only idle until the lane's TTL; end it now.
+			if (stoppedAlone() && laneRuntime?.keepAlive && mode !== "single") {
+				getLiveSubagentSession(sessionId)?.stop();
+			}
+			const settled =
+				child.stopReason === "aborted" && stoppedAlone()
+					? { ...child, errorMessage: SUBAGENT_TASK_STOPPED_MESSAGE }
+					: child;
+			const completed = resultRecord(agent.name, task.task, withSession(settled), {
 				agentSource: agent.source,
+				sessionId,
 				description: task.description,
 				worktreePath: worktree?.path,
 				worktreeBranch: worktree?.branch,
@@ -719,6 +758,8 @@ export async function runPreparedSubagent(
 			reportFinished(failed, index);
 			return failed;
 		} finally {
+			signal?.removeEventListener("abort", forwardAbort);
+			unregisterTask?.();
 			releaseSlot?.();
 		}
 	};

@@ -1,6 +1,6 @@
 import { shortContentHash } from "@step-harness/agent-core";
 import type { ImageContent, TextContent } from "@step-harness/providers";
-import type { ExtensionAPI, ToolCallEventResult } from "../core/extensions/types.ts";
+import type { ExtensionAPI, ExtensionContext, ToolCallEventResult } from "../core/extensions/types.ts";
 
 /**
  * Consecutive identical outputs of one call before its result carries a notice.
@@ -15,10 +15,10 @@ export const REPEAT_NOTICE_AFTER = 3;
  * Measured on recorded sessions, a batch that later returned something new — in
  * every case a poll of a background job with no wait between polls — had
  * repeated identically 1–2 times in almost every case, while batches that never
- * changed ran on to 10–79 identical runs. The first refusal does not end the
- * run: it tells the model to wait inside one command instead, so a poll that
- * would have changed on its fifth try is redirected, not lost. Only re-issuing
- * the refused batch unchanged ends the run.
+ * changed ran on to 10–79 identical runs. An interactive run asks before refusing
+ * the batch, so the person can exempt a legitimate repeat. Without a UI, the
+ * first refusal gives the model another turn and only re-issuing the refused
+ * batch unchanged ends the run.
  */
 export const REPEAT_REFUSE_AFTER = 3;
 
@@ -115,7 +115,7 @@ function repeatNotice(toolName: string, times: number): string {
 		`arguments ${times} times in a row. If you are waiting for something to change, wait inside one command ` +
 		"before checking again; otherwise use the output you already have, change what you check, or report what " +
 		`is blocking you. A turn that issues the same calls again after they returned unchanged output ` +
-		`${REPEAT_REFUSE_AFTER} times is not run.`
+		`${REPEAT_REFUSE_AFTER} times asks for a user decision in an interactive session and is refused without one.`
 	);
 }
 
@@ -128,6 +128,13 @@ function refusalReason(toolNames: string, times: number, final: boolean): string
 		: `${facts}Their output is already in the conversation, so use it. If you are waiting for something to change, ` +
 				"wait inside one command before checking again instead of re-issuing the same check. " +
 				"Issuing these calls unchanged again stops the run.";
+}
+
+function userStopReason(toolNames: string, times: number): string {
+	return (
+		`${REPEAT_NOTICE_PREFIX} Not run: this turn issued exactly the same calls (${toolNames}) that already returned ` +
+		`unchanged output ${times} times in a row. The user chose to stop the task.`
+	);
 }
 
 /** Insertion-ordered map that drops its least recently set entry past a bound. */
@@ -152,17 +159,43 @@ interface BatchState {
 	refused: boolean;
 }
 
+export interface RepeatToolCallClarification {
+	toolNames: string;
+	times: number;
+}
+
+export type RepeatToolCallClarificationResult = "stop" | "continue" | undefined;
+
 export interface RepeatToolCallOptions {
 	/**
 	 * Read on every event so a settings change takes effect without a new session.
 	 * Defaults to enabled.
 	 */
 	enabled?: () => boolean;
+	/**
+	 * Ask the person before refusing a repeated batch. Returning `undefined`
+	 * keeps the non-interactive refusal behavior; `continue` exempts this batch.
+	 */
+	clarify?: (
+		request: RepeatToolCallClarification,
+		ctx: ExtensionContext,
+		signal: AbortSignal,
+	) => RepeatToolCallClarificationResult | Promise<RepeatToolCallClarificationResult>;
 }
 
 export interface RepeatToolCallGuard {
-	/** The decision for one call, to run ahead of any approval prompt; undefined allows it. */
+	/** The decision for one call without a clarification UI; undefined allows it. */
 	decide(toolCallId: string): ToolCallEventResult | undefined;
+	/** The decision for one call, asking once per batch when a UI is available. */
+	decide(toolCallId: string, ctx: ExtensionContext): Promise<ToolCallEventResult | undefined>;
+	/** Refuse the armed batch when no valid tool_call will reach the policy hook. */
+	decideCurrentBatch(): ToolCallEventResult | undefined;
+	/** Whether the current assistant turn has an armed repeated-batch refusal. */
+	hasPendingDecision(): boolean;
+	/** Describe the armed refusal without asking or mutating state. */
+	describePendingDecision(): RepeatToolCallClarification | undefined;
+	/** Exempt the current batch after an external coordinator chose Continue. */
+	continueCurrentTurn(): void;
 	/** Forget everything, for a new or switched session. */
 	reset(): void;
 }
@@ -186,19 +219,22 @@ export interface RepeatToolCallGuard {
  * Escalation:
  * - a call's third consecutive identical output carries a notice, first in its
  *   result so it survives retention and stays in the transcript;
- * - the next issue of a batch after three identical runs is refused without
- *   running, and the model gets another turn;
- * - issuing it again after that refusal is refused and ends the run.
+ * - the next issue of a batch after three identical runs asks the person to stop
+ *   or continue when an interactive clarification UI is available;
+ * - continuing exempts that batch and restarts its count; stopping refuses every
+ *   call in the batch and ends the run;
+ * - without a clarification UI, the first refusal gives the model another turn
+ *   and issuing the batch again after that refusal ends the run.
  *
  * The decision is returned rather than registered so the owner places it in its
  * own policy chain, ahead of any approval prompt: a call about to be refused must
  * not ask the user first, and handler registration order is not a contract.
  *
  * Limits: a loop that changes any argument, or adds a call whose output changes
- * every turn, is not a byte-identical repeat and is not recognised. A refused
- * batch only ends the run when every call in it reaches the policy hook; a call
- * the loop rejects earlier (an unknown tool, invalid arguments) does not carry
- * the stop.
+ * every turn, is not a byte-identical repeat and is not recognised. The
+ * non-interactive all-results termination hint still depends on every call
+ * reaching the policy hook; an interactive user stop uses the stronger
+ * batch-wide `stopTurn` signal and does not.
  */
 export function createRepeatToolCallGuard(pi: ExtensionAPI, options: RepeatToolCallOptions = {}): RepeatToolCallGuard {
 	const enabled = (): boolean => options.enabled?.() ?? true;
@@ -216,15 +252,25 @@ export function createRepeatToolCallGuard(pi: ExtensionAPI, options: RepeatToolC
 	let turnLearned = false;
 	/** The refusal armed for the current turn, if its batch is stale. */
 	let refusal: { reason: string; terminate: boolean } | undefined;
+	/** One clarification decision shared by every call in a parallel batch. */
+	let turnDecision: Promise<ToolCallEventResult | undefined> | undefined;
+	/** Cancels a pending clarification when its turn or session goes away. */
+	let turnDecisionAbort: AbortController | undefined;
+	/** Invalidates a pending clarification after a turn or session reset. */
+	let turnGeneration = 0;
 	/** The guard refused a call this turn, so the turn is not evidence. */
 	let turnRefused = false;
 
 	const startTurn = (): void => {
+		turnGeneration++;
+		turnDecisionAbort?.abort();
+		turnDecisionAbort = undefined;
 		turnCalls = new Map();
 		turnBatch = undefined;
 		turnOutputs = new Map();
 		turnLearned = false;
 		refusal = undefined;
+		turnDecision = undefined;
 		turnRefused = false;
 	};
 	const forget = (): void => {
@@ -238,6 +284,13 @@ export function createRepeatToolCallGuard(pi: ExtensionAPI, options: RepeatToolC
 			state.times = Math.min(state.times, 1);
 			state.refused = false;
 		}
+	};
+	const continueCurrentTurn = (): void => {
+		for (const identity of turnCalls.values()) calls.delete(identity);
+		if (turnBatch) batches.delete(turnBatch.identity);
+		refusal = undefined;
+		turnDecision = undefined;
+		turnRefused = false;
 	};
 
 	pi.on("message_end", (event) => {
@@ -263,14 +316,14 @@ export function createRepeatToolCallGuard(pi: ExtensionAPI, options: RepeatToolC
 		};
 	});
 
-	const record = (toolCallId: string, output: string): boolean => {
+	const record = (toolCallId: string, output: string, learned = true): boolean => {
 		const identity = turnCalls.get(toolCallId);
 		if (!identity) return false;
 		turnOutputs.set(toolCallId, output);
 		const previous = calls.get(identity);
 		const times = previous?.output === output ? previous.times + 1 : 1;
 		calls.set(identity, { output, times });
-		if (times === 1 && !turnLearned) {
+		if (learned && times === 1 && !turnLearned) {
 			turnLearned = true;
 			// Cleared at once, so a turn that is aborted or partly skipped afterwards
 			// still leaves nothing stale behind.
@@ -293,7 +346,7 @@ export function createRepeatToolCallGuard(pi: ExtensionAPI, options: RepeatToolC
 		// model saw, so the same rejected call repeated is a repeat too.
 		if (!enabled() || event.executed !== false || turnOutputs.has(event.toolCallId) || turnRefused) return;
 		const content = (event.result as { content?: (TextContent | ImageContent)[] } | undefined)?.content ?? [];
-		record(event.toolCallId, outputIdentity(content, true));
+		record(event.toolCallId, outputIdentity(content, true), false);
 	});
 
 	pi.on("turn_end", () => {
@@ -318,17 +371,89 @@ export function createRepeatToolCallGuard(pi: ExtensionAPI, options: RepeatToolC
 	});
 	pi.on("session_compact", forget);
 	pi.on("session_tree", forget);
+	pi.on("session_shutdown", forget);
+
+	const refuse = (terminate: boolean, reason: string, stopTurn = false): ToolCallEventResult => {
+		if (!turnRefused && turnBatch) {
+			turnRefused = true;
+			const state = batches.get(turnBatch.identity);
+			if (state) state.refused = true;
+		}
+		return { block: true, terminate, ...(stopTurn ? { stopTurn: true } : {}), reason, blockedBy: REPEAT_BLOCKED_BY };
+	};
+
+	function decide(toolCallId: string): ToolCallEventResult | undefined;
+	function decide(toolCallId: string, ctx: ExtensionContext): Promise<ToolCallEventResult | undefined>;
+	function decide(
+		toolCallId: string,
+		ctx?: ExtensionContext,
+	): ToolCallEventResult | Promise<ToolCallEventResult | undefined> | undefined {
+		if (!enabled() || !refusal || !turnCalls.has(toolCallId)) {
+			return ctx ? Promise.resolve(undefined) : undefined;
+		}
+		if (!ctx || !options.clarify) {
+			const decision = refuse(refusal.terminate, refusal.reason);
+			return ctx ? Promise.resolve(decision) : decision;
+		}
+		if (turnDecision) return turnDecision;
+
+		const generation = turnGeneration;
+		const toolNames = toolNamesOf(turnCalls.values());
+		const times = turnBatch?.before?.times ?? REPEAT_REFUSE_AFTER;
+		const controller = new AbortController();
+		turnDecisionAbort = controller;
+		const contextSignal = ctx.signal;
+		const abortFromContext = () => controller.abort();
+		if (contextSignal?.aborted) controller.abort();
+		else contextSignal?.addEventListener("abort", abortFromContext, { once: true });
+		turnDecision = (async () => {
+			let choice: RepeatToolCallClarificationResult;
+			try {
+				choice = await options.clarify!({ toolNames, times }, ctx, controller.signal);
+			} catch {
+				// A failed dialog must not turn into silent permission to repeat.
+				choice = undefined;
+			} finally {
+				contextSignal?.removeEventListener("abort", abortFromContext);
+				if (turnDecisionAbort === controller) turnDecisionAbort = undefined;
+			}
+			if (generation !== turnGeneration) {
+				return {
+					block: true,
+					terminate: true,
+					stopTurn: true,
+					reason: `${REPEAT_NOTICE_PREFIX} Not run: the session changed before the repeat decision resolved.`,
+					blockedBy: REPEAT_BLOCKED_BY,
+				};
+			}
+			if (choice === "stop") return refuse(true, userStopReason(toolNames, times), true);
+			if (choice === "continue") {
+				// The person explicitly accepted this batch. Do not ask again on the
+				// next identical turn until it has repeated enough to become stale.
+				continueCurrentTurn();
+				return undefined;
+			}
+			if (!enabled()) return undefined;
+			return refuse(refusal.terminate, refusal.reason);
+		})();
+		return turnDecision;
+	}
 
 	return {
-		decide(toolCallId) {
-			if (!enabled() || !refusal || !turnCalls.has(toolCallId)) return undefined;
-			if (!turnRefused && turnBatch) {
-				turnRefused = true;
-				const state = batches.get(turnBatch.identity);
-				if (state) state.refused = true;
-			}
-			return { block: true, terminate: refusal.terminate, reason: refusal.reason, blockedBy: REPEAT_BLOCKED_BY };
+		decide,
+		decideCurrentBatch: () => {
+			if (!enabled() || !refusal) return undefined;
+			return refuse(refusal.terminate, refusal.reason);
 		},
+		hasPendingDecision: () => enabled() && refusal !== undefined,
+		describePendingDecision: () => {
+			if (!enabled() || !refusal) return undefined;
+			return {
+				toolNames: toolNamesOf(turnCalls.values()),
+				times: turnBatch?.before?.times ?? REPEAT_REFUSE_AFTER,
+			};
+		},
+		continueCurrentTurn,
 		reset: forget,
 	};
 }
@@ -336,6 +461,6 @@ export function createRepeatToolCallGuard(pi: ExtensionAPI, options: RepeatToolC
 /** Register the guard as a whole, for a host whose policy chain has no other member. */
 export function registerRepeatToolCallNotice(pi: ExtensionAPI, options: RepeatToolCallOptions = {}): void {
 	const guard = createRepeatToolCallGuard(pi, options);
-	pi.on("tool_call", (event) => guard.decide(event.toolCallId));
+	pi.on("tool_call", (event, ctx) => guard.decide(event.toolCallId, ctx));
 	pi.on("session_start", () => guard.reset());
 }

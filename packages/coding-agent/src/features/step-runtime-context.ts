@@ -24,9 +24,10 @@
  */
 
 import { execFile } from "node:child_process";
-import type { AgentMessage } from "@step-harness/agent-core";
+import { type AgentMessage, childEnvironment } from "@step-harness/agent-core";
 import type { ExtensionAPI, ExtensionFactory } from "../core/extensions/types.ts";
 import { encodeEnvironmentValue } from "../step/system-prompt.ts";
+import { gitRunEnv } from "../utils/git-env.ts";
 
 export const STEP_RUNTIME_CONTEXT_TYPE = "step-runtime-context";
 
@@ -42,7 +43,7 @@ type RuntimeContextDetails = { version: 1; branch: GitBranch } | { version: 2; b
 
 export interface StepRuntimeContextExtensionOptions {
 	/** Reads the branch for a working directory; undefined when git cannot tell. Injectable for tests. */
-	readBranch?: (cwd: string) => Promise<GitBranch | undefined>;
+	readBranch?: (cwd: string, signal?: AbortSignal) => Promise<GitBranch | undefined>;
 	/** Runtime clock, injectable for cross-midnight tests. */
 	now?: () => Date;
 }
@@ -58,16 +59,23 @@ export function localCalendarDate(now: Date = new Date()): string {
 /**
  * One `git symbolic-ref` call distinguishes all three states: exit 0 prints the
  * branch (also before the first commit), exit 1 means a detached HEAD, and exit
- * 128 means no repository. Any other failure (no git binary, timeout) is
+ * 128 means no repository. Any other failure (no git binary, timeout, abort) is
  * undefined so the caller announces nothing rather than a wrong fact.
  */
-export function readGitBranch(cwd: string): Promise<GitBranch | undefined> {
+export function readGitBranch(cwd: string, signal?: AbortSignal): Promise<GitBranch | undefined> {
 	return new Promise((resolve) => {
 		try {
 			execFile(
 				"git",
 				["--no-optional-locks", "symbolic-ref", "--quiet", "--short", "HEAD"],
-				{ cwd, encoding: "utf8", timeout: GIT_TIMEOUT_MS, windowsHide: true },
+				{
+					cwd,
+					encoding: "utf8",
+					timeout: GIT_TIMEOUT_MS,
+					windowsHide: true,
+					env: childEnvironment(gitRunEnv()),
+					...(signal === undefined ? {} : { signal }),
+				},
 				(error, stdout) => {
 					if (!error) return resolve(stdout.trim() || undefined);
 					if (error.code === 1) return resolve(DETACHED_HEAD);
@@ -171,21 +179,39 @@ export function createStepRuntimeContextExtension(options: StepRuntimeContextExt
 		let stale = false;
 		// before_agent_start already read git for the run that is about to start.
 		let readForPrompt = false;
+		// The cwd the last read covered, and whether it turned out to be outside a
+		// repository. A turn that ran tools marks the branch stale even in a folder
+		// that is not a repository, and re-spawning git every turn to learn the same
+		// 128 is pure latency. A user prompt clears this via `before_agent_start`, so
+		// a `git init` between turns is picked up on the next message.
+		let readCwd: string | undefined;
+		let outsideRepository = false;
 
 		pi.on("session_start", () => {
 			current = undefined;
 			stale = false;
 			readForPrompt = false;
+			readCwd = undefined;
+			outsideRepository = false;
 		});
 
 		// Read once per user prompt and persist a snapshot beside it only when the
 		// branch or date changed since the last one the model can see.
 		pi.on("before_agent_start", async (_event, ctx) => {
-			const branch = await readBranch(ctx.cwd);
+			// Everything this handler needs from the context is read before the
+			// await: every getter asserts the runner is still active, so a `/new`,
+			// fork or reload that lands during the (up to 1.5s) git read would turn
+			// the rest of this handler into an extension error on a dead session.
+			const cwd = ctx.cwd;
+			const sessionManager = ctx.sessionManager;
+			const signal = ctx.signal;
+			const branch = await readBranch(cwd, signal);
 			readForPrompt = true;
 			stale = false;
+			readCwd = cwd;
+			outsideRepository = branch === null;
 			const previous = lastSnapshot(
-				ctx.sessionManager.buildContextEntries().filter((entry) => entry.type === "custom_message"),
+				sessionManager.buildContextEntries().filter((entry) => entry.type === "custom_message"),
 			);
 			const retainedBranch = firstDefinedBranch(branch, current?.branch, previous?.branch);
 			current = {
@@ -200,7 +226,13 @@ export function createStepRuntimeContextExtension(options: StepRuntimeContextExt
 		// Goal continuation, cron, background subagent wake-ups, approved plans and
 		// retries start runs without before_agent_start, so they never read git above.
 		pi.on("agent_start", () => {
-			if (!readForPrompt) stale = true;
+			if (!readForPrompt) {
+				stale = true;
+				// A run nobody prompted can be the very thing that makes a folder a
+				// repository (goal-driven project setup runs `git init`), and there is
+				// no user message coming to clear the cache. Pay for one read.
+				outsideRepository = false;
+			}
 			readForPrompt = false;
 		});
 
@@ -219,7 +251,19 @@ export function createStepRuntimeContextExtension(options: StepRuntimeContextExt
 			);
 			if (stale) {
 				stale = false;
-				const branch = await readBranch(ctx.cwd);
+				// Capture before the await for the same reason as `before_agent_start`:
+				// a context from a session replaced during the read throws on every
+				// getter, and this handler has nothing to say to a dead session.
+				const cwd = ctx.cwd;
+				const signal = ctx.signal;
+				// Same cwd, already known to be outside a repository: nothing to re-read.
+				// A moved cwd is a new question, so it always reads.
+				const skip = cwd === readCwd && outsideRepository;
+				const branch = skip ? undefined : await readBranch(cwd, signal);
+				if (!skip) {
+					readCwd = cwd;
+					outsideRepository = branch === null;
+				}
 				const retainedBranch = firstDefinedBranch(branch, current?.branch, visible?.branch);
 				current = {
 					version: 2,

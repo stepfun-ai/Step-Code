@@ -70,6 +70,37 @@ test("installer failure message keeps only the tail of long output", () => {
 	expect(message).toContain("last 20 of 50 lines");
 });
 
+test("installLatestStepRelease opts the installer out of PATH persistence", async () => {
+	// A self-update runs from wherever the current binary happens to live, so the
+	// installer it spawns must never register that directory on the user's PATH
+	// (it would survive the checkout). The installer is a downloaded script, so
+	// the contract can only be observed through the environment it receives.
+	const isWindows = process.platform === "win32";
+	const scriptBody = isWindows
+		? 'Write-Output ("opt-out=" + $env:STEP_NO_MODIFY_PATH)\nexit 1'
+		: 'echo "opt-out=$STEP_NO_MODIFY_PATH"\nexit 1';
+	const originalFetch = globalThis.fetch;
+	globalThis.fetch = (async () => ({
+		ok: true,
+		status: 200,
+		text: async () => scriptBody,
+	})) as unknown as typeof fetch;
+	try {
+		const result = await installLatestStepRelease({
+			executablePath: path.join(extractDir, isWindows ? "step.exe" : "step"),
+			installDir: extractDir,
+			releaseBaseUrl: "https://example.invalid",
+		});
+
+		expect(result.ok).toBe(false);
+		// The installer echoes its environment before failing, so the value shows
+		// up in the captured output that formatInstallerFailure embeds.
+		expect(result.message).toContain("opt-out=1");
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
+
 test("installLatestStepRelease surfaces installer output when the installer exits non-zero", async () => {
 	const isWindows = process.platform === "win32";
 	const scriptName = isWindows ? "install.ps1" : "install.sh";

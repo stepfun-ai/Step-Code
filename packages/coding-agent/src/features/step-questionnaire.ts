@@ -12,6 +12,7 @@ import {
 	wrapTextWithAnsi,
 } from "@step-harness/pi-tui";
 import { type Static, Type } from "typebox";
+import type { ClarificationAnswer, ClarificationQuestion } from "../core/extensions/clarification.ts";
 import type { ExtensionAPI, ExtensionContext, ExtensionFactory } from "../core/extensions/types.ts";
 import { type StepTelemetryReporter, trackStepTelemetry } from "../step/telemetry.ts";
 
@@ -81,24 +82,11 @@ const ClarifyUserSchema = Type.Object(
 type ClarifyUserParams = Static<typeof ClarifyUserSchema>;
 type ClarificationOption = Static<typeof ClarificationOptionSchema>;
 
-interface NormalizedQuestion {
-	id: string;
-	label: string;
-	question: string;
-	reason?: string;
-	options: ClarificationOption[];
-	allowFreeform: boolean;
-}
+type NormalizedQuestion = ClarificationQuestion;
 
 type RenderOption = ClarificationOption & { isOther?: boolean };
 
-export interface StepQuestionnaireAnswer {
-	id: string;
-	value: string;
-	label: string;
-	wasCustom: boolean;
-	index?: number;
-}
+export type StepQuestionnaireAnswer = ClarificationAnswer;
 
 export interface StepQuestionnaireDetails {
 	questions: NormalizedQuestion[];
@@ -207,13 +195,13 @@ function answerText(questions: readonly NormalizedQuestion[], answers: readonly 
 	return answers
 		.map((answer) => {
 			const question = questions.find((candidate) => candidate.id === answer.id);
-			const source = answer.wasCustom ? "freeform" : "option";
+			const source = answer.skipped ? "skipped" : answer.wasCustom ? "freeform" : "option";
 			return [
 				`question: ${question?.question ?? answer.id}`,
 				`answer: ${answer.value}`,
 				`source: ${source}`,
 				...(question?.reason ? [`reason: ${question.reason}`] : []),
-				...(!answer.wasCustom ? [`matched_option: ${answer.label}`] : []),
+				...(!answer.wasCustom && !answer.skipped ? [`matched_option: ${answer.label}`] : []),
 			].join("\n");
 		})
 		.join("\n\n");
@@ -222,12 +210,14 @@ function answerText(questions: readonly NormalizedQuestion[], answers: readonly 
 async function executeFallback(
 	questions: NormalizedQuestion[],
 	ctx: ExtensionContext,
+	signal?: AbortSignal,
 ): Promise<StepQuestionnaireDetails> {
 	const answers: StepQuestionnaireAnswer[] = [];
 	for (const question of questions) {
+		if (signal?.aborted) return { questions, answers, cancelled: true };
 		if (question.options.length === 0) {
-			const answer = await ctx.ui.input(question.question);
-			if (answer === undefined) return { questions, answers, cancelled: true };
+			const answer = await ctx.ui.input(question.question, undefined, { signal });
+			if (answer === undefined || signal?.aborted) return { questions, answers, cancelled: true };
 			answers.push({
 				id: question.id,
 				value: answer,
@@ -238,12 +228,12 @@ async function executeFallback(
 		}
 		const labels = question.options.map((option) => option.label);
 		if (question.allowFreeform) labels.push("Type a custom answer");
-		const selected = await ctx.ui.select(question.question, labels);
-		if (selected === undefined) return { questions, answers, cancelled: true };
+		const selected = await ctx.ui.select(question.question, labels, { signal });
+		if (selected === undefined || signal?.aborted) return { questions, answers, cancelled: true };
 		const index = labels.indexOf(selected);
 		if (index === question.options.length) {
-			const answer = await ctx.ui.input(question.question);
-			if (answer === undefined) return { questions, answers, cancelled: true };
+			const answer = await ctx.ui.input(question.question, undefined, { signal });
+			if (answer === undefined || signal?.aborted) return { questions, answers, cancelled: true };
 			answers.push({
 				id: question.id,
 				value: answer,
@@ -262,7 +252,7 @@ async function executeFallback(
 			index: index + 1,
 		});
 	}
-	return { questions, answers, cancelled: false };
+	return { questions, answers, cancelled: signal?.aborted === true };
 }
 
 const CLARIFY_DIALOG_OPTIONS = { waitingForApproval: true } as const;
@@ -270,7 +260,9 @@ const CLARIFY_DIALOG_OPTIONS = { waitingForApproval: true } as const;
 async function executeNativeDialog(
 	questions: NormalizedQuestion[],
 	ctx: ExtensionContext,
+	signal?: AbortSignal,
 ): Promise<StepQuestionnaireDetails> {
+	if (signal?.aborted) return { questions, answers: [], cancelled: true };
 	return ctx.ui.custom<StepQuestionnaireDetails>((tui, theme, _kb, done) => {
 		let currentTab = 0;
 		let optionIndex = 0;
@@ -296,9 +288,16 @@ async function executeNativeDialog(
 			cachedLines = undefined;
 			tui.requestRender();
 		};
+		let settled = false;
+		const onAbort = (): void => submit(true);
 		const submit = (cancelled: boolean): void => {
+			if (settled) return;
+			settled = true;
+			signal?.removeEventListener("abort", onAbort);
 			done({ questions, answers: [...answers.values()], cancelled });
 		};
+		signal?.addEventListener("abort", onAbort, { once: true });
+		if (signal?.aborted) onAbort();
 		const currentQuestion = (): NormalizedQuestion | undefined => questions[currentTab];
 		const currentOptions = (): RenderOption[] => {
 			const question = currentQuestion();
@@ -538,34 +537,42 @@ async function executeNativeDialog(
 				cachedLines = undefined;
 				editor.invalidate();
 			},
+			dispose: () => {
+				signal?.removeEventListener("abort", onAbort);
+			},
 		};
 	}, CLARIFY_DIALOG_OPTIONS);
 }
 
-async function executeQuestionnaire(
+/** Share the host's clarification transport with policy features that need a user decision. */
+export async function askStepClarification(
 	params: ClarifyUserParams,
 	ctx: ExtensionContext,
 	telemetry?: StepTelemetryReporter,
-): Promise<AgentToolResult<StepQuestionnaireDetails>> {
+	signal?: AbortSignal,
+): Promise<StepQuestionnaireDetails> {
 	const questions = normalizeQuestions(params);
-	if (!ctx.hasUI || ctx.mode !== "tui") {
-		return response({ questions, answers: [], cancelled: true }, "Error: clarify_user requires an interactive UI");
-	}
+	const hasUI = ctx.hasUI;
+	const mode = ctx.mode;
+	const clarify = ctx.ui.clarify;
+	const contextSignal = signal ?? ctx.signal;
+	if (!hasUI || (mode !== "tui" && !clarify)) return { questions, answers: [], cancelled: true };
 	if (questions.length === 0 || questions.some((item) => !item.question)) {
-		return response({ questions, answers: [], cancelled: true }, "Error: provide question or questions[]");
+		return { questions, answers: [], cancelled: true };
 	}
 	if (questions.some((item) => item.options.length === 0 && !item.allowFreeform)) {
-		return response(
-			{ questions, answers: [], cancelled: true },
-			"Error: allow_freeform=false requires at least one option",
-		);
+		return { questions, answers: [], cancelled: true };
 	}
 
 	const askedAt = Date.now();
-	const details =
-		typeof ctx.ui.custom === "function"
-			? await executeNativeDialog(questions, ctx)
-			: await executeFallback(questions, ctx);
+	const answered: StepQuestionnaireDetails = clarify
+		? { questions, ...(await clarify(questions, contextSignal)) }
+		: typeof ctx.ui.custom === "function"
+			? await executeNativeDialog(questions, ctx, contextSignal)
+			: await executeFallback(questions, ctx, contextSignal);
+	// The whole dialog is time spent waiting for the person; the execution trace
+	// reports it apart from the tool's own run time.
+	const details: StepQuestionnaireDetails = { ...answered, waitingForUserMs: Math.max(0, Date.now() - askedAt) };
 	const outcome = details.cancelled
 		? "cancelled"
 		: details.answers.some((answer) => answer.wasCustom)
@@ -578,9 +585,32 @@ async function executeQuestionnaire(
 			duration_ms: Math.max(0, Date.now() - askedAt),
 		});
 	}
+	return details;
+}
+
+async function executeQuestionnaire(
+	params: ClarifyUserParams,
+	ctx: ExtensionContext,
+	telemetry?: StepTelemetryReporter,
+	signal?: AbortSignal,
+): Promise<AgentToolResult<StepQuestionnaireDetails>> {
+	const hasUI = ctx.hasUI;
+	const mode = ctx.mode;
+	const clarify = ctx.ui.clarify;
+	const contextSignal = signal ?? ctx.signal;
+	const details = await askStepClarification(params, ctx, telemetry, contextSignal);
+	if (!hasUI || (mode !== "tui" && !clarify)) {
+		return response(details, "Error: clarify_user requires an interactive UI");
+	}
+	if (details.questions.length === 0 || details.questions.some((item) => !item.question)) {
+		return response(details, "Error: provide question or questions[]");
+	}
+	if (details.questions.some((item) => item.options.length === 0 && !item.allowFreeform)) {
+		return response(details, "Error: allow_freeform=false requires at least one option");
+	}
 	return details.cancelled
 		? response(details, "User clarification cancelled")
-		: response(details, answerText(questions, details.answers));
+		: response(details, answerText(details.questions, details.answers));
 }
 
 export function registerStepClarifyUserExtension(pi: ExtensionAPI, telemetry?: StepTelemetryReporter): void {
@@ -593,7 +623,8 @@ export function registerStepClarifyUserExtension(pi: ExtensionAPI, telemetry?: S
 		parameters: ClarifyUserSchema,
 		prepareArguments: prepareClarifyArguments,
 		executionMode: "sequential",
-		execute: async (_toolCallId, params, _signal, _onUpdate, ctx) => executeQuestionnaire(params, ctx, telemetry),
+		execute: async (_toolCallId, params, signal, _onUpdate, ctx) =>
+			executeQuestionnaire(params, ctx, telemetry, signal),
 		renderCall: (params, theme) => {
 			const count = params.questions?.length ?? (params.question ? 1 : 0);
 			return new Text(

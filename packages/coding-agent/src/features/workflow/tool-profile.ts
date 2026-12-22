@@ -1,9 +1,10 @@
 import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
+import { patchTargetPaths } from "../../step/apply-patch.ts";
 import { getThenRunCommand } from "../../step/then-run.ts";
 
 const READ_ONLY_TOOLS = ["read_file", "search_files", "find_files", "list_directory", "find_tools"];
-const DEVELOPER_TOOLS = [...READ_ONLY_TOOLS, "write_file", "edit_file", "run_command"];
+const DEVELOPER_TOOLS = [...READ_ONLY_TOOLS, "write_file", "edit_file", "apply_patch", "run_command"];
 
 export const WORKFLOW_TOOL_PROFILES: Readonly<Record<string, readonly string[]>> = {
 	planner: [...READ_ONLY_TOOLS, "clarify_user"],
@@ -128,7 +129,7 @@ export function checkWorkflowPathAccess(
 	return { allowed: true, operation, target: canonicalTarget };
 }
 
-const WRITE_TOOL_NAMES = new Set(["write_file", "edit_file", "write", "edit"]);
+const WRITE_TOOL_NAMES = new Set(["write_file", "edit_file", "apply_patch", "write", "edit"]);
 const READ_TOOL_NAMES = new Set(["read_file", "find_files", "search_files", "list_directory", "read"]);
 const EXECUTE_TOOL_NAMES = new Set(["run_command", "bash", "powershell"]);
 const NON_FILESYSTEM_TOOL_NAMES = new Set(["clarify_user", "find_tools"]);
@@ -168,6 +169,18 @@ export function checkWorkflowToolCall(
 		return checkWorkflowPathAccess(cwd, target ?? ".", "read", acl);
 	}
 	if (WRITE_TOOL_NAMES.has(toolName)) {
+		// One patch can write several files; every one of them must be inside the writable mounts.
+		if (toolName === "apply_patch") {
+			const targets = patchTargetPaths(value.input) ?? [];
+			if (targets.length === 0) {
+				return { allowed: false, operation: "write", reason: "Workflow ACL blocked a patch that names no file" };
+			}
+			for (const target of targets) {
+				const decision = checkWorkflowPathAccess(cwd, target, "write", acl);
+				if (!decision.allowed) return decision;
+			}
+			return { allowed: true, operation: "write" };
+		}
 		const target = ["path", "filePath", "target", "filename"]
 			.map((key) => value[key])
 			.find((item) => typeof item === "string");

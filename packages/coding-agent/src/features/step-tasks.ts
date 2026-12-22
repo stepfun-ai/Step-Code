@@ -109,6 +109,23 @@ const TASK_LIST_PARAMS = Type.Object({
 	),
 });
 
+/**
+ * Longest task description `task_list` returns before it points at `task_get`.
+ *
+ * A list is read to choose work, not to reread a specification: the opening of
+ * the description is what that decision needs, and the cap keeps a full plan
+ * inside one screen of text instead of making the list as costly as the details
+ * it replaces.
+ */
+export const TASK_LIST_DESCRIPTION_CHARS = 400;
+
+/** Bound a description by code point, marking the cut so a truncated text is not read as complete. */
+function previewDescription(text: string): string {
+	const characters = Array.from(text);
+	if (characters.length <= TASK_LIST_DESCRIPTION_CHARS) return text;
+	return `${characters.slice(0, TASK_LIST_DESCRIPTION_CHARS).join("")}…`;
+}
+
 function jsonResult(payload: unknown, plan?: unknown): AgentToolResult<unknown> {
 	const details = structuredClone(payload);
 	return {
@@ -275,10 +292,16 @@ export function createStepTasksExtension(): ExtensionFactory {
 			});
 
 		const sortedTasks = (): StepTask[] => [...tasks.values()].sort((a, b) => compareTaskIds(a.id, b.id));
+		/**
+		 * One task as the list reports it: everything needed to choose the next step
+		 * in one call, including the description `task_get` used to be needed for.
+		 */
 		const listTasks = () =>
 			sortedTasks().map((task) => ({
 				id: task.id,
 				subject: task.subject,
+				description: previewDescription(task.description),
+				...(task.activeForm !== undefined ? { activeForm: task.activeForm } : {}),
 				status: task.status,
 				owner: task.owner,
 				blockedBy: openBlockers(task),
@@ -411,7 +434,7 @@ export function createStepTasksExtension(): ExtensionFactory {
 			name: "task_get",
 			label: "Get task",
 			description:
-				"Read a todo item's full details and all recorded dependencies, including completed ones. Use task_list to check which prerequisites remain unfinished.",
+				"Read one todo item in full: complete description, metadata, and every recorded dependency including completed ones. task_list already carries each task's description, so use this for metadata, blocks, or a description the list truncated.",
 			promptSnippet: "Read a todo item's full details and recorded dependencies",
 			parameters: TASK_GET_PARAMS,
 			renderShell: "self",
@@ -425,8 +448,8 @@ export function createStepTasksExtension(): ExtensionFactory {
 			name: "task_list",
 			label: "List tasks",
 			description:
-				"List the active plan's todo items with id, subject, status, owner, and unfinished prerequisites (blockedBy). Use it to resume existing work or choose the next open, unblocked item. Set includeHistory:true to inspect plan IDs and counts without switching; only an explicit task_update(resumePlanId) reactivates an archived plan.",
-			promptSnippet: "List todo progress and unfinished prerequisites",
+				"List the active plan's todo items with id, subject, description, status, owner, and unfinished prerequisites (blockedBy). One call is enough to choose or resume work: the description is already here, so do not follow it with task_get unless a task needs metadata, blocks, or a truncated description. Set includeHistory:true to inspect plan IDs and counts without switching; only an explicit task_update(resumePlanId) reactivates an archived plan.",
+			promptSnippet: "List todo progress, descriptions, and unfinished prerequisites",
 			parameters: TASK_LIST_PARAMS,
 			renderShell: "self",
 			renderCall: (_args, theme, context) => renderTaskCall("task_list", undefined, theme, context),

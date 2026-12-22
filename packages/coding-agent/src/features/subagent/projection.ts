@@ -75,6 +75,21 @@ function boundedPrompts(prompts: string[] | undefined): string[] | undefined {
 	return prompts.slice(-LIVE_CANCELLED_PROMPTS).map((prompt) => tailChars(prompt, LIVE_PROMPT_CHARS) ?? "");
 }
 
+/** Keep machine-readable failure fields alongside the projected human-readable message. */
+function failureFields(
+	record: StepSubagentResultRecord,
+	message: string | undefined,
+): Pick<StepSubagentResultRecord, "failure" | "failureKind" | "reasonCode"> {
+	const failure = record.failure ? { ...record.failure, message: message ?? "" } : undefined;
+	const failureKind = record.failureKind ?? failure?.kind;
+	const reasonCode = record.reasonCode ?? failure?.reason;
+	return {
+		...(failure === undefined ? {} : { failure }),
+		...(failureKind === undefined ? {} : { failureKind }),
+		...(reasonCode === undefined ? {} : { reasonCode }),
+	};
+}
+
 /** Serialized size, guarding against values JSON cannot represent. */
 function serializedBytes(value: unknown): number {
 	try {
@@ -126,7 +141,11 @@ export function liveRecord(record: StepSubagentResultRecord): StepSubagentResult
 		...(record.model === undefined ? {} : { model: clipMiddle(record.model, LIVE_IDENTIFIER_CHARS) }),
 		...(record.stopReason === undefined ? {} : { stopReason: clipMiddle(record.stopReason, LIVE_IDENTIFIER_CHARS) }),
 		...(record.errorMessage === undefined ? {} : { errorMessage: tailChars(record.errorMessage, LIVE_ERROR_CHARS) }),
+		...failureFields(record, tailChars(record.failure?.message, LIVE_ERROR_CHARS)),
 		...(record.activeText === undefined ? {} : { activeText: tailChars(record.activeText, LIVE_TEXT_CHARS) }),
+		...(record.activeThinking === undefined
+			? {}
+			: { activeThinking: tailChars(record.activeThinking, LIVE_TEXT_CHARS) }),
 		...(record.activeTool === undefined ? {} : { activeTool: clipMiddle(record.activeTool, LIVE_IDENTIFIER_CHARS) }),
 		...(record.activeToolArgs === undefined
 			? {}
@@ -200,6 +219,7 @@ export function finalRecord(record: StepSubagentResultRecord, budget: Budget): S
 		{ value: text, max: FINAL_TEXT_CHARS, clip: tailChars },
 		{ value: record.stderr, max: FINAL_STDERR_CHARS, clip: tailChars },
 		{ value: record.errorMessage, max: FINAL_ERROR_CHARS, clip: tailChars },
+		{ value: record.failure?.message, max: FINAL_ERROR_CHARS, clip: tailChars },
 	];
 	// Floors are bounded independently of the shared budget. Without them later
 	// records lose their identity, output, and failure reason once a batch fills it.
@@ -221,7 +241,7 @@ export function finalRecord(record: StepSubagentResultRecord, budget: Budget): S
 		budget.remaining -= initial - allocation.remaining;
 		return expanded ?? floors[index];
 	});
-	const [task, activeText, stderr, errorMessage] = projected;
+	const [task, activeText, stderr, errorMessage, failureMessage] = projected;
 	const prompts = withinBudget(budget, boundedPrompts(record.cancelledPrompts));
 	return {
 		agent: clipMiddle(record.agent, FINAL_IDENTIFIER_CHARS),
@@ -238,6 +258,7 @@ export function finalRecord(record: StepSubagentResultRecord, budget: Budget): S
 		...(record.model === undefined ? {} : { model: clipMiddle(record.model, FINAL_IDENTIFIER_CHARS) }),
 		...(record.stopReason === undefined ? {} : { stopReason: clipMiddle(record.stopReason, FINAL_IDENTIFIER_CHARS) }),
 		...(errorMessage === undefined ? {} : { errorMessage }),
+		...failureFields(record, failureMessage),
 		...(activeText === undefined ? {} : { activeText }),
 		...(record.activeTool === undefined ? {} : { activeTool: clipMiddle(record.activeTool, FINAL_IDENTIFIER_CHARS) }),
 		...(record.lastEvent === undefined ? {} : { lastEvent: clipMiddle(record.lastEvent, FINAL_IDENTIFIER_CHARS) }),

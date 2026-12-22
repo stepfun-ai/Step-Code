@@ -16,6 +16,8 @@ import os from "node:os";
 import path from "node:path";
 import { childEnvironment, isElectronNodeHost, nodeModeEnvironment } from "@step-harness/agent-core";
 import { forgetProcess, HOST_OWNER, registerProcess } from "../../core/process-registry.ts";
+import { redactSecretString } from "../../step/secret-redaction.ts";
+import { childRouteEnv } from "../../step/subagent-route.ts";
 import { waitForChildProcess } from "../../utils/child-process.ts";
 import {
 	CHILD_MARKER,
@@ -37,8 +39,23 @@ import { liveSubagentSessions } from "./lane-lifecycle.ts";
 import { type SubagentModelRoute, sameSubagentRoute } from "./model-route.ts";
 
 const MAX_STDERR_CHARS = 32_000;
+const EXIT_STDERR_TAIL_CHARS = 2_000;
 /** Bound on the local `get_state` route handshake, which should answer at once. */
 const ROUTE_CHECK_TIMEOUT_MS = 15_000;
+
+/**
+ * Error text for a child that exited nonzero without a structured error. A
+ * bare exit code hides startup failures (bad loader config, missing entry),
+ * so include the last stderr lines. Redacted because the message is shown to
+ * the model and persisted in the transcript.
+ */
+export function exitErrorMessage(code: number, stderr: string): string {
+	const base = `Subagent exited with code ${code}`;
+	const trimmed = stderr.trim();
+	if (!trimmed) return base;
+	const tail = trimmed.length > EXIT_STDERR_TAIL_CHARS ? `…${trimmed.slice(-EXIT_STDERR_TAIL_CHARS)}` : trimmed;
+	return `${base}:\n${redactSecretString(tail)}`;
+}
 
 /**
  * Handlers for one child stdout line in rpc mode. Lines are routed by JSON
@@ -56,8 +73,12 @@ export interface SubagentRpcLineHandlers {
 		error?: string;
 		data?: Record<string, unknown>;
 	}) => void;
-	/** `{"type":"extension_ui_request"}` dialogs; blocking ones must be answered or the child hangs. */
-	onUiRequest?: (request: { id: string; method: string; title?: string }) => void;
+	/**
+	 * `{"type":"extension_ui_request"}` dialogs; blocking ones must be answered
+	 * or the child hangs. `message` is the dialog body, which for a permission
+	 * prompt carries the summarized tool input.
+	 */
+	onUiRequest?: (request: { id: string; method: string; title?: string; message?: string }) => void;
 	/** `{"type":"extension_error"}` diagnostics. */
 	onExtensionError?: (message: string) => void;
 	/** `{"type":"progress-report"}`: the child wants the parent's attention (needs-input nag). */
@@ -93,6 +114,7 @@ export function routeSubagentRpcLine(line: string, handlers: SubagentRpcLineHand
 				id: parsed.id,
 				method: parsed.method,
 				...(typeof parsed.title === "string" ? { title: parsed.title } : {}),
+				...(typeof parsed.message === "string" ? { message: parsed.message } : {}),
 			});
 		}
 		return;
@@ -226,17 +248,31 @@ export function resolveSubagentTurnIdleTimeoutMs(
  * `WORKFLOW_ACL_ENV` stays conditional and is explicitly set to `undefined` when
  * there is no ACL: Node's `spawn` drops `undefined` values, which clears a value
  * inherited from `process.env` instead of leaking the parent's ACL to the child.
+ *
+ * A relative `TSX_TSCONFIG_PATH` (source hosts such as `pnpm web` set
+ * `../../tsconfig.json`) is resolved against the parent's cwd. The child runs
+ * in `input.cwd`, where the same relative path points elsewhere and tsx exits
+ * before the CLI starts ("Cannot resolve tsconfig at path").
+ *
+ * `input.childRoute` (a Web session's billing route) travels in its own
+ * variables; the child reads and deletes them at startup (`readSubagentRoute`).
+ *
+ * The child starts from `childEnvironment()`: the parent's launch mode is not part
+ * of the child's contract. When the invocation is an Electron binary running
+ * a script (`process.execPath`), the child needs Node mode to start
+ * at all, so that one case asks for it explicitly. A real `step` binary never gets
+ * the flag, which would otherwise travel into the commands the child runs.
  */
 export function buildSubagentChildEnv(
 	input: StepSubagentRunInput,
 	invocation: ReturnType<typeof currentStepInvocation>,
 ): NodeJS.ProcessEnv {
-	// The child starts from a clean environment: the parent's launch mode is not part of its contract.
-	// Only our own Electron binary running a script needs Node mode to start at all.
+	const tsconfigPath = process.env.TSX_TSCONFIG_PATH;
 	const base =
 		invocation.command === process.execPath && isElectronNodeHost() ? nodeModeEnvironment() : childEnvironment();
 	return {
 		...base,
+		...(tsconfigPath && !path.isAbsolute(tsconfigPath) ? { TSX_TSCONFIG_PATH: path.resolve(tsconfigPath) } : {}),
 		[CHILD_MARKER]: "1",
 		STEPCODE_USAGE_PARENT_CWD: input.parentCwd ?? input.workflowAcl?.baseCwd,
 		STEPCODE_USAGE_PARENT_SESSION_ID: input.parentSessionId,
@@ -247,6 +283,7 @@ export function buildSubagentChildEnv(
 		...(input.workflowAcl
 			? { [WORKFLOW_ACL_ENV]: JSON.stringify(input.workflowAcl) }
 			: { [WORKFLOW_ACL_ENV]: undefined }),
+		...(input.childRoute !== undefined ? childRouteEnv(input.childRoute) : {}),
 	};
 }
 
@@ -274,7 +311,7 @@ export async function createSubagentRpcSession(
 		args.push("--append-system-prompt", promptPath);
 	}
 
-	const invocation = currentStepInvocation(args);
+	const invocation = currentStepInvocation(args, input.cliPath);
 	const child = spawn(invocation.command, invocation.args, {
 		cwd: input.cwd,
 		env: buildSubagentChildEnv(input, invocation),
@@ -490,6 +527,29 @@ export async function createSubagentRpcSession(
 		});
 	};
 
+	/**
+	 * Ask the host for the user's verdict on a child's confirmation prompt and
+	 * return it. A handler that fails, or a turn that ends while the card is up,
+	 * answers "no": the call stays unexecuted rather than running unattended.
+	 */
+	const answerChildConfirm = async (
+		request: { id: string; title?: string; message?: string },
+		approval: NonNullable<StepSubagentRunInput["requestApproval"]>,
+	): Promise<void> => {
+		let approved = false;
+		try {
+			approved = await approval({
+				title: request.title ?? "Approve subagent action",
+				message: request.message ?? "",
+				...(turn?.input.signal ? { signal: turn.input.signal } : {}),
+			});
+		} catch {
+			approved = false;
+		}
+		// A child that already gave up on this dialog drops the late answer.
+		send({ type: "extension_ui_response", id: request.id, confirmed: approved });
+	};
+
 	const handleLine = (line: string): void => {
 		routeSubagentRpcLine(line, {
 			onResponse: (response) => {
@@ -573,6 +633,14 @@ export async function createSubagentRpcSession(
 				appendStderr(`${failure}\n`);
 			},
 			onUiRequest: (request) => {
+				// A confirmation belongs to the user, not to the lane: a host that can
+				// show the card answers it here. Asked before the auto-cancel below so
+				// a subagent's write is approved instead of silently denied.
+				const approval = turn?.input.requestApproval ?? input.requestApproval;
+				if (request.method === "confirm" && approval) {
+					void answerChildConfirm(request, approval);
+					return;
+				}
 				// Auto-cancel blocking dialogs: a headless lane has nobody to answer
 				// and the child would hang forever (there is no default timeout).
 				if (RPC_UI_DIALOG_METHODS.has(request.method)) {
@@ -666,7 +734,7 @@ export async function createSubagentRpcSession(
 				current.errorMessage = "Subagent exited before confirming its authorized LLM route";
 			} else if ((code ?? 1) !== 0 && current.stopReason === undefined) {
 				current.stopReason = "error";
-				current.errorMessage = current.errorMessage ?? `Subagent exited with code ${code ?? 1}`;
+				current.errorMessage = current.errorMessage ?? exitErrorMessage(code ?? 1, current.stderr);
 			}
 		});
 		void removeTempDir();

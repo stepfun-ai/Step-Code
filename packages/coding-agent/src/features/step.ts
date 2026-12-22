@@ -30,29 +30,44 @@ import {
 	StepAutoResumeController,
 	StepPermissionController,
 	type StepPermissionControllerOptions,
+	type StepPermissionMode,
+	type StepPermissionPresetId,
 	type StepPermissionState,
 } from "../step/permissions.ts";
 import { createStepPluginResourcesExtension } from "../step/plugins.ts";
 import type { StepSettingsManager } from "../step/settings-manager.ts";
 import { recordStepSlashCommand, registerStepPiCommandAdapters } from "../step/slash-commands.ts";
-import { type StepTelemetryReporter, trackStepTelemetry } from "../step/telemetry.ts";
+import { readSubagentRoute, type StepChildRoute } from "../step/subagent-route.ts";
+import { createStepLifecycleTelemetry, type StepTelemetryReporter, trackStepTelemetry } from "../step/telemetry.ts";
 import type { TraceHeaderPolicy } from "../step/telemetry-contract.ts";
 import { getThenRunCommand } from "../step/then-run.ts";
 import { applyStepTraceHeaders } from "../step/trace-headers.ts";
-import { createRepeatToolCallGuard } from "./repeat-tool-call.ts";
+import { registerUsageRecording } from "../step/usage/recording.ts";
+import type { UsageResources } from "../step/usage/types.ts";
+import { RepeatGuardCoordinator } from "./repeat-guard.ts";
 import { isPlanExtensionMounted, planModeToolCallDecision } from "./step-plan.ts";
 import {
 	fetchStepModelEfforts,
-	isStepProvider,
+	isStepProviderId,
 	registerStepProvider,
+	STEP_API_PROVIDER_ID,
+	STEP_PROVIDER_ID,
+	type StepProviderConfigOptions,
 	stepModelsDetailBaseUrl,
 	stepThinkingLevelMap,
 } from "./step-provider/index.ts";
+import { getStepGoalStatus } from "./step-schedule.ts";
 import { registerStepStreamRecovery } from "./step-stream-recovery.ts";
 
 export interface StepExtensionOptions {
 	/** Local usage services and presentation supplied by the product host. */
 	usageHost?: import("../step/usage/commands.ts").StepUsageHost;
+	/**
+	 * Resource accessor for hosts that record provenance without the `/usage`
+	 * UI. Recording is part of the session lifecycle, so a host with no usage
+	 * panel still writes the request ids and timings a report joins on.
+	 */
+	usageRecording?: () => UsageResources;
 	/** Initial Step policy, normally populated from CLI/runtime options. */
 	permission?: StepPermissionControllerOptions;
 	/** Optional Step settings decorator used to restore and persist policy. */
@@ -65,6 +80,40 @@ export interface StepExtensionOptions {
 	/** Current account identity, resolved when `/feedback` is invoked. */
 	feedbackIdentity?: () => FeedbackIdentity;
 	traceHeaderPolicy?: TraceHeaderPolicy;
+	/**
+	 * Called with the live permission tier whenever it is (re)published: at
+	 * session start and after every switch. A host that renders its own picker
+	 * needs this because a "this session" Full Access grant is not persisted, so
+	 * the Step settings still name the previous tier.
+	 */
+	onPermissionChange?: (preset: StepPermissionPresetId, mode: StepPermissionMode) => void;
+	/**
+	 * Called when the Step provider is registered. `false` = do not register;
+	 * `undefined` = default (a subagent child carrying a parent route uses that route).
+	 */
+	stepProvider?: () => StepProviderConfigOptions | false | undefined;
+}
+
+/** Provider options for a parent-supplied child route; `{}` without one. */
+function routeProviderOptions(
+	route: StepChildRoute | undefined,
+	providerId: string = STEP_PROVIDER_ID,
+): StepProviderConfigOptions {
+	if (!route) return {};
+	const context = route.contextModel;
+	const contextWindow = route.contextWindow;
+	const finalizeModels =
+		context && context.provider === providerId && contextWindow !== undefined
+			? (models: Model<Api>[]) =>
+					models.map((model) =>
+						model.provider === providerId && model.id === context.id ? { ...model, contextWindow } : model,
+					)
+			: undefined;
+	return {
+		apiBaseUrl: route.apiBaseUrl,
+		apiKeyOverride: () => route.apiKey,
+		...(finalizeModels ? { finalizeModels } : {}),
+	};
 }
 
 /**
@@ -82,7 +131,7 @@ async function enrichStepModelEffort(
 	pi: ExtensionAPI,
 ): Promise<void> {
 	try {
-		if (!model || !isStepProvider(model)) return;
+		if (!model || !isStepProviderId(model.provider)) return;
 		if (!model.thinkingLevelMap) {
 			const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
 			if (auth.ok && auth.apiKey) {
@@ -93,16 +142,22 @@ async function enrichStepModelEffort(
 					signal: AbortSignal.timeout(10_000),
 				});
 				if (efforts) {
-					model.thinkingLevelMap = stepThinkingLevelMap(efforts);
-					model.reasoning = true;
+					const targets = new Set<Model<Api>>([model]);
+					const live = ctx.model;
+					if (live && modelsAreEqual(live, model)) targets.add(live);
+					for (const target of targets) {
+						target.thinkingLevelMap = stepThinkingLevelMap(efforts);
+						target.reasoning = true;
+					}
 				}
 			}
 		}
-		// Discovery may finish after a model switch or a user effort change. Only
-		// validate the still-active model, using the latest session preference.
-		if (!modelsAreEqual(ctx.model, model)) return;
+		// Discovery may finish after a model switch, metadata rebind or user effort
+		// change. Validate the live object, not the captured pre-await copy.
+		const live = ctx.model;
+		if (!live || !modelsAreEqual(live, model)) return;
 		const selected = pi.getThinkingLevel();
-		const supported = clampThinkingLevel(model, selected);
+		const supported = clampThinkingLevel(live, selected);
 		if (supported !== selected) pi.setThinkingLevel(supported);
 	} catch {
 		// Best-effort; the model keeps its existing thinking-level defaults.
@@ -112,7 +167,22 @@ async function enrichStepModelEffort(
 /** Product extension layered on pi's native coding-agent runtime. */
 export function createStepExtension(options: StepExtensionOptions = {}): ExtensionFactory {
 	return (pi: ExtensionAPI): void => {
-		registerStepProvider(pi);
+		const chosen = options.stepProvider?.();
+		// A child whose parent has no Step route (`null`) registers no Step provider either.
+		const inherited = chosen === undefined ? readSubagentRoute() : undefined;
+		if (chosen !== false && inherited !== null) registerStepProvider(pi, chosen ?? routeProviderOptions(inherited));
+		// A child whose parent route carries a key also gets the API Key provider, so
+		// `--model step-api/<id>` resolves there. Its catalog is discovered over the
+		// network at startup (no fixed catalog), like `step`.
+		if (inherited?.apiKey) {
+			registerStepProvider(pi, {
+				...routeProviderOptions(inherited, STEP_API_PROVIDER_ID),
+				providerId: STEP_API_PROVIDER_ID,
+				name: "API Key",
+				apiKey: inherited.apiKey,
+				mergeModelsJson: false,
+			});
+		}
 		registerStepStreamRecovery(pi);
 		// Populate a Step model's supported reasoning-effort levels (the `/effort`
 		// picker) from `{base}/v1/models/{id}` the first time it becomes active.
@@ -132,6 +202,12 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
 		// The same plugins also contribute skills and commands, which the resource
 		// loader reads from agent/project directories rather than the plugin root.
 		createStepPluginResourcesExtension()(pi);
+		// Provenance recording belongs to the session lifecycle, not the `/usage`
+		// panel: a host without that UI still has to
+		// record the request a feedback report is joined with. A host with a usage
+		// UI keeps supplying its own resources through the host object.
+		const usageHost = options.usageHost;
+		registerUsageRecording(pi, options.usageRecording ?? (usageHost ? () => usageHost.resources() : undefined));
 		registerStepPiCommandAdapters(
 			pi,
 			options.telemetry,
@@ -151,10 +227,15 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
 			recordStepSlashCommand(options.telemetry, token, builtInSlashCommands.has(name));
 		});
 		let permissions = new StepPermissionController(resolvePermissionOptions(options));
+		const lifecycle = options.telemetry ? createStepLifecycleTelemetry(options.telemetry) : undefined;
+		// Register before the permission hook: blocked calls short-circuit later
+		// tool_call handlers, but still need a start paired with their result.
+		lifecycle?.register(pi);
 		let notify: ((message: string, type?: "info" | "warning" | "error") => void) | undefined;
 		/** Live status-line subscription for this session's background commands. */
 		let unsubscribeBackgroundStatus: (() => void) | undefined;
 		let autoResumeAllowed = false;
+		let autoResumeContext: ExtensionContext | undefined;
 		let nativeRetryPreference: boolean | undefined;
 		let nativeRetryOverridden = false;
 		/**
@@ -176,6 +257,40 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
 			fullAccessAcknowledged || options.stepSettings?.()?.getStepSettings().fullAccessAcknowledged === true;
 
 		const isFullAccessState = (state: StepPermissionState): boolean => state.skipCommandPolicy === true;
+
+		/**
+		 * Whether an active goal is carrying its own recovery after this failure.
+		 *
+		 * Both layers answer the same signal (`agent_settled` after the retries are
+		 * spent), so without this rule they both act on it: the goal marked itself
+		 * blocked while Autopilot resumed with a plain prompt, and the resumed work
+		 * left a blocked goal behind. The goal owns the session's automatic
+		 * continuation whenever one is running; Autopilot is for sessions that have
+		 * no goal at all.
+		 *
+		 * This handler runs before the goal extension settles the same run, so it
+		 * reads the goal as it was. That is sound because both sides classify with
+		 * one predicate: Autopilot resumes only failures `isRetryableAssistantError`
+		 * accepts, and the goal treats exactly those as transient
+		 * (`classifyGoalFailure`), so it schedules its own continuation or, when its
+		 * window is spent, pauses. A failure the predicate rejects is one Autopilot
+		 * gives up on anyway. No failure is left for neither to continue.
+		 */
+		const activeGoalOwnsRecovery = (ctx: {
+			sessionManager: { getSessionId(): string; getEntries(): unknown };
+		}): boolean => {
+			try {
+				const entries = ctx.sessionManager.getEntries() as readonly {
+					type: string;
+					customType?: string;
+					data?: unknown;
+				}[];
+				return getStepGoalStatus(entries, ctx.sessionManager.getSessionId()) === "active";
+			} catch {
+				// A host without a readable session keeps Autopilot's old behavior.
+				return false;
+			}
+		};
 
 		/**
 		 * Ask the user to accept the Full Access risk. Resolves true for both
@@ -218,9 +333,14 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
 		): void => {
 			syncNativeRetry(ctx, state.autoResume);
 			publishStepPermissionStatus(ctx.ui, state);
+			options.onPermissionChange?.(state.preset, state.mode);
 			trackPermissionMode(options.telemetry, state.preset, apply.source === "startup" ? "command" : apply.source);
 			if (apply.persist) persistPermissionState(options.stepSettings, state);
-			ctx.ui.notify(`Permission mode: ${getStepPermissionPreset(state.preset)?.label ?? state.preset}`, "info");
+			// The policy menu already shows the tier; announce it without adding a
+			// transcript row to a conversation nobody typed into.
+			ctx.ui.notify(`Permission mode: ${getStepPermissionPreset(state.preset)?.label ?? state.preset}`, "info", {
+				transient: true,
+			});
 		};
 
 		/**
@@ -228,6 +348,11 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
 		 * switch and keeps a bounded post-failure continuation for the final error.
 		 * The preference is restored when the user leaves Autopilot so a temporary
 		 * product mode change does not silently alter the user's Pi setting.
+		 *
+		 * The elapsed-time retry budget is not set here: it is configured
+		 * (`retry.maxElapsedMs`, ten minutes by default) and applies to every run in
+		 * every mode, so a long task keeps one run alive through an outage instead of
+		 * spending an Autopilot resume on a network blip.
 		 */
 		const syncNativeRetry = (
 			ctx: {
@@ -264,7 +389,10 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
 		};
 		const autoResume = new StepAutoResumeController({
 			isEnabled: () => permissions.getState().autoResume,
-			canResume: () => autoResumeAllowed,
+			canResume: () =>
+				autoResumeAllowed &&
+				autoResumeContext?.hasPendingUserDecision?.() !== true &&
+				autoResumeContext?.isTaskStopped?.() !== true,
 			resume: async (prompt) => {
 				autoResumeAllowed = false;
 				try {
@@ -301,16 +429,17 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
 			},
 		});
 
-		const repeatGuard = createRepeatToolCallGuard(pi, {
-			enabled: () => options.stepSettings?.()?.getStepSettings().repeatToolCallGuard ?? true,
+		const repeatGuard = new RepeatGuardCoordinator(pi, {
+			toolEnabled: () => options.stepSettings?.()?.getStepSettings().repeatToolCallGuard ?? true,
+			reasoningEnabled: () => options.stepSettings?.()?.getStepSettings().repeatReasoningGuard ?? true,
+			singleTurnEnabled: () => options.stepSettings?.()?.getStepSettings().repeatSingleTurnGuard ?? true,
+			telemetry: options.telemetry,
 		});
 
 		pi.on("session_start", (_event, ctx) => {
+			autoResumeContext = ctx;
 			const generation = ++permissionSessionGeneration;
 			fullAccessAcknowledged = false;
-			// A repeat is judged against output the model can still see; a new or
-			// switched session cannot see the previous one's.
-			repeatGuard.reset();
 			// The status line reports this session's background commands. Re-subscribe on every
 			// start because a replaced session gets a new id; the previous subscription is dropped in
 			// `session_shutdown`.
@@ -357,10 +486,12 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
 				state = permissions.getState();
 			}
 			publishStepPermissionStatus(ctx.ui, state);
+			options.onPermissionChange?.(state.preset, state.mode);
 		});
 
 		pi.on("session_shutdown", (event, ctx) => {
 			permissionSessionGeneration++;
+			autoResumeContext = undefined;
 			// Timers and UI callbacks are scoped to the old session. Cancel them before
 			// Pi tears down its extension runner, and restore the native retry setting
 			// if Step temporarily enabled it for auto-resume.
@@ -378,15 +509,16 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
 			} catch {
 				// UI already gone.
 			}
-			// Background commands belong to the session that started them, and they outlive
-			// everything except the session itself. `session_shutdown` fires for five reasons, and
-			// four of them do NOT end the session: `new`, `resume` and `fork` all replace the runtime
-			// while the old conversation stays on disk (and, in a multi-session host, on screen),
-			// and `reload` keeps the same session object. Killing on those would stop the dev server
-			// the user is watching the moment they open a new conversation or fork one.
+			// Background commands belong to the conversation, not to the runtime object that
+			// happens to be bound to it. They outlive every teardown reason except `quit`:
+			// `new`, `resume` and `fork` replace the runtime while the conversation stays on
+			// disk (and, in a multi-session host, on screen), `reload` keeps the same session
+			// object, and `reclaim` is a host dropping a live object it intends to reopen with
+			// the same id. Killing on any of those would stop the dev server the user is
+			// watching the moment they open a conversation, fork one, or sign in again.
 			//
-			// `quit` is the one reason that means gone: the host is exiting, or a session is being
-			// deleted. `process.exit` covers a host that never gets here.
+			// `quit` is the only reason that means gone: the session is being deleted, or the
+			// host is exiting. `process.exit` covers a host that never gets here.
 			if (event.reason === "quit") releaseSessionProcesses(ctx);
 			if (nativeRetryOverridden && nativeRetryPreference !== undefined && ctx.setAutoRetryEnabled) {
 				try {
@@ -403,7 +535,7 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
 		pi.on("tool_call", async (event, ctx) => {
 			// A call refused as a repeat is decided before plan mode and approval, so
 			// the user is never asked to approve work that will not run.
-			const repeatDecision = repeatGuard.decide(event.toolCallId);
+			const repeatDecision = await repeatGuard.decide(event.toolCallId, ctx);
 			if (repeatDecision) return repeatDecision;
 			if (
 				getThenRunCommand(event.toolName, event.input) !== undefined &&
@@ -421,6 +553,8 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
 			// forbids and only then report the block. Only enforce the boundary when
 			// the plan extension is mounted, so an embedder that mounts this
 			// extension alone cannot inherit a state it has no command to leave.
+			// A write to the plan file itself falls through to the normal
+			// permission policy below.
 			if (isPlanExtensionMounted(ctx.sessionManager)) {
 				const planDecision = planModeToolCallDecision({
 					manager: ctx.sessionManager,
@@ -428,9 +562,45 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
 					toolName: event.toolName,
 					input: event.input,
 				});
-				if (planDecision?.block) return planDecision.block;
+				if (planDecision?.block) {
+					// The tool never runs, so the lifecycle must not count it as executed.
+					lifecycle?.markToolBlocked(event.toolCallId);
+					return planDecision.block;
+				}
 			}
-			return await permissions.handleToolCall(event, ctx);
+			let approvalRisk: string | undefined;
+			try {
+				const result = await permissions.handleToolCall(event, ctx, (decision) => {
+					const risk = decision.hazardous ? "high" : decision.action === "allow" ? "low" : "normal";
+					// Observe the exact decision used by the controller, without running
+					// shell analysis or resolving mutable settings a second time.
+					lifecycle?.recordPermissionDecision({
+						toolName: event.toolName,
+						mode: decision.action,
+						risk,
+						hazardous: decision.hazardous,
+					});
+					if (decision.action === "confirm" && ctx.hasUI) approvalRisk = risk;
+				});
+				if (approvalRisk) {
+					lifecycle?.recordPermissionApproval({
+						toolName: event.toolName,
+						decision: result?.block ? "deny" : "allow",
+						risk: approvalRisk,
+					});
+				}
+				if (result?.block) lifecycle?.markToolBlocked(event.toolCallId);
+				return result;
+			} catch (error) {
+				if (approvalRisk) {
+					lifecycle?.recordPermissionApproval({
+						toolName: event.toolName,
+						decision: "error",
+						risk: approvalRisk,
+					});
+				}
+				throw error;
+			}
 		});
 
 		pi.on("before_agent_start", (event) => {
@@ -443,8 +613,22 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
 		pi.on("agent_end", (event) => {
 			autoResume.handleAgentEnd(event);
 		});
+		pi.on("task_stop", () => {
+			autoResumeAllowed = false;
+			autoResume.reset();
+			repeatGuard.reset();
+		});
 		pi.on("agent_settled", (_event, ctx) => {
-			autoResumeAllowed = ctx.isIdle() && !ctx.hasPendingMessages();
+			// Autopilot stays out of four situations, and the goal's own recovery owns
+			// the fifth: a run that is not idle, queued input, a pending decision the
+			// user must answer, an explicitly stopped task, and an active goal — which
+			// continues itself (`step-schedule.ts`) rather than being resumed here.
+			autoResumeAllowed =
+				ctx.isIdle() &&
+				!ctx.hasPendingMessages() &&
+				!ctx.hasPendingUserDecision?.() &&
+				ctx.isTaskStopped?.() !== true &&
+				!activeGoalOwnsRecovery(ctx);
 			autoResume.handleAgentSettled();
 		});
 
@@ -454,12 +638,11 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
 		pi.on("before_provider_headers", (event, ctx) => {
 			const model = ctx.model;
 			if (!model) return;
-			// x-step-client marks every request. The session id additionally rides
-			// every request to a Step first-party host (api.stepfun.com / .ai) as
-			// x-session-id, keyed by the request URL host regardless of provider id.
-			// The remaining workspace/goal/provider attribution is policy-gated
-			// (allowlist + highSensitivityFields), so it never egresses to a
-			// third-party endpoint.
+			// x-step-client is written by ModelRuntime for every model request. The session id rides
+			// every request to a Step first-party host (api.stepfun.com / .ai), keyed
+			// by the request URL host regardless of provider id. The remaining
+			// workspace/goal/provider attribution is policy-gated (allowlist +
+			// highSensitivityFields), so it never egresses to a third-party endpoint.
 			applyStepTraceHeaders(
 				event.headers,
 				{
@@ -473,7 +656,6 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
 					model: model.id,
 				},
 				{
-					clientType: process.env.STEP_CLIENT,
 					requestUrl: model.baseUrl,
 					allowedBaseUrls: options.traceHeaderPolicy?.allowedBaseUrls ?? [],
 					highSensitivityFields: options.traceHeaderPolicy?.highSensitivityFields,
@@ -608,10 +790,10 @@ function publishBackgroundCommandStatus(ctx: ExtensionContext): () => void {
 /**
  * Release the background process trees one session owns.
  *
- * Called from `session_shutdown` when `reason === "quit"`. That handler also fires for `new`,
- * `resume`, `fork` and `reload`, and those keep the trees running: the conversation that owns them
- * is still on disk — and, in a multi-session host, still on screen — so stopping its dev server
- * would look like a bug. Only a host that is exiting, or a session being deleted, ends the work.
+ * Called from `session_shutdown` only for `quit`. The other reasons keep the trees running: the
+ * conversation that owns them is still there — `new`/`resume`/`fork` replace the runtime, `reload`
+ * keeps the session object, and `reclaim` is a host dropping a live object it reopens with the same
+ * id. Only a session that is being deleted, or a host that is exiting, ends the work.
  *
  * Failure is reported, not thrown: a session that cannot stop one tree must still finish shutting
  * down, and the host-exit sweep is the backstop.

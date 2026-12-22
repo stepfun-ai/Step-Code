@@ -6,11 +6,11 @@ import { type Static, Type } from "typebox";
 import { readStoredCredential } from "../core/auth-storage.ts";
 import type { ExtensionContext, ToolDefinition } from "../core/extensions/types.ts";
 import { STEP_PROVIDER_ID } from "../features/step-provider/index.ts";
+import { resolveStepBusinessUrl } from "./business-environments.ts";
 import { readStepConfig, resolveStepConfigPath } from "./config-toml.ts";
 import { resolveStepAgentDir } from "./environment.ts";
 import { readStepLoginProfile } from "./login-flow.ts";
 import { invokeRemoteMcpTool, type RemoteMcpToolInvocation, type RemoteMcpToolResult } from "./mcp-client.ts";
-import type { StepLoginProfileId } from "./onboarding.ts";
 import { findAdapter } from "./search/adapters.ts";
 import { classifyFailure } from "./search/errors.ts";
 import { buildSearchChain } from "./search/routing.ts";
@@ -24,41 +24,16 @@ import {
 	type SearchHit,
 	type SearchOutcome,
 } from "./search/types.ts";
+import { applyStepClientHeader } from "./trace-headers.ts";
 
 export { invokeRemoteMcpTool } from "./mcp-client.ts";
 
 export const SEARCH_WEB_SERVER_NAME = "stepsearch";
 export const SEARCH_WEB_TOOL_NAME = "web_search";
-export const SEARCH_WEB_MAINLAND_URL = "https://api.stepfun.com/v1/mcp/web_search/mcp";
-export const SEARCH_WEB_OVERSEA_URL = "https://api.stepfun.ai/v1/mcp/web_search/mcp";
-export const SEARCH_WEB_PLAN_MAINLAND_URL = "https://api.stepfun.com/step_plan/v1/mcp/web_search/mcp";
-export const SEARCH_WEB_PLAN_OVERSEA_URL = "https://api.stepfun.ai/step_plan/v1/mcp/web_search/mcp";
-/**
- * Unrecognized login profiles fall back to the mainland platform endpoint.
- *
- * A profile is absent only when no login wrote one: an explicit `--api-key`, a
- * `STEPCODE_SEARCH_API_KEY` environment key, or a hand-written `auth.json`.
- * Those carry platform keys, because a Step Plan credential is only ever
- * obtained through `/login`, which always records a profile — and a plan login
- * from before profiles existed still resolves, through the legacy `"step"`
- * mapping in `readStepLoginProfile`. So the fallback is not a guess about an
- * unknown credential; it is the only kind of credential that can arrive here.
- */
-export const SEARCH_WEB_DEFAULT_URL = SEARCH_WEB_MAINLAND_URL;
-
-/**
- * One endpoint per login profile, mirroring the `baseUrl` split in
- * `./onboarding.ts`: the plan profiles bill the user's Step Plan quota through
- * `/step_plan/v1`, the platform profiles bill a pay-as-you-go API
- * account through `/v1`. Plan and platform must never share a row — sending a
- * plan credential to the platform endpoint silently charges the API account.
- */
-const SEARCH_WEB_PROFILE_URLS: Record<StepLoginProfileId, string> = {
-	step_plan: SEARCH_WEB_PLAN_MAINLAND_URL,
-	step_plan_oversea: SEARCH_WEB_PLAN_OVERSEA_URL,
-	platform_cn: SEARCH_WEB_MAINLAND_URL,
-	platform_oversea: SEARCH_WEB_OVERSEA_URL,
-};
+const searchUrlKeys = {
+	cn: { plan: "STEPCODE_SEARCH_WEB_CN_PLAN_URL", apikey: "STEPCODE_SEARCH_WEB_CN_APIKEY_URL" },
+	global: { plan: "STEPCODE_SEARCH_WEB_OVERSEA_PLAN_URL", apikey: "STEPCODE_SEARCH_WEB_OVERSEA_APIKEY_URL" },
+} as const;
 
 const SEARCH_WEB_RESULT_COUNT = 10;
 const MAX_SNIPPET_CHARS = 400;
@@ -88,6 +63,23 @@ export interface SearchWebToolOptions {
 	provider?: SearchChainMode;
 	/** Injected randomness for the free-provider order; kept testable. */
 	random?: () => number;
+	/**
+	 * Called on every execution; returned fields override the static url / apiKey. `null` means the host has
+	 * no Step route (no Step Plan sign-in): no Step credential is used at all, only the free providers. The plain
+	 * CLI does not pass it.
+	 */
+	route?: () => { readonly url?: string; readonly apiKey?: string } | null | undefined;
+}
+
+export type StepRouteRegion = "cn" | "global";
+export type StepRouteMode = "plan" | "apikey";
+
+export function stepSearchWebUrl(
+	region: StepRouteRegion,
+	mode: StepRouteMode,
+	env: Record<string, string | undefined> = process.env,
+): string {
+	return resolveStepBusinessUrl(searchUrlKeys[region][mode], env);
 }
 
 export type SearchWebInvocation = RemoteMcpToolInvocation & {
@@ -114,7 +106,10 @@ export function resolveSearchWebServerUrl(
 	env: Record<string, string | undefined> = process.env,
 	profile?: string,
 ): string {
-	const profileDefault = resolveProfileSearchWebUrl(profile);
+	// Without a known login profile, an explicit or hand-written key uses the domestic Platform API.
+	const region = profile === "step_plan_oversea" || profile === "platform_oversea" ? "global" : "cn";
+	const mode = profile === "step_plan" || profile === "step_plan_oversea" ? "plan" : "apikey";
+	const profileDefault = stepSearchWebUrl(region, mode, env);
 	const value =
 		normalizeOptionalText(configured) ?? normalizeOptionalText(env.STEPCODE_SEARCH_WEB_MCP_URL) ?? profileDefault;
 
@@ -131,13 +126,6 @@ export function resolveSearchWebServerUrl(
 	// hardcoded `/v1` path here would send a plan login's searches to the
 	// platform account whenever someone redirected the host alone.
 	return `${parsed.origin}${new URL(profileDefault).pathname}`;
-}
-
-function resolveProfileSearchWebUrl(profile: string | undefined): string {
-	if (profile && Object.hasOwn(SEARCH_WEB_PROFILE_URLS, profile)) {
-		return SEARCH_WEB_PROFILE_URLS[profile as StepLoginProfileId];
-	}
-	return SEARCH_WEB_DEFAULT_URL;
 }
 
 /** Resolve search credentials without ever returning a placeholder value. */
@@ -226,8 +214,12 @@ export function createSearchWebTool(
 			// than the session that never used search.
 			const mode = resolveSearchChainMode(options, env);
 			const authPath = resolveSearchWebAuthPath(options, env);
-			const apiKey = resolveSearchWebApiKey(options);
-			const stepEndpoint = resolveSearchWebServerUrl(options.url, env, readStepLoginProfile(authPath));
+			const route = options.route?.();
+			const apiKey =
+				route === null
+					? undefined
+					: resolveSearchWebApiKey(route?.apiKey ? { ...options, apiKey: route.apiKey } : options);
+			const stepEndpoint = resolveSearchWebServerUrl(route?.url ?? options.url, env, readStepLoginProfile(authPath));
 
 			const chain = buildSearchChain({
 				mode,
@@ -292,13 +284,16 @@ async function invokeStepFun(input: {
 	signal?: AbortSignal;
 }): Promise<SearchAttempt> {
 	const { invokeTool, apiKey, candidate, query, timeoutMs, signal } = input;
+	const headers = { Authorization: `Bearer ${apiKey}` };
+	// Search is not a model request, so ModelRuntime does not mark it.
+	applyStepClientHeader(headers);
 	try {
 		const result = await invokeTool({
 			serverName: SEARCH_WEB_SERVER_NAME,
 			serverUrl: candidate.endpoint,
 			toolName: SEARCH_WEB_TOOL_NAME,
 			arguments: { query, n: SEARCH_WEB_RESULT_COUNT },
-			headers: { Authorization: `Bearer ${apiKey}` },
+			headers,
 			timeoutMs,
 			...(signal ? { signal } : {}),
 		});

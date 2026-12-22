@@ -7,11 +7,16 @@ import process from "node:process";
 import { childEnvironment } from "@step-harness/agent-core";
 import lockfile from "proper-lockfile";
 import type { ExtensionUIContext } from "../core/extensions/types.ts";
-import { spawnProcess, waitForChildProcess } from "../utils/child-process.ts";
+import { resolveArchiveExtraction } from "../utils/archive.ts";
+import { spawnProcess, waitForChildProcess, windowsPowerShellEnvironment } from "../utils/child-process.ts";
 import { STEPCODE_VERSION, type StepCodeVersion } from "./version.ts";
 
 /** Public release bucket used by the Step installer when no override is set. */
 export const DEFAULT_STEP_RELEASE_BASE_URL = "https://static-openapi.stepfun.com/stepcode";
+
+/** npm package that installs the same Step binary through a platform optional dependency. */
+export const STEP_NPM_PACKAGE = "@stepfun/stepcode";
+const NPM_PLATFORM_PACKAGE_PATH = /[\\/]node_modules[\\/]@stepfun[\\/]stepcode-[^\\/]+[\\/]/u;
 
 const UPDATE_CHECK_TIMEOUT_MS = 1_500;
 const UPDATE_INSTALL_TIMEOUT_MS = 120_000;
@@ -49,6 +54,11 @@ export interface StepUpdateCommandInput {
 export async function runStepUpdateCommand(input: StepUpdateCommandInput = {}): Promise<number> {
 	const env = childEnvironment(input.env ?? process.env);
 	const executablePath = await resolveUpdateExecutablePath(input.executablePath, env);
+	if (isNpmManagedStepInstall(executablePath ?? input.executablePath, env)) {
+		process.stderr.write("This Step installation is managed by npm. Update it with:\n");
+		process.stderr.write(`  ${formatStepNpmUpdateCommand(input.version)}\n`);
+		return 1;
+	}
 	if (!executablePath) {
 		process.stderr.write("This installation is not a standalone Step binary and cannot self-update.\n");
 		process.stderr.write("Re-run the Step installer or update the package/source that provides this command.\n");
@@ -109,7 +119,8 @@ export async function runStepUpdateCommand(input: StepUpdateCommandInput = {}): 
 	let tempRoot: string | undefined;
 	try {
 		tempRoot = await mkdtemp(path.join(os.tmpdir(), "stepcode-update-"));
-		const archivePath = path.join(tempRoot, artifact.fileName);
+		const archiveFileName = artifact.fileName.toLowerCase().endsWith(".zip") ? "release.zip" : "release.tar.gz";
+		const archivePath = path.join(tempRoot, archiveFileName);
 		const archiveResponse = await fetchWithTimeout(artifact.url, input.fetchImpl ?? fetch);
 		if (!archiveResponse.ok) throw new Error(`archive download failed (HTTP ${archiveResponse.status})`);
 		await writeFile(archivePath, Buffer.from(await archiveResponse.arrayBuffer()));
@@ -119,7 +130,10 @@ export async function runStepUpdateCommand(input: StepUpdateCommandInput = {}): 
 		if (actualChecksum !== artifact.checksum) throw new Error("archive checksum verification failed");
 		const extractDir = path.join(tempRoot, "extract");
 		await mkdir(extractDir);
-		const extractCode = await extractArchive(archivePath, extractDir);
+		const extractor = resolveArchiveExtraction(archivePath, extractDir, { env });
+		const extractCode = await waitForChildProcess(
+			spawnProcess(extractor.command, extractor.args, { cwd: extractor.cwd, env, stdio: "inherit" }),
+		);
 		if (extractCode !== 0) throw new Error("could not extract the release archive");
 		const binaryName = process.platform === "win32" ? "step.exe" : "step";
 		const archiveRoot = await findArchiveRoot(extractDir, binaryName);
@@ -165,6 +179,7 @@ export type StepUpdateOutcome =
 	| "up-to-date"
 	| "skipped-version"
 	| "skipped"
+	| "npm-managed"
 	| "deferred"
 	| "restarted"
 	| "update-failed";
@@ -298,6 +313,16 @@ export async function maybeUpdateStep(input: StepUpdateInput): Promise<StepUpdat
 	const skippedVersion = await readStepSkippedUpdateVersion(input.storageRootDir);
 	if (skippedVersion === latestVersion) return "skipped-version";
 
+	// Replacing files inside node_modules would desynchronize npm's view of the
+	// install, so npm-managed copies only point at the npm upgrade command.
+	if (isNpmManagedStepInstall(executablePath, env)) {
+		input.ui?.notify(
+			`Step ${latestVersion} is available (current ${currentVersion}). Update with: ${formatStepNpmUpdateCommand()}`,
+			"info",
+		);
+		return "npm-managed";
+	}
+
 	const installDir = path.dirname(executablePath);
 	const choice = await chooseStepUpdate(input, currentVersion, latestVersion, installDir);
 	if (choice === "skip") return "skipped";
@@ -386,6 +411,24 @@ export function resolveStepExecutablePath(env: NodeJS.ProcessEnv = process.env):
 	return undefined;
 }
 
+/**
+ * True when Step runs from an npm platform package. The npm launcher sets
+ * STEPCODE_INSTALL_METHOD=npm; the path check covers direct invocations of the
+ * vendored binary.
+ */
+export function isNpmManagedStepInstall(
+	executablePath: string | undefined,
+	env: NodeJS.ProcessEnv = process.env,
+): boolean {
+	if (env.STEPCODE_INSTALL_METHOD?.trim().toLowerCase() === "npm") return true;
+	return executablePath !== undefined && NPM_PLATFORM_PACKAGE_PATH.test(executablePath);
+}
+
+function formatStepNpmUpdateCommand(version?: string): string {
+	const target = version ? normalizeStepStableVersion(version) : null;
+	return `npm install -g ${STEP_NPM_PACKAGE}@${target ?? "latest"}`;
+}
+
 function resolveStepAgentDirForUpdate(env: NodeJS.ProcessEnv): string | undefined {
 	return env.STEP_CODING_AGENT_DIR?.trim();
 }
@@ -398,7 +441,7 @@ export function resolveStepUpdateInstallerSpec(platform: NodeJS.Platform = proce
 	if (platform === "win32") {
 		return {
 			scriptName: "install.ps1",
-			command: "powershell",
+			command: "powershell.exe",
 			buildArgs: (scriptPath, installDir) => [
 				"-NoProfile",
 				"-ExecutionPolicy",
@@ -431,11 +474,18 @@ export async function installLatestStepRelease(input: StepUpdateInstallInput): P
 		if (!response.ok)
 			return { ok: false, message: `failed to download ${installer.scriptName} (${response.status})` };
 		await writeFile(scriptPath, await response.text(), { encoding: "utf8", mode: 0o755 });
+		const installerEnv = process.platform === "win32" ? windowsPowerShellEnvironment() : childEnvironment();
 		const { code, output } = await runCommand(installer.command, installer.buildArgs(scriptPath, input.installDir), {
-			...childEnvironment(),
+			...installerEnv,
 			STEP_RELEASE_BASE_URL: input.releaseBaseUrl,
 			STEP_VERSION: "latest",
 			STEP_INSTALL_DIR: input.installDir,
+			// An update replaces files in the directory the running binary already
+			// lives in, which is not necessarily the user's install directory: a
+			// build or test checkout that updates would otherwise append its own
+			// path to the persistent user PATH, where it stays after the checkout is
+			// gone. PATH registration belongs to a user's first install.
+			STEP_NO_MODIFY_PATH: "1",
 			...(input.agentDir ? { STEP_CODING_AGENT_DIR: input.agentDir } : {}),
 		});
 		if (code !== 0) return { ok: false, message: formatInstallerFailure(installer.scriptName, code, output) };
@@ -521,23 +571,6 @@ function resolveReleaseArtifact(
 	} catch {
 		return null;
 	}
-}
-
-async function extractArchive(archivePath: string, extractDir: string): Promise<number | null> {
-	if (archivePath.endsWith(".zip")) {
-		return waitForChildProcess(
-			spawnProcess(
-				"powershell",
-				[
-					"-NoProfile",
-					"-Command",
-					`Expand-Archive -LiteralPath '${archivePath.replaceAll("'", "''")}' -DestinationPath '${extractDir.replaceAll("'", "''")}' -Force`,
-				],
-				{ stdio: "inherit" },
-			),
-		);
-	}
-	return waitForChildProcess(spawnProcess("tar", ["-xzf", archivePath, "-C", extractDir], { stdio: "inherit" }));
 }
 
 /**

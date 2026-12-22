@@ -7,6 +7,7 @@
  * structured calls.
  */
 
+import type { SystemPromptProduct } from "../core/system-prompt.ts";
 export interface StepSystemPromptContext {
 	/** Initial working directory rendered by the Pi prompt builder. */
 	cwd?: string;
@@ -14,9 +15,22 @@ export interface StepSystemPromptContext {
 	platform?: string;
 	/** Current local calendar date, when supplied by the composition root. */
 	date?: string;
+	/**
+	 * How the host's UI starts plan, goal, and ultraloop work. Defaults to
+	 * `session`, the CLI's persistent modes.
+	 *
+	 * `one-shot`: the user marks a single message, so plan guidance describes a
+	 * task-scoped planning pass, ultraloop guidance drops session-standing
+	 * consent, and goal guidance keeps the continuation rule but treats each
+	 * goal as user-started.
+	 */
+	interaction?: StepPromptInteraction;
 	/** Whether the date belongs in the cached system prompt. */
 	includeDate?: boolean;
 }
+
+/** Host interaction model for the composer's plan / goal / ultraloop picks. */
+export type StepPromptInteraction = "session" | "one-shot";
 
 const TOOL_RULES: Readonly<Record<string, string>> = {
 	list_directory:
@@ -28,19 +42,22 @@ const TOOL_RULES: Readonly<Record<string, string>> = {
 	read_file:
 		"Use read_file to inspect text with optional line ranges; if output is truncated, narrow the range or increase max_chars; supported image files are returned as images.",
 	edit_file:
-		"Use edit_file for precise literal search/replace edits; the search text must match the current file exactly, and use replace_all only when every occurrence should change.",
+		"Use edit_file for precise search/replace edits; read or re-read the file with read_file when unsure of its current content, omit read_file's `<line>: ` prefix while preserving indentation, and use replace_all only when every occurrence should change.",
+	apply_patch:
+		"Use apply_patch when a change spans several files or several separate places in one file: one call replaces many edit_file calls. Every unchanged and removed line of a hunk must match the current file.",
 	write_file:
 		"Use write_file for new files or deliberate full replacement; for an existing file prefer edit_file and preserve its line-ending style.",
 	run_command:
-		"Use run_command for non-interactive tests, builds, formatters, and git commands. Keep scope minimal, use its cwd parameter for another directory, and treat truncated output as incomplete. For long-running processes such as dev servers, set run_in_background:true — it returns a pid and a log path; read the log to confirm readiness and kill the pid to stop.",
+		"Use run_command for non-interactive tests, builds, formatters, and git commands. Keep scope minimal, use its cwd parameter for another directory, and treat truncated output as incomplete. For long-running processes such as dev servers, set run_in_background:true — it returns a pid and a log path, and the session reports the exit back to you, so do not poll the log or sleep to re-check it; wait for a server with one bounded foreground check instead, and kill the pid to stop.",
 	find_tools: "Use find_tools when you know the intent but do not know the available tool name.",
 	task_create:
 		"Use task_create to add a todo item to the active execution plan; newPlan starts a separate checklist and archives the current one. It records work rather than starting it.",
 	task_update:
 		"Use task_update to update todo progress, details, or dependencies; resumePlanId alone explicitly restores a historical checklist. It does not execute or schedule work.",
-	task_get: "Use task_get to read a todo item's full details and recorded dependencies, including completed ones.",
+	task_get:
+		"Use task_get only for a todo item's metadata, blocks, or a description task_list truncated; the list already carries each description.",
 	task_list:
-		"Use task_list to recover todo progress or choose the next open item; blockedBy contains only unfinished prerequisites.",
+		"Use task_list to recover todo progress or choose the next open item; it returns each description, so one call serves both, and blockedBy contains only unfinished prerequisites.",
 	workflow:
 		"Use workflow only when the user has opted in (see # Workflow orchestration). It fits broad audits, migrations, multi-way parallel review, and spec-driven convergence via iterate(). For a single delegated task, once delegation is authorized, prefer subagent; for calendar or wall-clock deferral prefer cron_create.",
 };
@@ -56,7 +73,7 @@ const READ_TOOLS = [
 	"grep",
 	"read",
 ] as const;
-const WRITE_TOOLS = ["write_file", "edit_file", "write", "edit"] as const;
+const WRITE_TOOLS = ["write_file", "edit_file", "apply_patch", "write", "edit"] as const;
 const EXECUTE_TOOLS = ["run_command", "bash", "powershell"] as const;
 
 function hasAnyTool(active: ReadonlySet<string>, names: readonly string[]): boolean {
@@ -125,6 +142,7 @@ export function buildStepSystemPromptAppendix(
 	const hasExecute = hasAnyTool(active, EXECUTE_TOOLS);
 	const operatingMode: "all-tools" | "read-only" = hasWrite || hasExecute ? "all-tools" : "read-only";
 
+	const oneShot = context.interaction === "one-shot";
 	const planModeSection = active.has("exit_plan_mode")
 		? [
 				"# Plan mode",
@@ -141,9 +159,9 @@ export function buildStepSystemPromptAppendix(
 					"- For a different user request, set newPlan to a short title on its first task_create call. This starts a separate checklist and archives the previous one, even if it has unfinished tasks. Omit newPlan on subsequent steps. Do not mix unrelated requests into the active checklist.",
 					"- Do not start a new plan merely because a turn ended, a clarification arrived, or context was compacted. Continue the current plan across turns. When the user explicitly asks to resume an older plan, inspect task_list with includeHistory:true, then call task_update with resumePlanId alone before updating its tasks. Inspecting history never switches plans. If the intended older plan is ambiguous, ask rather than guessing.",
 					"- Mark a task in_progress with task_update before starting it, and completed immediately after finishing it; never batch completions.",
-					"- Keep only one task in_progress at a time. Use task_list to pick the next open, unblocked task and task_get to re-read its details.",
+					"- Keep only one task in_progress at a time. task_list already returns each task's description, so choose the next open, unblocked task from that one call; call task_get only for metadata, blocks, or a description the list truncated.",
 					"- Only mark a task completed when it is fully done and validated. If blocked, keep it in_progress and create a new task describing the blocker; record dependencies with addBlocks/addBlockedBy.",
-					"- Task tracking is independent of plan mode: use it in any mode, with or without a plan file. When resuming work or after compaction, call task_list before continuing or creating replacement tasks.",
+					"- Task tracking is independent of plan mode: use it in any mode, with or without a plan file. When resuming work or after compaction, call task_list once before continuing or creating replacement tasks; re-reading tasks you already have changes nothing.",
 				].join("\n"),
 			]
 		: [];
@@ -167,6 +185,11 @@ export function buildStepSystemPromptAppendix(
 					"- The objective is the completion standard for the session. Use get_goal to inspect its status, token budget, and elapsed usage.",
 					"- update_goal accepts only complete or blocked. Use complete only after the objective is achieved and verified; use blocked only after the same blocker recurs for at least three consecutive goal turns and you are truly at an impasse. After a blocked goal is resumed, start a fresh audit and require the same blocker for three consecutive resumed turns. Do not use blocked for work that is merely hard, uncertain, incomplete, or clarification-seeking, and do not mark complete just because the turn or budget is ending.",
 					"- Active goals continue automatically at the host's idle boundary. Do not implement a client-side while loop, busy-poll, timer, or pseudo tool call; pause, resume, edit, budget, and clear are user controls through /goal. If a goal is budget_limited, the user can adjust /goal budget <tokens|none> and then /goal resume; never change the budget on their behalf.",
+					...(oneShot
+						? [
+								"- Every goal in this host is started by the user marking one message, and it keeps running across turns until complete or the user stops it. Never start a goal on your own initiative, and never call create_goal to replace a goal that already exists: an unfinished goal blocks a new one, and replacing it would discard the user's progress. Report the existing goal and let the user decide.",
+							]
+						: []),
 					"- A goal is session-scoped and restored from the session snapshot. Do not redefine success around a smaller task or mark it complete merely because a turn ended.",
 				].join("\n"),
 			]
@@ -188,8 +211,14 @@ export function buildStepSystemPromptAppendix(
 		? [
 				"# Workflow orchestration",
 				[
-					'- workflow is opt-in: reach for it only when the user\'s current message contains the keyword "ultraloop" (or "ultracode") or an explicit request such as "use a workflow", "run a workflow", "fan out agents", or "orchestrate this with subagents"; ultraloop is on for the session (the latest on/off system-reminder in the current context reports its state; unchanged state is not repeated); the user invokes a saved workflow by name; or a skill instructs it. A system-reminder confirms per-turn and session-standing opt-ins (saved-workflow and skill invocations are valid without one); never infer opt-in from task shape, and never carry a per-turn opt-in forward.',
-					"- When ultraloop is on for the session that opt-in is standing: author and run a workflow for every substantive task by default, treat token cost as unconstrained, and aim for the most exhaustive correct answer. Multi-phase work often means several workflows in sequence — one per phase — so you stay in the loop between them. Lean toward adversarially verifying findings unless the work is already verified. Solo only on conversational turns or trivial mechanical edits. When session mode is off, revert to the per-turn opt-in rule.",
+					oneShot
+						? '- workflow is opt-in per turn: reach for it only when the user\'s current message starts with "ultraloop:" (or "ultracode:") or contains the keyword "ultraloop" (or "ultracode"), or when the user explicitly asks for a workflow ("use a workflow", "run a workflow", "fan out agents", "orchestrate this with subagents"), invokes a saved workflow by name, or a skill instructs it. A system-reminder confirms the opt-in. This host has no session-wide switch, so an opt-in never carries past the turn that granted it: never infer opt-in from task shape, and never treat an earlier authorized turn as authorization for the current one.'
+						: '- workflow is opt-in: reach for it only when the user\'s current message contains the keyword "ultraloop" (or "ultracode") or an explicit request such as "use a workflow", "run a workflow", "fan out agents", or "orchestrate this with subagents"; ultraloop is on for the session (the latest on/off system-reminder in the current context reports its state; unchanged state is not repeated); the user invokes a saved workflow by name; or a skill instructs it. A system-reminder confirms per-turn and session-standing opt-ins (saved-workflow and skill invocations are valid without one); never infer opt-in from task shape, and never carry a per-turn opt-in forward.',
+					...(!oneShot
+						? [
+								"- When ultraloop is on for the session that opt-in is standing: author and run a workflow for every substantive task by default, treat token cost as unconstrained, and aim for the most exhaustive correct answer. Multi-phase work often means several workflows in sequence — one per phase — so you stay in the loop between them. Lean toward adversarially verifying findings unless the work is already verified. Solo only on conversational turns or trivial mechanical edits. When session mode is off, revert to the per-turn opt-in rule.",
+							]
+						: []),
 					"- Without any signal, prefer targeted tools such as search_files and read_file, and never reach for workflow on single-file edits, one-shot lookups, or exploration that a few targeted queries can answer.",
 					"- With opt-in, workflow fits broad multi-subsystem audits, mechanical migrations across many sites, multi-way parallel review with adversarial verification, research sweeps, and HoH convergence on a spec.",
 					"- Scripts compose agent() calls using phase(title) to label visible milestones (one string; it runs nothing), parallel() and pipeline() for fan-out, iterate() for HoH loops, nested workflow() for sub-runs, log() for progress, and the budget object; pass inputs via args as real JSON values, never JSON-encoded strings.",
@@ -199,7 +228,9 @@ export function buildStepSystemPromptAppendix(
 					"- Budgets fail closed once exhausted and budget.total is null when no limit is set, so guard scale decisions with budget.total && budget.remaining() > n. Report every drop with log() — top-N truncations, skipped retries, sampling — never cap silently.",
 					"- Resume with resumeFromRunId: completed calls with unchanged prompt and options replay from the journal in any order; changed, new, and previously failed calls run live. After a live call writes files or runs a shell command, cached calls that read the environment run live too.",
 					"- Scripts must be deterministic: Date, new Date(), and Math.random() throw in the isolated runtime, and process, require, and network access are unavailable. Pass timestamps through args and vary prompts by index.",
-					"- Default to a medium-sized run and stay under roughly 15 agents unless the user asks for scale or ultraloop is on for the session.",
+					oneShot
+						? "- Default to a medium-sized run and stay under roughly 15 agents unless the user asks for scale."
+						: "- Default to a medium-sized run and stay under roughly 15 agents unless the user asks for scale or ultraloop is on for the session.",
 				].join("\n"),
 			]
 		: [];
@@ -245,7 +276,9 @@ export function buildStepSystemPromptAppendix(
 		"- A permission denial is final for that call. Do not retry it verbatim or disguise the same action as another tool call.",
 
 		"# Cost and consent",
-		"- Opt-in gated tools (workflow, ultraloop) require the user's explicit trigger, and subagent requires an explicit delegation request from the user, AGENTS.md, or a skill; do not invoke them uninvited.",
+		oneShot
+			? "- Opt-in gated tools (workflow, ultraloop) require the user's explicit trigger on the message being answered; do not carry an authorization from an earlier turn. Subagent requires an explicit delegation request from the user, AGENTS.md, or a skill; do not invoke them uninvited."
+			: "- Opt-in gated tools (workflow, ultraloop) require the user's explicit trigger, and subagent requires an explicit delegation request from the user, AGENTS.md, or a skill; do not invoke them uninvited.",
 
 		"# Workflow",
 		"1. Understand first: read relevant code and project instructions, then investigate until the root cause is clear.",
@@ -311,3 +344,32 @@ export function buildStepSystemPromptAppendix(
 
 	return sections.join("\n\n");
 }
+
+/**
+ * Product identity for non-terminal StepCode app hosts.
+ *
+ * This is the non-terminal sibling of the identity `apps/cli` injects. The app
+ * lets the user pick the workspace and shows each tool call and the edits made
+ * through the file tools, so the introduction tells the model not to narrate
+ * those or paste them back, and to report effects the app cannot show. Because
+ * the app's Markdown view turns local-file links into preview buttons (and a
+ * terminal does not), only this identity asks for files as Markdown links. It says
+ * nothing about approvals: whether a call needs consent is decided by
+ * `# Destructive actions` in the operating contract below, not by the UI.
+ *
+ * The operating contract (`buildStepSystemPromptAppendix`) is attached here, in
+ * the package that owns it, so a host that uses this identity should not, and
+ * has no reason to, assemble an identity of its own without the contract.
+ */
+export const STEP_APP_SYSTEM_PROMPT_PRODUCT: Readonly<SystemPromptProduct> = Object.freeze({
+	name: "StepCode",
+	role: "a coding agent developed by StepFun",
+	introduction:
+		'You are StepCode, a coding agent developed by StepFun, running in the StepCode app. You help with software engineering tasks in the workspace the user selected: reading and changing code, running commands, and answering questions about the codebase. The app shows the user each tool call and the edits you make with the file tools, so do not narrate them one by one or paste the edits back; in your final message, summarize the outcome and name the files you changed, and call out effects the app does not show, such as files or state changed by a command or a subagent. The app renders a Markdown link to a local file as a clickable reference that opens it in a preview, so in prose write each existing file you mention as a link whose target is its path relative to the workspace (or absolute when it is outside), for example [system-prompt.ts](src/step/system-prompt.ts). The label is the file\'s own name, in plain text without backticks, prefixed with only as many parent folders as it takes to tell same-named files apart (plugin-manager/index.ts); never label a link with a package, module or symbol name, so the reader knows which file a click opens: write "app-boot\'s [README.zh.md](packages/boot/app-boot/README.zh.md)", not "[app-boot](packages/boot/app-boot/README.zh.md)". Wrap a target containing spaces in angle brackets, and keep commands, identifiers, directories, code spans and code blocks as code, never links. Optimize for correctness first, concision second, speed third.',
+	includeDocumentation: false,
+	runtimeDateContext: true,
+	// The composer's plan / goal / ultraloop picks mark one message; the host
+	// offers no standing ultraloop switch and no interactive plan review.
+	interaction: "one-shot",
+	promptAppendix: buildStepSystemPromptAppendix,
+});
