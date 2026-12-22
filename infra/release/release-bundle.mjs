@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-/** Build and optionally publish the versioned StepCode binary bundle. */
+/** Build the local versioned StepCode binary bundle. */
 
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
@@ -81,7 +81,7 @@ async function main() {
 		process.stdout.write("Usage: node infra/release/release-bundle.mjs --version <vX.Y.Z> --base-url <url> [--dry-run]\n");
 		return;
 	}
-	const version = normalizeReleaseVersion(args.get("version") ?? process.env.CI_COMMIT_TAG ?? process.env.RELEASE_BUNDLE_VERSION);
+	const version = normalizeReleaseVersion(args.get("version") ?? process.env.RELEASE_BUNDLE_VERSION);
 	const baseUrl = String(args.get("base-url") ?? process.env.STEP_RELEASE_BASE_URL ?? "https://release.example.test/stepcode").replace(/\/+$/u, "");
 	const dryRun = args.has("dry-run");
 	const releaseDir = path.join(repoRoot, "dist", "release");
@@ -98,7 +98,7 @@ async function main() {
 			env: {
 				STEPCODE_BUILD_VERSION: version,
 				STEPCODE_BUILD_CHANNEL: "release",
-				STEPCODE_BUILD_COMMIT: process.env.CI_COMMIT_SHORT_SHA ?? "",
+				STEPCODE_BUILD_COMMIT: process.env.STEPCODE_BUILD_COMMIT ?? "",
 			},
 		});
 		const versionDir = path.join(releaseDir, version);
