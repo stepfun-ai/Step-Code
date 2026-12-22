@@ -19,8 +19,8 @@ import { isPathContained } from "./path-containment.ts";
 
 /**
  * Line marker in a permission reason listing out-of-workspace write targets:
- * `Outside the workspace: /abs/a, /abs/b`. Hosts parse it (the Web approval
- * card shows a badge), so its wording is a contract.
+ * `Outside the workspace: /abs/a, /abs/b`. Hosts parse it, so its wording is a
+ * contract.
  */
 export const OUTSIDE_WORKSPACE_REASON_PREFIX = "Outside the workspace: ";
 
