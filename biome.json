@@ -26,6 +26,10 @@
 	"files": {
 		"includes": [
 			"apps/*/src/**/*.ts",
+			"apps/*/scripts/lib/**/*.ts",
+			"apps/*/client/**/*.ts",
+			"apps/*/client/**/*.tsx",
+			"apps/*/vite.config.ts",
 			"packages/*/src/**/*.ts",
 			"packages/*/test/**/*.ts",
 			"packages/coding-agent/examples/**/*.ts",
@@ -36,6 +40,7 @@
 			"!packages/mom/data/**/*",
 			"!!**/node_modules",
 			"!!**/.worktrees",
+			"!!**/.artifacts",
 			"!!.claude/worktrees"
 		]
 	}
