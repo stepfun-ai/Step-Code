@@ -109,8 +109,11 @@ describe("platform commands", () => {
 	it("uses notify-send on Linux", () => {
 		expect(buildNotificationCommand("linux", notification)).toEqual({
 			command: "notify-send",
-			args: [notification.title, notification.body],
+			// `--` keeps a session name that starts with `-` from parsing as an option.
+			args: ["--", notification.title, notification.body],
 		});
+		const dashed = buildNotificationCommand("linux", { title: "-u critical", body: "Ready for input" });
+		expect(dashed?.args).toEqual(["--", "-u critical", "Ready for input"]);
 	});
 
 	it("has no channel on a platform without one", () => {

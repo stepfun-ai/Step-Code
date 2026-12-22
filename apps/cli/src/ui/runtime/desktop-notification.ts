@@ -159,7 +159,9 @@ export function buildNotificationCommand(
 		};
 	}
 	if (platform === "linux") {
-		return { command: "notify-send", args: [notification.title, notification.body] };
+		// `--` ends option parsing: the title is a session name, so a leading `-`
+		// would otherwise be read as a notify-send flag.
+		return { command: "notify-send", args: ["--", notification.title, notification.body] };
 	}
 	return undefined;
 }
