@@ -1191,7 +1191,7 @@
 		},
 		"repeatReasoningGuard": {
 			"type": "boolean",
-			"description": "Notice an unchanged exact exposed-thinking fingerprint across turns, then ask before stopping in an interactive session (default true)."
+			"description": "Notice an unchanged exact exposed-thinking fingerprint across turns, then ask before stopping in an interactive session (default false)."
 		},
 		"repeatSingleTurnGuard": {
 			"type": "boolean",
@@ -1563,7 +1563,7 @@
 				},
 				"repeat_reasoning_guard": {
 					"type": "boolean",
-					"description": "Notice an unchanged exact exposed-thinking fingerprint across turns, then ask before stopping in an interactive session (default true)."
+					"description": "Notice an unchanged exact exposed-thinking fingerprint across turns, then ask before stopping in an interactive session (default false)."
 				},
 				"repeat_single_turn_guard": {
 					"type": "boolean",

@@ -205,8 +205,9 @@ plus the working directory's folder name.
 
 ### Repeat guards
 
-Repeat Guard v2 has three independent detectors. All default to `true`; disabling
-one does not disable the other two.
+Repeat Guard v2 has three independent detectors. Cross-turn tool calls and
+single-response detection default to `true`; cross-turn reasoning defaults to
+`false`. Disabling one does not disable the other two.
 
 | Guard | TOML | StepCode JSON | Detection |
 | --- | --- | --- | --- |
@@ -217,12 +218,14 @@ one does not disable the other two.
 ```toml
 [tools]
 repeat_call_guard = true
-repeat_reasoning_guard = true
+repeat_reasoning_guard = false # default; set true to enable cross-turn reasoning detection
 repeat_single_turn_guard = true
 ```
 
 For example, `repeat_call_guard = false` disables only the cross-turn tool-call
-detector. Cross-turn reasoning and single-response detection remain enabled.
+detector. Cross-turn reasoning is already disabled by default (set
+`repeat_reasoning_guard = true` to enable it), and single-response detection
+remains enabled.
 The flat root keys `repeatToolCallGuard`, `repeatReasoningGuard`, and
 `repeatSingleTurnGuard` are accepted as aliases for the three TOML settings.
 Settings are read on every turn, so a config reload takes effect without a

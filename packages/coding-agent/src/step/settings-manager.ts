@@ -57,7 +57,7 @@ export interface StepSettings {
 	repeatToolCallGuard?: boolean;
 	/**
 	 * `[tools] repeat_reasoning_guard`: notice an unchanged exposed-thinking
-	 * fingerprint across turns. Defaults to enabled.
+	 * fingerprint across turns. Defaults to disabled.
 	 */
 	repeatReasoningGuard?: boolean;
 	/**

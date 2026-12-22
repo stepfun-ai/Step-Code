@@ -431,7 +431,7 @@ export function createStepExtension(options: StepExtensionOptions = {}): Extensi
 
 		const repeatGuard = new RepeatGuardCoordinator(pi, {
 			toolEnabled: () => options.stepSettings?.()?.getStepSettings().repeatToolCallGuard ?? true,
-			reasoningEnabled: () => options.stepSettings?.()?.getStepSettings().repeatReasoningGuard ?? true,
+			reasoningEnabled: () => options.stepSettings?.()?.getStepSettings().repeatReasoningGuard ?? false,
 			singleTurnEnabled: () => options.stepSettings?.()?.getStepSettings().repeatSingleTurnGuard ?? true,
 			telemetry: options.telemetry,
 		});

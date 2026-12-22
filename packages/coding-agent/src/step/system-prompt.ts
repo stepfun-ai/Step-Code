@@ -170,7 +170,7 @@ export function buildStepSystemPromptAppendix(
 		? [
 				"# Coordination primitives",
 				[
-					"- Default to direct tools. Every other primitive needs explicit authorization: subagent when the user, applicable AGENTS.md, or a skill asks for subagents, delegation, or parallel agent work; workflow through the ultraloop opt-in; cron_create and create_goal through an explicit request.",
+					"- Default to direct tools. Every other primitive needs explicit authorization: subagent when the user, applicable AGENTS.md, or a skill asks for subagents, delegation, or parallel agent work, or when the task clearly matches a configured custom subagent's description; workflow through the ultraloop opt-in; cron_create and create_goal through an explicit request.",
 					"- Once authorized: a scoped or parallel delegated task → subagent; broad fan-out with a journal and budgets → workflow; calendar recurrence or restart survival → cron_create; an explicit multi-turn objective → create_goal.",
 					"- Do not stack primitives to look busy. Each primitive's own tool description or section explains how to use it.",
 				].join("\n"),
@@ -277,8 +277,8 @@ export function buildStepSystemPromptAppendix(
 
 		"# Cost and consent",
 		oneShot
-			? "- Opt-in gated tools (workflow, ultraloop) require the user's explicit trigger on the message being answered; do not carry an authorization from an earlier turn. Subagent requires an explicit delegation request from the user, AGENTS.md, or a skill; do not invoke them uninvited."
-			: "- Opt-in gated tools (workflow, ultraloop) require the user's explicit trigger, and subagent requires an explicit delegation request from the user, AGENTS.md, or a skill; do not invoke them uninvited.",
+			? "- Opt-in gated tools (workflow, ultraloop) require the user's explicit trigger on the message being answered; do not carry an authorization from an earlier turn. Built-in subagent roles require an explicit delegation request from the user, AGENTS.md, or a skill, while a configured custom subagent may be chosen when the task clearly matches its description; do not invoke workflow, ultraloop, or built-in subagents uninvited."
+			: "- Opt-in gated tools (workflow, ultraloop) require the user's explicit trigger, and built-in subagent roles require an explicit delegation request from the user, AGENTS.md, or a skill; a configured custom subagent may be chosen when the task clearly matches its description. Do not invoke workflow, ultraloop, or built-in subagents uninvited.",
 
 		"# Workflow",
 		"1. Understand first: read relevant code and project instructions, then investigate until the root cause is clear.",

@@ -90,7 +90,7 @@ function resultRecord(
 	extra: Partial<
 		Pick<
 			StepSubagentResultRecord,
-			"agentSource" | "step" | "worktreePath" | "worktreeBranch" | "sessionId" | "description"
+			"agentSource" | "agentColor" | "step" | "worktreePath" | "worktreeBranch" | "sessionId" | "description"
 		>
 	> = {},
 ): StepSubagentResultRecord {
@@ -107,10 +107,16 @@ function resultRecord(
 	};
 }
 
-function makeEmptyResult(agent: string, task: string, description?: string): StepSubagentResultRecord {
+function makeEmptyResult(
+	agent: string,
+	task: string,
+	description?: string,
+	agentColor?: string,
+): StepSubagentResultRecord {
 	return {
 		agent,
 		agentSource: "unknown",
+		...(agentColor === undefined ? {} : { agentColor }),
 		task,
 		...(description === undefined ? {} : { description }),
 		status: "queued",
@@ -203,6 +209,7 @@ function makeFailureResult(
 	message: string,
 	source: StepAgentConfig["source"] | "unknown" = "unknown",
 	description?: string,
+	agentColor?: string,
 ): StepSubagentResultRecord {
 	return resultRecord(
 		agent,
@@ -215,7 +222,7 @@ function makeFailureResult(
 			stopReason: "error",
 			errorMessage: message,
 		},
-		{ agentSource: source, description },
+		{ agentSource: source, ...(agentColor === undefined ? {} : { agentColor }), description },
 	);
 }
 
@@ -499,7 +506,10 @@ export async function runPreparedSubagent(
 	const parallel = mode === "parallel" ? tasks : undefined;
 	const chain = mode === "chain" ? tasks : undefined;
 
-	const records = tasks.map((task) => makeEmptyResult(task.agent, task.task, task.description));
+	const records = tasks.map((task) => {
+		const definition = resolveStepAgent(discovery.agents, task.agent);
+		return makeEmptyResult(task.agent, task.task, task.description, definition?.color);
+	});
 	let lastFrameAt = 0;
 	let pendingFrame: ReturnType<typeof setTimeout> | undefined;
 	const execution = laneRuntime ? "background" : "blocking";
@@ -614,7 +624,11 @@ export async function runPreparedSubagent(
 						stopReason: "aborted",
 						errorMessage: error instanceof Error ? error.message : String(error),
 					},
-					{ agentSource: agent.source, description: task.description },
+					{
+						agentSource: agent.source,
+						...(agent.color === undefined ? {} : { agentColor: agent.color }),
+						description: task.description,
+					},
 				);
 				records[index] = aborted;
 				emit(mode);
@@ -633,6 +647,7 @@ export async function runPreparedSubagent(
 		records[index] = {
 			...records[index],
 			agentSource: agent.source,
+			...(agent.color === undefined ? {} : { agentColor: agent.color }),
 			sessionId,
 			status: "running",
 			startedAt: Date.now(),
@@ -690,6 +705,7 @@ export async function runPreparedSubagent(
 				retainCompletedResponses(partial);
 				records[index] = resultRecord(agent.name, task.task, withSession(partial), {
 					agentSource: agent.source,
+					...(agent.color === undefined ? {} : { agentColor: agent.color }),
 					sessionId,
 					description: task.description,
 					worktreePath: worktree?.path,
@@ -739,6 +755,7 @@ export async function runPreparedSubagent(
 					: child;
 			const completed = resultRecord(agent.name, task.task, withSession(settled), {
 				agentSource: agent.source,
+				...(agent.color === undefined ? {} : { agentColor: agent.color }),
 				sessionId,
 				description: task.description,
 				worktreePath: worktree?.path,
@@ -755,7 +772,7 @@ export async function runPreparedSubagent(
 			if (worktree && task.retainWorktree === false) await worktree.cleanup().catch(() => undefined);
 			const message = error instanceof Error ? error.message : String(error);
 			const failed = {
-				...makeFailureResult(agent.name, task.task, message, agent.source, task.description),
+				...makeFailureResult(agent.name, task.task, message, agent.source, task.description, agent.color),
 				sessionId,
 			};
 			records[index] = failed;

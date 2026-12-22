@@ -226,18 +226,37 @@ do not suppress unrelated unhandled rejections or uncaught exceptions globally.
 
 ## Subagent delegation authorization
 
-Delegation guidance is split by owner. The `subagent` tool description holds the
-default gate (spawn only when the user, applicable AGENTS.md, or a skill explicitly
-asks for subagents, delegation, or parallel agent work), the delegation method, and
-the lane facts; it does not change within a session. The system prompt's
-`# Coordination primitives` section only routes between direct tools, `subagent`,
-`workflow`, `cron_create`, and `create_goal` once one is authorized. Session-standing
-ultracode is the proactive switch: its on reminder also authorizes proactive
-delegation, and its off reminder restores the explicit-request gate. A per-turn
-`ultracode: <task>` opt-in authorizes a workflow for that turn only; it does not
-lift the subagent gate, because the workflow already fans out its own agents. Like workflow
-opt-in, this is model guidance, not a permission gate; `subagent` calls are not
-rejected for lacking a request.
+Delegation guidance is split by owner. The `subagent` tool description is static
+within a session: it names the built-in roles, keeps their explicit-request gate
+(spawn a built-in only when the user, applicable AGENTS.md, or a skill explicitly
+asks for subagents, delegation, or parallel agent work), carries the delegation
+method and lane facts, and points at the runtime reminder that lists configured
+custom subagents. The subagent extension announces that catalog in a hidden
+`step-subagent-listing` custom message (a `<system-reminder>` sent as a user-role
+request message): enabled user and project agent files (project overrides
+user by name; disabled user definitions and their state in `agents-state.json`
+are omitted, and each Host keeps its own state file in its own agent directory)
+are listed by `name` and `description` after the first prompt, a
+new snapshot is appended only when the catalog changed, and the `context` hook
+restores it request-locally at the tail after compaction or for runs without a
+user prompt. The listing is omitted when the subagent tool is not active and in
+child processes. A child runs with `--no-context-files` only when its definition
+sets `injectAgentsMd: false`; otherwise it loads AGENTS.md context files as
+usual. A task that clearly
+matches a configured custom subagent's description authorizes delegating to that
+subagent without a separate explicit request; built-in roles keep the
+explicit-request gate. Agent names resolve exact first, then built-in aliases,
+then a unique case/whitespace/dash/underscore-insensitive match; ambiguous
+normalized matches are rejected. The system prompt's `# Coordination primitives`
+section only routes between direct tools, `subagent`, `workflow`, `cron_create`,
+and `create_goal` once one is authorized. Session-standing ultracode is the
+proactive switch: its on reminder also authorizes proactive delegation, and its
+off reminder restores the built-in explicit-request gate (custom description
+matching still applies). A per-turn `ultracode: <task>` opt-in authorizes a
+workflow for that turn only; it does not lift the built-in subagent gate, because
+the workflow already fans out its own agents. Like workflow opt-in, this is model
+guidance, not a permission gate; `subagent` calls are not rejected for lacking a
+request.
 
 ## Background subagent lanes
 

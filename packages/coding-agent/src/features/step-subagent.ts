@@ -40,6 +40,13 @@ import {
 import type { StepAgentConfig, StepAgentScope } from "./step-subagent-agents.ts";
 import { runAcpSubagent } from "./subagent/acp-runner.ts";
 import {
+	buildStepAgentListingMessage,
+	collectStepAgentListing,
+	latestStepAgentListing,
+	type StepAgentListingDetails,
+	sameStepAgentListing,
+} from "./subagent/agent-listing.ts";
+import {
 	executeSubagent,
 	prepareSubagentRun,
 	runPreparedSubagent,
@@ -295,6 +302,8 @@ export interface StepWorktreeManager {
 export interface StepSubagentResultRecord extends StepSubagentRunResult {
 	agent: string;
 	agentSource: StepAgentConfig["source"] | "unknown";
+	/** Avatar colour declared by the agent definition; absent for the default neutral avatar. */
+	agentColor?: string;
 	task: string;
 	/** Caller-supplied short label for the task; absent when the call gave none. */
 	description?: string;
@@ -1091,6 +1100,61 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
 		// The child process inherits this marker. It still gets Step's provider and
 		// tool profile, but does not recursively expose another subagent tool.
 		if (process.env[CHILD_MARKER] === "1") return;
+
+		// Custom-agent listing: announce the configured catalog in a hidden
+		// runtime-context reminder instead of embedding it in the static tool
+		// description, so history stays append-only and the provider's cached
+		// tools/system prefix never changes when an agent file is added or removed.
+		let agentListing: StepAgentListingDetails | undefined;
+		const listingSource = () => ({
+			agentDir: resolved.agentDir,
+			configDirName: resolved.configDirName,
+			acpAgents: resolved.acpAgents?.(),
+		});
+		const subagentToolActive = () => pi.getActiveTools().includes("subagent");
+
+		pi.on("session_start", () => {
+			agentListing = undefined;
+		});
+
+		pi.on("before_agent_start", async (_event, ctx) => {
+			if (!subagentToolActive()) return undefined;
+			// Read every context getter before awaiting discovery: a session replaced
+			// during the read would make later reads throw on a dead runner.
+			const cwd = ctx.cwd;
+			const previous = latestStepAgentListing(
+				ctx.sessionManager.buildContextEntries().filter((entry) => entry.type === "custom_message"),
+			);
+			const source = listingSource();
+			const next = await collectStepAgentListing(cwd, source);
+			agentListing = next;
+			if (sameStepAgentListing(previous, next)) return undefined;
+			// An empty catalog with no earlier announcement has nothing to state.
+			if (previous === undefined && next.agents.length === 0) return undefined;
+			return { message: buildStepAgentListingMessage(next) };
+		});
+
+		pi.on("context", async (event, ctx) => {
+			if (!subagentToolActive()) return undefined;
+			let current = agentListing;
+			if (current === undefined) {
+				const cwd = ctx.cwd;
+				const source = listingSource();
+				current = await collectStepAgentListing(cwd, source);
+				agentListing = current;
+			}
+			const visible = latestStepAgentListing(event.messages.filter((message) => message.role === "custom"));
+			if (sameStepAgentListing(visible, current)) return undefined;
+			// Compaction may have summarized the persisted listing away, or a run
+			// started without a user prompt; restore it request-locally at the tail.
+			if (visible === undefined && current.agents.length === 0) return undefined;
+			return {
+				messages: [
+					...event.messages,
+					{ role: "custom" as const, ...buildStepAgentListingMessage(current), timestamp: Date.now() },
+				],
+			};
+		});
 
 		const lanes = new Map<string, BackgroundAgentLane>();
 		// Background lanes are not drawn under the editor. A panel that sits above the editor for as

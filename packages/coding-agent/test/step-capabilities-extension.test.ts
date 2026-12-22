@@ -22,7 +22,7 @@ import {
 	type StepSubagentRunResult,
 	type StepWorktreeLease,
 } from "../src/features/step-subagent.ts";
-import { discoverStepAgents } from "../src/features/step-subagent-agents.ts";
+import { discoverStepAgents, serializeStepAgentMarkdown } from "../src/features/step-subagent-agents.ts";
 import type { StepTelemetryEventName, StepTelemetryProperties } from "../src/step/telemetry.ts";
 import { initTheme, theme } from "../src/theme/theme.ts";
 
@@ -219,6 +219,40 @@ test("Step agent discovery uses .stepcode project paths and project precedence",
 			description: "project review",
 			source: "project",
 		});
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("Step agent frontmatter keeps color, and serializeStepAgentMarkdown round-trips", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "step-agent-fields-"));
+	try {
+		const agentDir = path.join(root, "agent");
+		await mkdir(path.join(agentDir, "agents"), { recursive: true });
+		const content = serializeStepAgentMarkdown({
+			name: "code-reviewer",
+			description: 'Review: correctness "and" tests',
+			color: "blue",
+			model: "step/step-3.7-flash",
+			tools: ["read_file", "search_files"],
+			injectAgentsMd: false,
+			systemPrompt: "You review code.\n\nReturn findings.",
+		});
+		await writeFile(path.join(agentDir, "agents", "code-reviewer.md"), content);
+		const result = await discoverStepAgents(root, { agentDir, scope: "user", includeBuiltin: false });
+		expect(result.agents).toHaveLength(1);
+		expect(result.agents[0]).toMatchObject({
+			name: "code-reviewer",
+			description: 'Review: correctness "and" tests',
+			color: "blue",
+			model: "step/step-3.7-flash",
+			tools: ["read_file", "search_files"],
+			injectAgentsMd: false,
+			systemPrompt: "You review code.\n\nReturn findings.",
+			source: "user",
+		});
+		const minimal = serializeStepAgentMarkdown({ name: "plain", description: "Plain", systemPrompt: "" });
+		expect(minimal).toBe('---\nname: "plain"\ndescription: "Plain"\n---\n\n');
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}

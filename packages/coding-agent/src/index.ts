@@ -723,6 +723,27 @@ export {
 	UpdateGoalParams,
 } from "./features/step-schedule.ts";
 export {
+	builtinStepAgents,
+	discoverStepAgents,
+	formatBuiltinAgentGuidance,
+	formatStepAgentCatalog,
+	resolveStepAgent,
+	type StepAgentConfig,
+	type StepAgentDiscoveryOptions,
+	type StepAgentDiscoveryResult,
+	type StepAgentFileFields,
+	type StepAgentScope,
+	type StepAgentSource,
+	serializeStepAgentMarkdown,
+} from "./features/step-subagent-agents.ts";
+export {
+	readStepSubagentState,
+	STEP_SUBAGENT_STATE_FILE,
+	type StepSubagentState,
+	setStepSubagentEnabled,
+	stepSubagentStateId,
+} from "./features/step-subagent-state.ts";
+export {
 	type CompletedSubagentResponse,
 	readLaneControl,
 	readSubagentLaneSnapshot,
@@ -1156,7 +1177,7 @@ export {
 	trackStepTelemetryError,
 } from "./step/telemetry-runtime.ts";
 export { buildStepThemeOptions, runStepThemePrompt, type StepThemeOption } from "./step/theme-prompt.ts";
-export { createStepToolProfile } from "./step/tool-profile.ts";
+export { createStepToolProfile, type StepToolName, stepToolNames } from "./step/tool-profile.ts";
 export { resolveStepTraceHeaderBaseUrls } from "./step/trace-headers.ts";
 export { decodePlanUsage, PlanUsageController, resolvePlanUsageAccount } from "./step/usage/account.ts";
 export { overviewDates, scanUsageOverview } from "./step/usage/activity.ts";

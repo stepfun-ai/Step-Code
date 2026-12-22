@@ -295,7 +295,7 @@ preset = "approve-for-me"
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
 | `repeatToolCallGuard` | boolean | `true` | Detect the same tool-call batch returning identical output across turns. `[tools] repeat_call_guard` is the same setting |
-| `repeatReasoningGuard` | boolean | `true` | Detect an unchanged exact exposed-thinking fingerprint across turns. `[tools] repeat_reasoning_guard` is the same setting |
+| `repeatReasoningGuard` | boolean | `false` | Detect an unchanged exact exposed-thinking fingerprint across turns. `[tools] repeat_reasoning_guard` is the same setting |
 | `repeatSingleTurnGuard` | boolean | `true` | Detect repeated reasoning/text units, run-on output, or duplicate tool calls within one assistant response. `[tools] repeat_single_turn_guard` is the same setting |
 
 The three switches are independent: `repeat_call_guard = false` disables only

@@ -129,6 +129,7 @@ export function liveRecord(record: StepSubagentResultRecord): StepSubagentResult
 	return {
 		agent: clipMiddle(record.agent, LIVE_IDENTIFIER_CHARS),
 		agentSource: record.agentSource,
+		...(record.agentColor === undefined ? {} : { agentColor: clipMiddle(record.agentColor, LIVE_IDENTIFIER_CHARS) }),
 		task: clipMiddle(record.task, LIVE_TASK_CHARS),
 		...(record.description === undefined
 			? {}
@@ -246,6 +247,7 @@ export function finalRecord(record: StepSubagentResultRecord, budget: Budget): S
 	return {
 		agent: clipMiddle(record.agent, FINAL_IDENTIFIER_CHARS),
 		agentSource: record.agentSource,
+		...(record.agentColor === undefined ? {} : { agentColor: clipMiddle(record.agentColor, FINAL_IDENTIFIER_CHARS) }),
 		task: task ?? "(unspecified task)",
 		...(record.description === undefined
 			? {}

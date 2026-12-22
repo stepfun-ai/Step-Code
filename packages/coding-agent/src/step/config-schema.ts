@@ -304,7 +304,7 @@ const StepProductProperties = {
 	repeatReasoningGuard: Type.Optional(
 		Type.Boolean({
 			description:
-				"Notice an unchanged exact exposed-thinking fingerprint across turns, then ask before stopping in an interactive session (default true).",
+				"Notice an unchanged exact exposed-thinking fingerprint across turns, then ask before stopping in an interactive session (default false).",
 		}),
 	),
 	repeatSingleTurnGuard: Type.Optional(
@@ -338,7 +338,7 @@ const StepProductProperties = {
 				repeat_reasoning_guard: Type.Optional(
 					Type.Boolean({
 						description:
-							"Notice an unchanged exact exposed-thinking fingerprint across turns, then ask before stopping in an interactive session (default true).",
+							"Notice an unchanged exact exposed-thinking fingerprint across turns, then ask before stopping in an interactive session (default false).",
 					}),
 				),
 				repeat_single_turn_guard: Type.Optional(

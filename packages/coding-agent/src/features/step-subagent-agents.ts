@@ -12,6 +12,7 @@ import path from "node:path";
 import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
 import type { StepAcpAgentConfig, StepAcpAgentsConfig } from "../step/acp-agents.ts";
 import { parseFrontmatter } from "../utils/frontmatter.ts";
+import { readStepSubagentState, stepSubagentStateId } from "./step-subagent-state.ts";
 
 export type StepAgentScope = "user" | "project" | "both";
 export type StepAgentSource = "builtin" | "user" | "project";
@@ -19,8 +20,14 @@ export type StepAgentSource = "builtin" | "user" | "project";
 export interface StepAgentConfig {
 	name: string;
 	description: string;
+	/** Optional display colour label such as "blue". */
+	color?: string;
 	tools?: string[];
 	model?: string;
+	/** False while the user-scope definition is disabled in `agents-state.json`; built-ins are always enabled. */
+	enabled?: boolean;
+	/** Whether the child process loads project/global AGENTS.md context files (default true). */
+	injectAgentsMd?: boolean;
 	systemPrompt: string;
 	source: StepAgentSource;
 	/** Undefined for an embedded built-in definition. */
@@ -46,6 +53,8 @@ export interface StepAgentDiscoveryOptions {
 	scope?: StepAgentScope;
 	/** Include the four safe, built-in role definitions. */
 	includeBuiltin?: boolean;
+	/** Keep disabled user-scope definitions in the result (with `enabled: false`). */
+	includeDisabled?: boolean;
 	/** External ACP agents declared by trusted `[acp_agents]` configuration. */
 	acpAgents?: StepAcpAgentsConfig;
 }
@@ -53,8 +62,10 @@ export interface StepAgentDiscoveryOptions {
 type AgentFrontmatter = {
 	name?: unknown;
 	description?: unknown;
+	color?: unknown;
 	tools?: unknown;
 	model?: unknown;
+	injectAgentsMd?: unknown;
 };
 
 /** Built-ins make the feature useful on a fresh Step install. User files with
@@ -65,6 +76,7 @@ const BUILTIN_AGENTS: readonly StepAgentConfig[] = [
 		name: "general",
 		description: "Implementation and edits; full tool access, including file writes",
 		tools: undefined,
+		injectAgentsMd: true,
 		systemPrompt: "Work independently on the delegated task and return a concise, verifiable result.",
 		source: "builtin",
 	},
@@ -72,6 +84,7 @@ const BUILTIN_AGENTS: readonly StepAgentConfig[] = [
 		name: "explore",
 		description: "Read-only exploration and codebase reconnaissance; cannot edit files or run commands",
 		tools: ["read_file", "find_files", "search_files", "list_directory"],
+		injectAgentsMd: false,
 		systemPrompt:
 			"Explore the repository carefully. Do not modify files. Return precise findings and relevant paths.",
 		source: "builtin",
@@ -80,6 +93,7 @@ const BUILTIN_AGENTS: readonly StepAgentConfig[] = [
 		name: "review",
 		description: "Read-only review for correctness, regressions, and missing tests; can run commands",
 		tools: ["read_file", "find_files", "search_files", "list_directory", "run_command"],
+		injectAgentsMd: false,
 		systemPrompt:
 			"Review the requested change rigorously. Do not modify files; report concrete findings with file references.",
 		source: "builtin",
@@ -88,6 +102,7 @@ const BUILTIN_AGENTS: readonly StepAgentConfig[] = [
 		name: "planner",
 		description: "Read-only analysis producing an implementation plan; can run commands",
 		tools: ["read_file", "find_files", "search_files", "list_directory", "run_command"],
+		injectAgentsMd: false,
 		systemPrompt: "Analyze the task and repository, then return a focused implementation plan. Do not modify files.",
 		source: "builtin",
 	},
@@ -111,6 +126,20 @@ function parseToolList(value: unknown): string[] | undefined {
 		.map((item) => item.trim())
 		.filter((item) => item.length > 0);
 	return tools.length > 0 ? tools : undefined;
+}
+
+function parseText(value: unknown): string | undefined {
+	return typeof value === "string" ? value.trim() || undefined : undefined;
+}
+
+function parseBoolean(value: unknown): boolean | undefined {
+	if (typeof value === "boolean") return value;
+	if (typeof value === "string") {
+		const normalized = value.trim().toLowerCase();
+		if (normalized === "true") return true;
+		if (normalized === "false") return false;
+	}
+	return undefined;
 }
 
 async function isDirectory(directory: string): Promise<boolean> {
@@ -149,11 +178,15 @@ async function loadAgentsFromDirectory(directory: string, source: "user" | "proj
 		}
 		if (typeof parsed.frontmatter.name !== "string" || typeof parsed.frontmatter.description !== "string") continue;
 
+		const injectAgentsMd = parseBoolean(parsed.frontmatter.injectAgentsMd);
 		agents.push({
 			name: parsed.frontmatter.name.trim(),
 			description: parsed.frontmatter.description.trim(),
+			color: parseText(parsed.frontmatter.color),
 			tools: parseToolList(parsed.frontmatter.tools),
-			model: typeof parsed.frontmatter.model === "string" ? parsed.frontmatter.model.trim() || undefined : undefined,
+			model: parseText(parsed.frontmatter.model),
+			enabled: true,
+			...(injectAgentsMd === undefined ? {} : { injectAgentsMd }),
 			systemPrompt: parsed.body,
 			source,
 			filePath,
@@ -202,9 +235,18 @@ export async function discoverStepAgents(
 	if (projectAgentsDir) definitions.push(...(await loadAgentsFromDirectory(projectAgentsDir, "project")));
 
 	const scope = options.scope ?? "both";
-	const visible = definitions.filter(
-		(agent) => agent.source === "builtin" || scope === "both" || scope === agent.source,
-	);
+	const includeDisabled = options.includeDisabled === true;
+	const disabledIds = new Set((await readStepSubagentState(agentDir)).disabledAgentIds);
+	const visible = definitions
+		.filter((agent) => agent.source === "builtin" || scope === "both" || scope === agent.source)
+		.map((agent): StepAgentConfig => {
+			if (agent.source === "builtin") return { ...agent, enabled: true };
+			const enabled = !disabledIds.has(
+				stepSubagentStateId({ name: agent.name, source: agent.source, scope: agent.source }),
+			);
+			return { ...agent, enabled };
+		})
+		.filter((agent) => agent.enabled !== false || includeDisabled);
 	const byName = new Map<string, StepAgentConfig>();
 	for (const agent of visible) {
 		// Iteration order encodes precedence: built-in < user < project.
@@ -242,7 +284,25 @@ export function formatStepAgentCatalog(agents: readonly StepAgentConfig[], maxIt
 	return `${listed.join(" | ")}${suffix}`;
 }
 
-/** Resolve an exact agent name, then a compatibility alias for a built-in. */
+/**
+ * Normalize a model-supplied agent name for a tolerant match: NFKC, lowercase,
+ * and drop whitespace, dashes and underscores. `Finance Search`,
+ * `finance_search` and `FINANCE-SEARCH` all become `financesearch`.
+ */
+export function normalizeStepAgentNameForMatch(value: string): string | undefined {
+	const normalized = value
+		.trim()
+		.normalize("NFKC")
+		.toLowerCase()
+		.replace(/[\p{White_Space}\p{Pd}_]+/gu, "");
+	return normalized.length > 0 ? normalized : undefined;
+}
+
+/**
+ * Resolve an exact agent name, then a compatibility alias for a built-in, then
+ * a normalized unique match (case/separator tolerant for custom definitions).
+ * An ambiguous normalized match is rejected rather than guessed.
+ */
 export function resolveStepAgent(
 	agents: readonly StepAgentConfig[],
 	requestedName: string,
@@ -250,7 +310,41 @@ export function resolveStepAgent(
 	const exact = agents.find((agent) => agent.name === requestedName);
 	if (exact) return exact;
 	const canonicalName = BUILTIN_AGENT_ALIASES.get(requestedName.trim().toLowerCase());
-	return canonicalName ? agents.find((agent) => agent.name === canonicalName) : undefined;
+	if (canonicalName) {
+		const alias = agents.find((agent) => agent.name === canonicalName);
+		if (alias) return alias;
+	}
+	const normalized = normalizeStepAgentNameForMatch(requestedName);
+	if (!normalized) return undefined;
+	const matches = agents.filter((agent) => normalizeStepAgentNameForMatch(agent.name) === normalized);
+	return matches.length === 1 ? matches[0] : undefined;
 }
 
 export const builtinStepAgents: readonly StepAgentConfig[] = BUILTIN_AGENTS;
+
+/** The fields a user-written agent definition file keeps in frontmatter and body. */
+export interface StepAgentFileFields {
+	name: string;
+	description: string;
+	color?: string;
+	model?: string;
+	tools?: readonly string[];
+	injectAgentsMd?: boolean;
+	systemPrompt: string;
+}
+
+/**
+ * Render a user agent definition in the frontmatter shape
+ * `loadAgentsFromDirectory` reads. JSON syntax is valid YAML, so quoting
+ * through JSON keeps colons, quotes and commas safe in every field.
+ */
+export function serializeStepAgentMarkdown(agent: StepAgentFileFields): string {
+	const lines = ["---", `name: ${JSON.stringify(agent.name)}`, `description: ${JSON.stringify(agent.description)}`];
+	if (agent.color) lines.push(`color: ${JSON.stringify(agent.color)}`);
+	if (agent.model) lines.push(`model: ${JSON.stringify(agent.model)}`);
+	if (agent.tools && agent.tools.length > 0) lines.push(`tools: ${JSON.stringify(agent.tools)}`);
+	if (agent.injectAgentsMd !== undefined) lines.push(`injectAgentsMd: ${agent.injectAgentsMd ? "true" : "false"}`);
+	lines.push("---", "");
+	const body = agent.systemPrompt.trim();
+	return body ? `${lines.join("\n")}\n${body}\n` : `${lines.join("\n")}\n`;
+}

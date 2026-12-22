@@ -418,6 +418,43 @@ describe("Step extension", () => {
 		expect(result.reason).toContain(REPEAT_NOTICE_PREFIX);
 	});
 
+	test("cross-turn reasoning guard is off by default and explicit true re-enables it", async () => {
+		const run = async (repeatReasoningGuard?: boolean) => {
+			const on = vi.fn();
+			const settings = {
+				getStepSettings: () => ({
+					repeatToolCallGuard: false,
+					repeatSingleTurnGuard: false,
+					...(repeatReasoningGuard === undefined ? {} : { repeatReasoningGuard }),
+				}),
+				setEffectiveStepSettings: vi.fn(),
+			};
+			createStepExtension({
+				permission: { env: {}, initialPreset: "approve-for-me" },
+				stepSettings: () => settings,
+			})({
+				registerProvider: vi.fn(),
+				on,
+				registerCommand: vi.fn(),
+				sendUserMessage: vi.fn(),
+			} as unknown as ExtensionAPI);
+			const handlers = on.mock.calls.filter(([name]) => name === "message_end").map(([, handler]) => handler);
+			const stopTask = vi.fn();
+			const ctx = { hasUI: false, isTaskStopped: () => false, stopTask };
+			const message = {
+				role: "assistant",
+				stopReason: "stop",
+				content: [{ type: "thinking", thinking: "same reasoning ".repeat(32) }],
+			};
+			for (let turn = 0; turn < 4; turn += 1) {
+				for (const handler of handlers) await handler({ type: "message_end", message }, ctx);
+			}
+			return stopTask;
+		};
+		expect(await run()).not.toHaveBeenCalled();
+		expect(await run(true)).toHaveBeenCalledWith("repeated_reasoning_no_progress");
+	});
+
 	test("restores and persists the Step approval triple through the settings decorator", async () => {
 		const on = vi.fn();
 		const registerCommand = vi.fn();

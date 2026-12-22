@@ -26,13 +26,15 @@ export function buildSubagentToolDescription(options: SubagentToolDescriptionOpt
 			"By default the call blocks until the agents finish and returns their results.",
 			"With run_in_background:true it returns a lane_id at once and later sends one <agent-notification> when the lane ends; manage the lane with agent_send.",
 			formatBuiltinAgentGuidance(),
+			"Configured custom subagents are listed in a <system-reminder> in the conversation; pass their exact name as agent.",
 			`Default agent scope is "user" (from ${options.userAgentsDir}).`,
 			`To enable project-local agents in ${options.configDirName}/agents, set agentScope: "both" (or "project").`,
 		].join(" "),
 		[
-			"Do not spawn subagents unless the user or applicable AGENTS.md or skill instructions explicitly ask for subagents, delegation, or parallel agent work.",
-			"Requests for depth, thoroughness, research, investigation, or detailed codebase analysis do not count as permission to spawn.",
-			"The agent catalog and the guidance below only help you choose how to delegate once delegation is authorized; they never authorize it by themselves.",
+			"A task that clearly matches the description of a configured custom subagent listed in the conversation's subagent listing authorizes delegating that task to it, even without an explicit request for delegation.",
+			"For built-in agents, do not spawn subagents unless the user or applicable AGENTS.md or skill instructions explicitly ask for subagents, delegation, or parallel agent work.",
+			"Requests for depth, thoroughness, research, investigation, or detailed codebase analysis do not count as permission to spawn a built-in agent.",
+			"The built-in catalog and the guidance below only help you choose how to delegate once a built-in agent is authorized; they never authorize a built-in agent by themselves.",
 		].join("\n"),
 		[
 			"### When to delegate vs. do the subtask yourself",

@@ -287,29 +287,43 @@ export function buildSubagentChildEnv(
 	};
 }
 
+/**
+ * CLI arguments for one subagent RPC child. Exported so the no-context-files
+ * switch for `injectAgentsMd: false` is testable without spawning a process.
+ */
+export function buildSubagentCliArgs(
+	input: Pick<StepSubagentRunInput, "agent" | "model" | "thinkingLevel" | "expectedModelRoute">,
+	sessionId: string,
+	options: { readonly promptPath?: string } = {},
+): string[] {
+	// The child's stdout is a pipe this process reads frame by frame, not a log
+	// file: live progress belongs here, and the parent renders it in the lane
+	// list. Serialized transports default to durable events, so ask for them.
+	const args = ["--mode", "rpc", "--session-id", sessionId, "--include-live-events"];
+	const model = input.agent.model ?? input.model;
+	if (model) args.push("--model", model);
+	if (input.thinkingLevel && !input.agent.model) args.push("--thinking", input.thinkingLevel);
+	const tools = normalizeChildTools(input.agent.tools);
+	if (tools && tools.length > 0) args.push("--tools", tools.join(","));
+	if (input.agent.injectAgentsMd === false) args.push("--no-context-files");
+	if (options.promptPath) args.push("--append-system-prompt", options.promptPath);
+	return args;
+}
+
 /** Spawn a long-running `--mode rpc --session-id` child for one subagent session. */
 export async function createSubagentRpcSession(
 	input: StepSubagentRunInput,
 	sessionId: string,
 ): Promise<StepSubagentRpcSession> {
 	const tempDir = await mkdtemp(path.join(os.tmpdir(), "stepcode-subagent-"));
-	// The child's stdout is a pipe this process reads frame by frame, not a log
-	// file: live progress belongs here, and the parent renders it in the lane
-	// list. Serialized transports default to durable events, so ask for them.
-	const args = ["--mode", "rpc", "--session-id", sessionId, "--include-live-events"];
-	const model = input.agent.model ?? input.model;
-	// CLI matching is fuzzy and can fall back to another provider. A subagent
-	// must confirm the exact authorized route before it sends any prompt.
-	const expectedRoute = input.expectedModelRoute;
-	if (model) args.push("--model", model);
-	if (input.thinkingLevel && !input.agent.model) args.push("--thinking", input.thinkingLevel);
-	const tools = normalizeChildTools(input.agent.tools);
-	if (tools && tools.length > 0) args.push("--tools", tools.join(","));
+	let promptPath: string | undefined;
 	if (input.agent.systemPrompt.trim()) {
-		const promptPath = path.join(tempDir, "system-prompt.md");
+		promptPath = path.join(tempDir, "system-prompt.md");
 		await writeFile(promptPath, input.agent.systemPrompt, { encoding: "utf8", mode: 0o600 });
-		args.push("--append-system-prompt", promptPath);
 	}
+	const args = buildSubagentCliArgs(input, sessionId, promptPath ? { promptPath } : {});
+	// Every turn of this child confirms the exact route authorized for it.
+	const expectedRoute = input.expectedModelRoute;
 
 	const invocation = currentStepInvocation(args, input.cliPath);
 	const child = spawn(invocation.command, invocation.args, {

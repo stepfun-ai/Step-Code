@@ -190,7 +190,7 @@ Provider errors and cancellations are still visible on the assistant message's `
 
 The latch is restored from the latest valid `step-task-stop` or `step-task-resume` marker on the active session branch. It therefore survives reopen, reload, retry, compaction, and tree navigation. A real user message resumes before its next model work; `/goal resume` also calls `resumeTask()` before reactivating a resumable goal. Internal continuation messages do not resume it. See [task stop markers](session-format.md#task-stop-markers).
 
-Step product sessions install three independent repeat detectors, all enabled by default:
+Step product sessions install three independent repeat detectors. Cross-turn tool calls and single-response detection are enabled by default; cross-turn exposed thinking is disabled by default (`[tools] repeat_reasoning_guard = true` or `tools.repeatReasoningGuard = true` enables it):
 
 - **Cross-turn tool calls:** the same tool-call batch keeps returning byte-identical output across assistant turns. Interactive mode offers Stop or Continue; Continue exempts the current batch only. Without a UI, the first repeated batch is refused without execution, and issuing it unchanged again stops the run.
 - **Cross-turn exposed thinking:** the exact exposed-thinking fingerprint repeats without new tool evidence. Only the fingerprint, counts, and output identities are retained, not raw thinking. Interactive mode offers Stop or Continue. Without a UI, repetition stops the run only when the preceding turn is explicitly classified `no_progress`; new evidence or an unknown progress classification does not stop it.

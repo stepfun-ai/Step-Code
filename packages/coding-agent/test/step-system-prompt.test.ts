@@ -260,7 +260,10 @@ describe("Step system prompt appendix", () => {
 		const prompt = buildStepSystemPromptAppendix(["read_file"]);
 		expect(prompt).toContain("# Cost and consent");
 		expect(prompt).toContain("Opt-in gated tools (workflow, ultraloop) require the user's explicit trigger");
-		expect(prompt).toContain("subagent requires an explicit delegation request");
+		expect(prompt).toContain("built-in subagent roles require an explicit delegation request");
+		expect(prompt).toContain(
+			"a configured custom subagent may be chosen when the task clearly matches its description",
+		);
 		expect(prompt).not.toContain("necessary but not sufficient consent");
 		expect(prompt).not.toContain("so the user can steer before you spend");
 	});

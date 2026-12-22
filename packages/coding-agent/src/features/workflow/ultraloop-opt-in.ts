@@ -84,7 +84,7 @@ export function buildUltraloopSessionReminder(): string {
 }
 
 function buildUltraloopSessionOffReminder(): string {
-	return "<system-reminder>Ultracode session mode is off. Previous session-wide workflow authorization no longer applies. Use workflow only for a new explicit per-turn request, a saved workflow invoked by name, or a skill instruction. Do not carry earlier per-turn authorization forward. Proactive subagent delegation no longer applies: spawn subagents only when the user or applicable AGENTS.md or skill instructions explicitly ask for subagents, delegation, or parallel agent work.</system-reminder>";
+	return "<system-reminder>Ultracode session mode is off. Previous session-wide workflow authorization no longer applies. Use workflow only for a new explicit per-turn request, a saved workflow invoked by name, or a skill instruction. Do not carry earlier per-turn authorization forward. Proactive subagent delegation no longer applies: spawn built-in subagents only when the user or applicable AGENTS.md or skill instructions explicitly ask for subagents, delegation, or parallel agent work; configured custom subagents may still be chosen when a task clearly matches their description.</system-reminder>";
 }
 
 interface ReminderRecord {
