@@ -7,8 +7,13 @@ import { describe, expect, it } from "vitest";
 import type { ModelApiDialect } from "../../src/dialect/types.ts";
 import { conformanceRegistry, resolveAdapter } from "./harness.ts";
 
-// The full KnownApi set (the 3 concrete dialects that survive the strip).
-const ALL_DIALECTS: ModelApiDialect[] = ["openai-completions", "openai-responses", "anthropic-messages"];
+// The full KnownApi set (the 4 concrete dialects).
+const ALL_DIALECTS: ModelApiDialect[] = [
+	"openai-completions",
+	"openai-responses",
+	"anthropic-messages",
+	"google-generative-ai",
+];
 
 describe("dialect registry coverage", () => {
 	it.each(ALL_DIALECTS)("resolves an adapter for %s strictly by dialect", (api) => {

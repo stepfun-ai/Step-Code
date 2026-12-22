@@ -21,6 +21,7 @@ import type {
 	ImageContent,
 	Model,
 	StopReason,
+	StreamOptions,
 	TextContent,
 	TextSignatureV1,
 	ThinkingContent,
@@ -31,7 +32,8 @@ import type {
 import { ProviderStreamError } from "../utils/error-kind.ts";
 import type { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { shortHash } from "../utils/hash.ts";
-import { parseFinalToolArguments, parseStreamingJson } from "../utils/json-parse.ts";
+import { requireImageData } from "../utils/image-attachments.ts";
+import { parseFinalToolArguments, parseJsonWithRepair, parseStreamingJson } from "../utils/json-parse.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 import {
 	appendGrammarToolInputJsonDelta,
@@ -41,7 +43,8 @@ import {
 	resolveGrammarConstrainedSampling,
 	resolveJsonSchemaStrictSampling,
 } from "./constrained-sampling.ts";
-import { transformMessages } from "./transform-messages.ts";
+import { reportRequestDiagnostics } from "./request-diagnostics.ts";
+import { transformMessagesWithDiagnostics } from "./transform-messages.ts";
 
 // =============================================================================
 // Utilities
@@ -98,7 +101,7 @@ function convertToolResultOutput<TApi extends Api>(
 		output.push({
 			type: "input_image",
 			detail: "auto",
-			image_url: `data:${image.mimeType};base64,${image.data}`,
+			image_url: `data:${image.mimeType};base64,${requireImageData(image)}`,
 		});
 	}
 	return output;
@@ -120,6 +123,7 @@ export interface OpenAIResponsesStreamOptions {
 export interface ConvertResponsesMessagesOptions {
 	includeSystemPrompt?: boolean;
 	grammarToolInputProperties?: ReadonlyMap<string, string>;
+	onRequestDiagnostics?: StreamOptions["onRequestDiagnostics"];
 	deferredTools?: ReadonlyMap<string, Tool>;
 	deferredToolsMode?: "additional-tools" | "tool-search";
 	toolOptions?: ConvertResponsesToolsOptions;
@@ -170,7 +174,12 @@ export function convertResponsesMessages<TApi extends Api>(
 		return `${normalizedCallId}|${normalizedItemId}`;
 	};
 
-	const transformedMessages = transformMessages(context.messages, model, normalizeToolCallId);
+	const { messages: transformedMessages, omissions } = transformMessagesWithDiagnostics(
+		context.messages,
+		model,
+		normalizeToolCallId,
+	);
+	reportRequestDiagnostics(options, omissions, model);
 
 	const includeSystemPrompt = options?.includeSystemPrompt ?? true;
 	if (includeSystemPrompt && context.systemPrompt) {
@@ -201,7 +210,7 @@ export function convertResponsesMessages<TApi extends Api>(
 					return {
 						type: "input_image",
 						detail: "auto",
-						image_url: `data:${item.mimeType};base64,${item.data}`,
+						image_url: `data:${item.mimeType};base64,${requireImageData(item)}`,
 					} satisfies ResponseInputImage;
 				});
 				if (content.length === 0) continue;
@@ -415,6 +424,34 @@ function getCustomToolCallInput(block: StreamingToolCall): string {
 	return typeof value === "string" ? value : "";
 }
 
+/**
+ * Whether an arguments payload is a complete JSON document.
+ *
+ * The question is "did everything arrive", not "did it arrive byte-perfect". A
+ * proxy that mangles escaping (a shell regex or a Windows path written into a
+ * string) still delivers every chunk, and refusing that would fail a whole run
+ * for a payload the repair path already knows how to parse. What must be
+ * refused is a payload that stops early, and `parseJsonWithRepair` refuses
+ * exactly those: it fixes characters inside strings, never closes an unclosed
+ * quote, brace or bracket.
+ *
+ * An empty payload means a tool with no arguments, which is complete.
+ *
+ * Every path that finalizes a function call goes through this — the per-item
+ * `output_item.done` event carries the same string and can be truncated by the
+ * same proxy, so checking only the `*.done` arguments event would leave the
+ * main path open.
+ */
+function isCompleteJsonArguments(payload: string): boolean {
+	if (payload.trim() === "") return true;
+	try {
+		parseJsonWithRepair(payload);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 function appendCustomToolCallInput(block: StreamingToolCall, nextInput: string, close: boolean): string | undefined {
 	const customInput = block.customInput;
 	if (!customInput) return undefined;
@@ -440,6 +477,37 @@ export async function processResponsesStream<TApi extends Api>(
 	let sawTerminalResponseEvent = false;
 	const outputSlots = new Map<number, ResponsesOutputSlot>();
 	const reasoningBlocksById = new Map<string, ThinkingContent>();
+	/**
+	 * Tool calls whose arguments a `*.done` event already delivered in full.
+	 *
+	 * The scratch buffers (`partialJson`, `customInput`) are cleared only by
+	 * `output_item.done`. A server that sends `function_call_arguments.done` and
+	 * then omits that single item event has handed over complete arguments, so the
+	 * end-of-stream guard must not read the surviving buffer as "never finished".
+	 * Tracked by block identity, so a reused or omitted `output_index` cannot
+	 * mislabel a different call.
+	 */
+	const argumentsComplete = new Set<ToolCall>();
+	/**
+	 * Tool-call blocks a reused `output_index` left behind.
+	 *
+	 * When a later item takes over an index, the previous slot's block stays in
+	 * `output.content` while the slot map moves on. The server is malformed — the
+	 * agent would run that orphan and the rebuilt block, i.e. the same call twice —
+	 * so the end-of-stream guard refuses the run. Recorded because the orphan may
+	 * already carry a completion stamp, which would otherwise exempt it.
+	 */
+	const orphanedToolCalls = new Set<ToolCall>();
+	/**
+	 * Call ids a `output_item.done` already finalized.
+	 *
+	 * A server that repeats that event for an index it already closed makes
+	 * `getOrCreateSlot` build a second block with the same id; both would be
+	 * handed to the agent and the same call would run twice. Tracked by id, not
+	 * by block, because the two blocks are distinct objects.
+	 */
+	const finalizedToolCallIds = new Set<string>();
+
 	const applyMessagePhaseStopReason = (item: ResponseOutputItem): void => {
 		if (item.type === "message" && item.phase === "final_answer") {
 			output.stopReason = "stop";
@@ -462,6 +530,14 @@ export async function processResponsesStream<TApi extends Api>(
 		});
 	};
 	const createSlot = (outputIndex: number, item: ResponseOutputItem): ResponsesOutputSlot | undefined => {
+		// A reused `output_index` leaves the previous slot's block in `output.content`
+		// with no slot pointing at it. It is still a tool call the agent would run, so
+		// record it: the guard must refuse the run rather than execute it twice.
+		const previous = outputSlots.get(outputIndex);
+		if (previous?.type === "toolCall") {
+			argumentsComplete.delete(previous.block);
+			orphanedToolCalls.add(previous.block);
+		}
 		if (item.type === "reasoning") {
 			const block: ThinkingContent = { type: "thinking", thinking: "" };
 			output.content.push(block);
@@ -653,6 +729,10 @@ export async function processResponsesStream<TApi extends Api>(
 		} else if (event.type === "response.function_call_arguments.delta") {
 			const slot = getSlot(event.output_index, "toolCall");
 			if (!slot || slot.block.partialJson === undefined) continue;
+			// New bytes arrived, so any earlier "arguments complete" stamp describes
+			// a shorter string. Drop it: the call is unfinished again until a
+			// payload parses, or a late truncated `done` would ride on a stale stamp.
+			argumentsComplete.delete(slot.block);
 			slot.block.partialJson += event.delta;
 			slot.block.arguments = parseStreamingJson(slot.block.partialJson);
 			pushToolCallDelta(slot, event.delta);
@@ -667,9 +747,21 @@ export async function processResponsesStream<TApi extends Api>(
 				const delta = event.arguments.slice(previousPartialJson.length);
 				if (delta.length > 0) pushToolCallDelta(slot, delta);
 			}
+			// `done` carries the whole argument string, so this call may be finished —
+			// but only if that string is complete JSON. A proxy that truncates it also
+			// sends `done`, and acting on `rm -rf /tmp/buil` is worse than refusing the
+			// run. The guard below is about "arguments may be cut off", so completeness
+			// has to be proven, not inferred from the event arriving. A payload that
+			// fails this check leaves the call unstamped and its buffer in place, which
+			// is exactly what the end-of-stream guard rejects.
+			if (isCompleteJsonArguments(event.arguments)) argumentsComplete.add(slot.block);
+			else argumentsComplete.delete(slot.block);
 		} else if (event.type === "response.custom_tool_call_input.delta") {
 			const slot = getSlot(event.output_index, "toolCall");
 			if (!slot || !slot.block.customInput) continue;
+			// Same rule as the function-call delta: new input invalidates an earlier
+			// completion stamp.
+			argumentsComplete.delete(slot.block);
 			pushToolCallDelta(
 				slot,
 				appendCustomToolCallInput(slot.block, getCustomToolCallInput(slot.block) + event.delta, false),
@@ -678,6 +770,10 @@ export async function processResponsesStream<TApi extends Api>(
 			const slot = getSlot(event.output_index, "toolCall");
 			if (!slot || !slot.block.customInput) continue;
 			pushToolCallDelta(slot, appendCustomToolCallInput(slot.block, event.input, true));
+			// Unlike a function call, a custom tool's input is free-form text (a
+			// patch, a query): there is no JSON document to prove complete, so the
+			// grammar buffer's own closing state is the only signal available.
+			argumentsComplete.add(slot.block);
 		} else if (event.type === "response.output_item.done") {
 			const item = event.item;
 			applyMessagePhaseStopReason(item);
@@ -715,6 +811,14 @@ export async function processResponsesStream<TApi extends Api>(
 				slot.block.arguments = parsed.arguments;
 				if (parsed.error !== undefined) slot.block.argumentsError = parsed.error;
 				if (item.namespace !== undefined) slot.block.namespace = item.namespace;
+				// One call id reaches the agent once. A server that repeats
+				// `output_item.done` for an index it already closed would otherwise add a
+				// second block with the same id, and both would run.
+				if (finalizedToolCallIds.has(slot.block.id)) {
+					orphanedToolCalls.add(slot.block);
+					continue;
+				}
+				finalizedToolCallIds.add(slot.block.id);
 				// Finalize in-place and strip the scratch buffer so replay only
 				// carries parsed arguments.
 				delete slot.block.partialJson;
@@ -734,6 +838,11 @@ export async function processResponsesStream<TApi extends Api>(
 					appendCustomToolCallInput(slot.block, item.input ?? getCustomToolCallInput(slot.block), true),
 				);
 				if (item.namespace !== undefined) slot.block.namespace = item.namespace;
+				if (finalizedToolCallIds.has(slot.block.id)) {
+					orphanedToolCalls.add(slot.block);
+					continue;
+				}
+				finalizedToolCallIds.add(slot.block.id);
 				delete slot.block.customInput;
 				stream.push({
 					type: "toolcall_end",
@@ -764,18 +873,51 @@ export async function processResponsesStream<TApi extends Api>(
 		throw new Error("OpenAI Responses stream ended before a terminal response event");
 	}
 	// The agent runs every tool call in the final message. Refuse to hand over calls whose
-	// output_item.done never arrived: their arguments may be cut off or mixed up, e.g. when a
-	// non-compliant server reuses or omits output_index. Finalized calls drop their scratch
-	// buffers, so a surviving buffer means this call never completed.
-	if (output.stopReason === "toolUse") {
-		for (const block of output.content) {
-			if (block.type !== "toolCall") continue;
-			const toolCall = block as StreamingToolCall;
-			if (toolCall.partialJson !== undefined || toolCall.customInput !== undefined) {
-				throw new Error(
-					`OpenAI Responses stream completed with an unfinished tool call: ${toolCall.name} (${toolCall.id})`,
-				);
+	// output_item.done never arrived and whose arguments never completed either: their
+	// arguments may be cut off or mixed up, e.g. when a non-compliant server reuses or
+	// omits output_index. A `*.done` arguments event is enough on its own — it carries the
+	// whole string — so a server that finalizes arguments but omits the single item event
+	// still runs. Both paths drop the scratch buffer when they mark a call complete, and a
+	// reused output_index unstamps the orphaned block, so a surviving buffer here means
+	// this call genuinely never finished.
+	const runsToolCalls = output.stopReason === "toolUse";
+	for (const [index, block] of output.content.entries()) {
+		if (block.type !== "toolCall") continue;
+		const toolCall = block as StreamingToolCall;
+		if (runsToolCalls && orphanedToolCalls.has(toolCall)) {
+			throw new Error(
+				`OpenAI Responses stream completed with an unfinished tool call: ${toolCall.name} (${toolCall.id})`,
+			);
+		}
+		if (argumentsComplete.has(toolCall)) {
+			// Module boundary reached without the item event that normally strips
+			// it: the arguments are complete, so this is a finished call, but the
+			// scratch buffer is streaming-only state and must not reach the
+			// journaled message. Clearing it here keeps replay clean for the same
+			// reason `output_item.done` does, and the terminal event is what a
+			// consumer rebuilds the call from, so it must not go missing either.
+			const streamed = toolCall.partialJson !== undefined || toolCall.customInput !== undefined;
+			delete toolCall.partialJson;
+			delete toolCall.customInput;
+			if (streamed && !finalizedToolCallIds.has(toolCall.id)) {
+				finalizedToolCallIds.add(toolCall.id);
+				stream.push({ type: "toolcall_end", contentIndex: index, toolCall, partial: output });
 			}
+			continue;
+		}
+		// A call that never completed keeps no scratch buffer in the message that
+		// gets journaled, whether this run executes it (rejected above) or not: a
+		// `length` stop hands the message back with `stopReason === "length"`, and
+		// the transport state has no meaning outside this function.
+		if (!runsToolCalls) {
+			delete toolCall.partialJson;
+			delete toolCall.customInput;
+			continue;
+		}
+		if (toolCall.partialJson !== undefined || toolCall.customInput !== undefined) {
+			throw new Error(
+				`OpenAI Responses stream completed with an unfinished tool call: ${toolCall.name} (${toolCall.id})`,
+			);
 		}
 	}
 }

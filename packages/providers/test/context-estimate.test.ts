@@ -64,6 +64,17 @@ describe("context token estimation", () => {
 		expect(assistant.usage).toBe(originalUsage);
 	});
 
+	it("keeps a 500K summary request inside the effective window at the 90% trigger", () => {
+		const summaryModel: Model<"openai-responses"> = { ...model, contextWindow: 500_000, maxTokens: 128_000 };
+		for (const estimatedInputTokens of [450_000, 390_000]) {
+			const context: Context = { estimatedInputTokens, messages: [] };
+			const maxTokens = buildBaseOptions(summaryModel, context, { maxTokens: 32_000 }).maxTokens;
+			expect(maxTokens).toBe(32_000);
+			expect(estimatedInputTokens + (maxTokens ?? 0) + 4_096).toBeLessThanOrEqual(500_000);
+		}
+		expect(buildBaseOptions(summaryModel, { estimatedInputTokens: 450_000, messages: [] }).maxTokens).toBe(45_904);
+	});
+
 	it("treats the request estimate as already including system and tools", () => {
 		const context: Context = {
 			estimatedInputTokens: 1_000,

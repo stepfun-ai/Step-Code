@@ -173,6 +173,38 @@ describe("Cache retention request options", () => {
 			expect(capturedPayload.system[0].cache_control).toBeUndefined();
 		});
 
+		async function captureAnthropicPayload(model: Model<"anthropic-messages">, cacheRetention?: "none" | "short") {
+			let capturedPayload: any = null;
+			try {
+				const s = streamAnthropic(model, context, {
+					apiKey: "fake-key",
+					...(cacheRetention ? { cacheRetention } : {}),
+					onPayload: stopAfterPayload((payload) => {
+						capturedPayload = payload;
+					}),
+				});
+				for await (const event of s) {
+					if (event.type === "error") break;
+				}
+			} catch {
+				// Expected to fail
+			}
+			return capturedPayload;
+		}
+
+		it("should use the model's default cacheRetention when the request sets none", async () => {
+			const payload = await captureAnthropicPayload({ ...anthropicModel(), cacheRetention: "long" });
+			expect(payload).not.toBeNull();
+			expect(payload.system[0].cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+			expect(payload.messages.at(-1).content.at(-1).cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+		});
+
+		it("should let a request cacheRetention override the model default", async () => {
+			const model = { ...anthropicModel(), cacheRetention: "long" as const };
+			expect((await captureAnthropicPayload(model, "none")).system[0].cache_control).toBeUndefined();
+			expect((await captureAnthropicPayload(model, "short")).system[0].cache_control).toEqual({ type: "ephemeral" });
+		});
+
 		it("should add cache_control to string user messages", async () => {
 			const baseModel = anthropicModel();
 			let capturedPayload: any = null;
@@ -197,6 +229,36 @@ describe("Cache retention request options", () => {
 			expect(Array.isArray(lastMessage.content)).toBe(true);
 			const lastBlock = lastMessage.content[lastMessage.content.length - 1];
 			expect(lastBlock.cache_control).toEqual({ type: "ephemeral" });
+		});
+
+		it("should place the marker on the shared message when the final write is skipped", async () => {
+			const shared = {
+				...context,
+				messages: [
+					{ role: "user" as const, content: "first", timestamp: Date.now() },
+					{ role: "user" as const, content: "second", timestamp: Date.now() },
+				],
+			};
+			let capturedPayload: any = null;
+			try {
+				const s = streamAnthropic(anthropicModel(), shared, {
+					apiKey: "fake-key",
+					skipFinalCacheWrite: true,
+					onPayload: stopAfterPayload((payload) => {
+						capturedPayload = payload;
+					}),
+				});
+				for await (const event of s) {
+					if (event.type === "error") break;
+				}
+			} catch {
+				// Expected to fail
+			}
+
+			expect(capturedPayload).not.toBeNull();
+			const messages = capturedPayload.messages;
+			expect(messages.at(-2).content.at(-1).cache_control).toEqual({ type: "ephemeral" });
+			expect(messages.at(-1).content.at(-1).cache_control).toBeUndefined();
 		});
 
 		it("should set 1h cache TTL when cacheRetention is long", async () => {

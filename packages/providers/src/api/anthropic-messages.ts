@@ -32,6 +32,7 @@ import { splitDeferredTools } from "../utils/deferred-tools.ts";
 import { classifyProviderError, ProviderStreamError } from "../utils/error-kind.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { headersToRecord } from "../utils/headers.ts";
+import { requireImageData } from "../utils/image-attachments.ts";
 import { parseFinalToolArguments, parseJsonWithRepair, parseStreamingJson } from "../utils/json-parse.ts";
 import { getPiUserAgent, type UserAgentClient } from "../utils/pi-user-agent.ts";
 import { providerRetryAfterMs, retryProviderRequest } from "../utils/provider-retry.ts";
@@ -39,14 +40,20 @@ import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 
 import { getJsonSchemaToolParameters, resolveJsonSchemaStrictSampling } from "./constrained-sampling.ts";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
-import { adjustMaxTokensForThinking, buildBaseOptions, clampMaxTokensToContext } from "./simple-options.ts";
-import { transformMessages } from "./transform-messages.ts";
+import { reportRequestDiagnostics } from "./request-diagnostics.ts";
+import {
+	adjustMaxTokensForThinking,
+	buildBaseOptions,
+	clampMaxTokensToContext,
+	resolveCacheRetention,
+} from "./simple-options.ts";
+import { transformMessagesWithDiagnostics } from "./transform-messages.ts";
 
 function getCacheControl(
 	model: Model<"anthropic-messages">,
 	cacheRetention?: CacheRetention,
 ): { retention: CacheRetention; cacheControl?: CacheControlEphemeral } {
-	const retention = cacheRetention ?? "short";
+	const retention = resolveCacheRetention(model, { cacheRetention });
 	if (retention === "none") {
 		return { retention };
 	}
@@ -94,7 +101,7 @@ function convertContentBlocks(content: (TextContent | ImageContent)[]):
 			source: {
 				type: "base64" as const,
 				media_type: block.mimeType as "image/jpeg" | "image/png" | "image/gif" | "image/webp",
-				data: block.data,
+				data: requireImageData(block),
 			},
 		};
 	});
@@ -499,7 +506,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					});
 				}
 
-				const cacheRetention = options?.cacheRetention ?? "short";
+				const cacheRetention = resolveCacheRetention(model, options);
 				const cacheSessionId = cacheRetention === "none" ? undefined : options?.sessionId;
 
 				client = createClient(
@@ -531,6 +538,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					maxRetries: options?.maxRetries,
 					maxRetryDelayMs: options?.maxRetryDelayMs,
 					signal: options?.signal,
+					onErrorResponse: (errorResponse) => options?.onErrorResponse?.(errorResponse, model),
 				},
 			);
 			await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
@@ -961,7 +969,12 @@ function buildParams(
 ): MessageCreateParamsStreamingWithFallbacks {
 	const { cacheControl } = getCacheControl(model, options?.cacheRetention);
 	const compat = getAnthropicCompat(model);
-	const transformedMessages = transformMessages(context.messages, model, normalizeToolCallId);
+	const { messages: transformedMessages, omissions } = transformMessagesWithDiagnostics(
+		context.messages,
+		model,
+		normalizeToolCallId,
+	);
+	reportRequestDiagnostics(options, omissions, model);
 	const normalizeToolName = (name: string) => name;
 	const toolPlacement = splitDeferredTools(
 		{ ...context, messages: transformedMessages },
@@ -983,6 +996,7 @@ function buildParams(
 			compat.allowEmptySignature,
 			deferredToolNames,
 			normalizeToolName,
+			options?.skipFinalCacheWrite === true,
 		),
 		max_tokens: options?.maxTokens ?? model.maxTokens,
 		stream: true,
@@ -1116,12 +1130,50 @@ function convertToolResult(
 	};
 }
 
+/**
+ * Mark a message's last cacheable block as a prompt-cache breakpoint. `roles` restricts which roles may
+ * carry the marker: a normal request only marks the trailing user message, while a summary request that
+ * must not write its appended instruction marks the shared message before it, assistant included.
+ */
+function markCacheBreakpoint(
+	message: MessageParam,
+	cacheControl: CacheControlEphemeral,
+	roles: readonly string[] = ["user"],
+): void {
+	if (!roles.includes(message.role)) return;
+	if (Array.isArray(message.content)) {
+		const scanBack = roles.length > 1;
+		for (let index = message.content.length - 1; index >= 0; index--) {
+			const block = message.content[index];
+			if (
+				block &&
+				(block.type === "text" ||
+					block.type === "image" ||
+					block.type === "tool_result" ||
+					block.type === "tool_use")
+			) {
+				(block as { cache_control?: CacheControlEphemeral }).cache_control = cacheControl;
+				return;
+			}
+			// A normal request marks only the trailing block, as it always has.
+			if (!scanBack) return;
+		}
+		return;
+	}
+	if (typeof message.content === "string") {
+		message.content = [
+			{ type: "text", text: message.content, cache_control: cacheControl },
+		] as MessageParam["content"];
+	}
+}
+
 function convertMessages(
 	transformedMessages: Message[],
 	cacheControl?: CacheControlEphemeral,
 	allowEmptySignature = false,
 	deferredToolNames: ReadonlySet<string> = new Set(),
 	normalizeToolName: (name: string) => string = (name) => name,
+	skipFinalCacheWrite = false,
 ): MessageParam[] {
 	const params: MessageParam[] = [];
 	const loadedToolNames = new Set<string>();
@@ -1150,7 +1202,7 @@ function convertMessages(
 							source: {
 								type: "base64",
 								media_type: item.mimeType as "image/jpeg" | "image/png" | "image/gif" | "image/webp",
-								data: item.data,
+								data: requireImageData(item),
 							},
 						};
 					}
@@ -1256,25 +1308,14 @@ function convertMessages(
 
 	// Add cache_control to the last user message to cache conversation history
 	if (cacheControl && params.length > 0) {
-		const lastMessage = params[params.length - 1];
-		if (lastMessage.role === "user") {
-			if (Array.isArray(lastMessage.content)) {
-				const lastBlock = lastMessage.content[lastMessage.content.length - 1];
-				if (
-					lastBlock &&
-					(lastBlock.type === "text" || lastBlock.type === "image" || lastBlock.type === "tool_result")
-				) {
-					(lastBlock as any).cache_control = cacheControl;
-				}
-			} else if (typeof lastMessage.content === "string") {
-				lastMessage.content = [
-					{
-						type: "text",
-						text: lastMessage.content,
-						cache_control: cacheControl,
-					},
-				] as any;
-			}
+		if (skipFinalCacheWrite) {
+			// The last message is the appended instruction; marking it would write a prefix that the
+			// next request never replays. Mark the last shared message instead, assistant included.
+			const shared = params.length >= 2 ? params[params.length - 2] : undefined;
+			if (shared) markCacheBreakpoint(shared, cacheControl, ["user", "assistant"]);
+		} else {
+			const lastMessage = params[params.length - 1];
+			markCacheBreakpoint(lastMessage, cacheControl);
 		}
 	}
 

@@ -40,6 +40,7 @@ import { classifyProviderError } from "../utils/error-kind.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { shortHash } from "../utils/hash.ts";
 import { headersToRecord } from "../utils/headers.ts";
+import { requireImageData } from "../utils/image-attachments.ts";
 import { parseFinalToolArguments, parseStreamingJson } from "../utils/json-parse.ts";
 import { getPiUserAgent, type UserAgentClient } from "../utils/pi-user-agent.ts";
 import { providerRetryAfterMs, retryProviderRequest } from "../utils/provider-retry.ts";
@@ -55,8 +56,14 @@ import {
 } from "./constrained-sampling.ts";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
-import { buildBaseOptions, clampThinkingBudgetToAnswerRoom, thinkingBudgetForLevel } from "./simple-options.ts";
-import { transformMessages } from "./transform-messages.ts";
+import { reportRequestDiagnostics } from "./request-diagnostics.ts";
+import {
+	buildBaseOptions,
+	clampThinkingBudgetToAnswerRoom,
+	resolveCacheRetention,
+	thinkingBudgetForLevel,
+} from "./simple-options.ts";
+import { transformMessagesWithDiagnostics } from "./transform-messages.ts";
 
 /**
  * Check if conversation messages contain tool calls or tool results.
@@ -168,6 +175,7 @@ export interface OpenAICompletionsOptions extends StreamOptions {
 
 export interface ConvertCompletionsMessagesOptions {
 	grammarToolInputProperties?: ReadonlyMap<string, string>;
+	onRequestDiagnostics?: StreamOptions["onRequestDiagnostics"];
 }
 
 interface OpenAICompatCacheControl {
@@ -334,7 +342,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 				context.tools,
 				compat.supportsOpenAIGrammarTools,
 			);
-			const cacheRetention = options?.cacheRetention ?? "short";
+			const cacheRetention = resolveCacheRetention(model, options);
 			const cacheSessionId = cacheRetention === "none" ? undefined : options?.sessionId;
 			const client = createClient(
 				model,
@@ -362,6 +370,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 					maxRetries: options?.maxRetries,
 					maxRetryDelayMs: options?.maxRetryDelayMs,
 					signal: options?.signal,
+					onErrorResponse: (errorResponse) => options?.onErrorResponse?.(errorResponse, model),
 				},
 			);
 			await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
@@ -803,13 +812,16 @@ function buildParams(
 	context: Context,
 	options?: OpenAICompletionsOptions,
 	compat: ResolvedOpenAICompletionsCompat = getCompat(model),
-	cacheRetention: CacheRetention = options?.cacheRetention ?? "short",
+	cacheRetention: CacheRetention = resolveCacheRetention(model, options),
 	grammarToolInputProperties: ReadonlyMap<string, string> = createGrammarToolInputProperties(
 		context.tools,
 		compat.supportsOpenAIGrammarTools,
 	),
 ) {
-	const messages = convertMessages(model, context, compat, { grammarToolInputProperties });
+	const messages = convertMessages(model, context, compat, {
+		grammarToolInputProperties,
+		onRequestDiagnostics: options?.onRequestDiagnostics,
+	});
 	const cacheControl = getCompatCacheControl(compat, cacheRetention);
 
 	const params: OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming = {
@@ -858,7 +870,10 @@ function buildParams(
 	}
 
 	if (cacheControl) {
-		applyAnthropicCacheControl(messages, params.tools, cacheControl);
+		// A summary that replays the conversation marks the last shared message, not the appended
+		// instruction: writing a breakpoint on a message the next request never replays bills a
+		// cache write for nothing.
+		applyAnthropicCacheControl(messages, params.tools, cacheControl, options?.skipFinalCacheWrite === true);
 	}
 
 	if (options?.toolChoice) {
@@ -1080,10 +1095,11 @@ function applyAnthropicCacheControl(
 	messages: ChatCompletionMessageParam[],
 	tools: OpenAI.Chat.Completions.ChatCompletionTool[] | undefined,
 	cacheControl: OpenAICompatCacheControl,
+	skipFinalCacheWrite = false,
 ): void {
 	addCacheControlToSystemPrompt(messages, cacheControl);
 	addCacheControlToLastTool(tools, cacheControl);
-	addCacheControlToLastConversationMessage(messages, cacheControl);
+	addCacheControlToLastConversationMessage(messages, cacheControl, skipFinalCacheWrite);
 }
 
 function addCacheControlToSystemPrompt(
@@ -1101,8 +1117,12 @@ function addCacheControlToSystemPrompt(
 function addCacheControlToLastConversationMessage(
 	messages: ChatCompletionMessageParam[],
 	cacheControl: OpenAICompatCacheControl,
+	skipFinalCacheWrite = false,
 ): void {
-	for (let i = messages.length - 1; i >= 0; i--) {
+	// The final message is the summary instruction when skipping; start one earlier, as the
+	// Anthropic Messages transport does.
+	const start = skipFinalCacheWrite ? messages.length - 2 : messages.length - 1;
+	for (let i = start; i >= 0; i--) {
 		const message = messages[i];
 		if (message.role === "user" || message.role === "assistant" || message.role === "tool") {
 			if (addCacheControlToMessage(message, cacheControl)) {
@@ -1214,7 +1234,12 @@ export function convertMessages(
 		return id;
 	};
 
-	const transformedMessages = transformMessages(context.messages, model, (id) => normalizeToolCallId(id));
+	const { messages: transformedMessages, omissions } = transformMessagesWithDiagnostics(
+		context.messages,
+		model,
+		(id) => normalizeToolCallId(id),
+	);
+	reportRequestDiagnostics(options, omissions, model);
 
 	if (context.systemPrompt) {
 		const useDeveloperRole = model.reasoning && compat.supportsDeveloperRole;
@@ -1252,7 +1277,7 @@ export function convertMessages(
 						return {
 							type: "image_url",
 							image_url: {
-								url: `data:${item.mimeType};base64,${item.data}`,
+								url: `data:${item.mimeType};base64,${requireImageData(item)}`,
 							},
 						} satisfies ChatCompletionContentPartImage;
 					}
@@ -1419,7 +1444,7 @@ export function convertMessages(
 							imageBlocks.push({
 								type: "image_url",
 								image_url: {
-									url: `data:${block.mimeType};base64,${block.data}`,
+									url: `data:${block.mimeType};base64,${requireImageData(block)}`,
 								},
 							});
 						}

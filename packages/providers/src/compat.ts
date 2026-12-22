@@ -11,6 +11,7 @@
  */
 
 export * from "./api/anthropic-messages.lazy.ts";
+export * from "./api/google-generative-ai.lazy.ts";
 export * from "./api/openai-completions.lazy.ts";
 export * from "./api/openai-responses.lazy.ts";
 export * from "./env-api-keys.ts";
@@ -18,6 +19,7 @@ export * from "./index.ts";
 export * from "./legacy-api-aliases.ts";
 
 import { anthropicMessagesApi } from "./api/anthropic-messages.lazy.ts";
+import { googleGenerativeAIApi } from "./api/google-generative-ai.lazy.ts";
 import { openAICompletionsApi } from "./api/openai-completions.lazy.ts";
 import { openAIResponsesApi } from "./api/openai-responses.lazy.ts";
 import { getEnvApiKey } from "./env-api-keys.ts";
@@ -159,6 +161,7 @@ export function registerFauxProvider(options: RegisterFauxProviderOptions = {}):
 
 const BUILTIN_APIS: [Api, ProviderStreams][] = [
 	["anthropic-messages", anthropicMessagesApi()],
+	["google-generative-ai", googleGenerativeAIApi()],
 	["openai-completions", openAICompletionsApi()],
 	["openai-responses", openAIResponsesApi()],
 ];

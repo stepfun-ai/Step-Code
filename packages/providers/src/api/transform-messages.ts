@@ -4,6 +4,7 @@ import type {
 	ImageContent,
 	Message,
 	Model,
+	RequestMediaOmission,
 	TextContent,
 	ToolCall,
 	ToolResultMessage,
@@ -32,28 +33,37 @@ function replaceImagesWithPlaceholder(content: (TextContent | ImageContent)[], p
 	return result;
 }
 
-function downgradeUnsupportedImages<TApi extends Api>(messages: Message[], model: Model<TApi>): Message[] {
+function downgradeUnsupportedImages<TApi extends Api>(
+	messages: Message[],
+	model: Model<TApi>,
+): { messages: Message[]; omissions: RequestMediaOmission[] } {
 	if (model.input.includes("image")) {
-		return messages;
+		return { messages, omissions: [] };
 	}
 
-	return messages.map((msg) => {
-		if (msg.role === "user" && Array.isArray(msg.content)) {
-			return {
-				...msg,
-				content: replaceImagesWithPlaceholder(msg.content, NON_VISION_USER_IMAGE_PLACEHOLDER),
-			};
-		}
-
-		if (msg.role === "toolResult") {
-			return {
-				...msg,
-				content: replaceImagesWithPlaceholder(msg.content, NON_VISION_TOOL_IMAGE_PLACEHOLDER),
-			};
-		}
-
-		return msg;
+	const omissions: RequestMediaOmission[] = [];
+	const projected = messages.map((msg, messageIndex) => {
+		if (msg.role !== "user" && msg.role !== "toolResult") return msg;
+		if (!Array.isArray(msg.content)) return msg;
+		const count = msg.content.filter((block) => block.type === "image").length;
+		if (count === 0) return msg;
+		omissions.push({
+			type: "media_omitted",
+			mediaType: "image",
+			reason: "unsupported_input",
+			messageIndex,
+			messageRole: msg.role,
+			count,
+		});
+		return {
+			...msg,
+			content: replaceImagesWithPlaceholder(
+				msg.content,
+				msg.role === "user" ? NON_VISION_USER_IMAGE_PLACEHOLDER : NON_VISION_TOOL_IMAGE_PLACEHOLDER,
+			),
+		};
 	});
+	return { messages: projected, omissions };
 }
 
 /**
@@ -61,23 +71,26 @@ function downgradeUnsupportedImages<TApi extends Api>(messages: Message[], model
  * OpenAI Responses API generates IDs that are 450+ chars with special characters like `|`.
  * Anthropic APIs require IDs matching ^[a-zA-Z0-9_-]+$ (max 64 chars).
  */
-export function transformMessages<TApi extends Api>(
+export function transformMessagesWithDiagnostics<TApi extends Api>(
 	messages: Message[],
 	model: Model<TApi>,
 	normalizeToolCallId?: (id: string, model: Model<TApi>, source: AssistantMessage) => string,
-): Message[] {
+): { messages: Message[]; omissions: RequestMediaOmission[] } {
 	// Build a map of original tool call IDs to normalized IDs
 	const toolCallIdMap = new Map<string, string>();
 	// Normalize null/undefined content from untyped callers (custom tools, hand-built
 	// histories, old session files) so downstream code can rely on the type contract.
 	const normalizedMessages = messages.map((msg) => (msg.content == null ? { ...msg, content: [] } : msg));
-	const imageAwareMessages = downgradeUnsupportedImages(normalizedMessages, model);
+	const { messages: imageAwareMessages, omissions } = downgradeUnsupportedImages(normalizedMessages, model);
 
 	// First pass: transform messages (unsupported image downgrade, thinking blocks, tool call ID normalization)
 	const transformed = imageAwareMessages.map((msg) => {
-		// User messages pass through unchanged
+		// User messages pass through unchanged, except that an image-only prompt carries
+		// a blank text block beside its images, which vendors may reject.
 		if (msg.role === "user") {
-			return msg;
+			if (!Array.isArray(msg.content)) return msg;
+			const kept = msg.content.filter((block) => block.type !== "text" || block.text.trim().length > 0);
+			return kept.length > 0 && kept.length < msg.content.length ? { ...msg, content: kept } : msg;
 		}
 
 		// Handle toolResult messages - normalize toolCallId if we have a mapping
@@ -219,5 +232,13 @@ export function transformMessages<TApi extends Api>(
 	// If the conversation ends with unresolved tool calls, synthesize results now.
 	insertSyntheticToolResults();
 
-	return result;
+	return { messages: result, omissions };
+}
+
+export function transformMessages<TApi extends Api>(
+	messages: Message[],
+	model: Model<TApi>,
+	normalizeToolCallId?: (id: string, model: Model<TApi>, source: AssistantMessage) => string,
+): Message[] {
+	return transformMessagesWithDiagnostics(messages, model, normalizeToolCallId).messages;
 }

@@ -72,7 +72,7 @@ vi.mock("openai", () => {
 
 async function capturePayload(
 	model: Model<"openai-completions">,
-	options?: { cacheRetention?: "none" | "short" | "long" },
+	options?: { cacheRetention?: "none" | "short" | "long"; skipFinalCacheWrite?: boolean },
 	messages?: Message[],
 ): Promise<CapturedParams> {
 	const timestamp = Date.now();
@@ -150,6 +150,54 @@ describe("openai-completions cacheControlFormat", () => {
 
 		const params = await capturePayload(model);
 		expectAnthropicCacheMarkers(params);
+	});
+
+	it("moves the conversation breakpoint off the appended instruction when the final write is skipped", async () => {
+		const model: Model<"openai-completions"> = {
+			id: "custom-qwen",
+			name: "Custom Qwen",
+			api: "openai-completions",
+			provider: "openrouter",
+			baseUrl: "https://example.com/v1",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200000,
+			maxTokens: 32000,
+			compat: { cacheControlFormat: "anthropic" },
+		};
+		const timestamp = Date.now();
+
+		const params = await capturePayload(model, { skipFinalCacheWrite: true }, [
+			{ role: "user", content: "summarize this session", timestamp },
+			{
+				role: "assistant",
+				content: [{ type: "text", text: "working on it" }],
+				api: "openai-completions",
+				provider: "openrouter",
+				model: "custom-qwen",
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: timestamp + 1,
+			},
+			{ role: "user", content: "Respond with TEXT ONLY", timestamp: timestamp + 2 },
+		]);
+
+		const instruction = params.messages[params.messages.length - 1];
+		expect(instruction.role).toBe("user");
+		expect((instruction.content as TextPart[])[0]?.cache_control).toBeUndefined();
+
+		// The last message the next request would replay carries the breakpoint instead.
+		const shared = params.messages[params.messages.length - 2];
+		expect(shared.role).toBe("assistant");
+		expect((shared.content as TextPart[])[0]?.cache_control).toEqual({ type: "ephemeral" });
 	});
 
 	it("omits Anthropic-style cache markers when cacheRetention is none", async () => {

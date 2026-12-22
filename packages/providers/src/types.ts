@@ -1,5 +1,6 @@
 import type { TelemetryContext } from "@step-harness/telemetry";
 import type { AnthropicOptions } from "./api/anthropic-messages.ts";
+import type { GoogleOptions } from "./api/google-generative-ai.ts";
 import type { OpenAICompletionsOptions } from "./api/openai-completions.ts";
 import type { OpenAIResponsesOptions } from "./api/openai-responses.ts";
 import type { AssistantMessageDiagnostic } from "./utils/diagnostics.ts";
@@ -10,7 +11,7 @@ import type { UserAgentClient } from "./utils/pi-user-agent.ts";
 
 export type { AssistantMessageEventStream } from "./utils/event-stream.ts";
 
-export type KnownApi = "openai-completions" | "openai-responses" | "anthropic-messages";
+export type KnownApi = "openai-completions" | "openai-responses" | "anthropic-messages" | "google-generative-ai";
 
 export type Api = KnownApi | (string & {});
 
@@ -132,6 +133,13 @@ export interface ProviderRequestOptions<TModel = Model<Api>> {
 	 */
 	onResponse?: (response: ProviderResponse, model: TModel) => void | Promise<void>;
 	/**
+	 * Optional callback invoked for every HTTP error response a provider request
+	 * receives, including attempts that client-side retry will repeat. Successful
+	 * responses go to `onResponse` only. Best effort: a throwing callback never
+	 * changes retry or error behavior.
+	 */
+	onErrorResponse?: (response: ProviderResponse, model: TModel) => void | Promise<void>;
+	/**
 	 * Optional custom HTTP headers to include in API requests.
 	 * Merged with provider defaults; caller values override default headers.
 	 * On AWS Bedrock these are injected via a Smithy `build`-step middleware so
@@ -160,7 +168,26 @@ export interface ProviderRequestOptions<TModel = Model<Api>> {
 	maxRetryDelayMs?: number;
 }
 
+/** A request-local content omission made to satisfy the active model's capabilities. */
+export interface RequestMediaOmission {
+	type: "media_omitted";
+	mediaType: "image";
+	reason: "unsupported_input";
+	/** Index into the original Context.messages array. */
+	messageIndex: number;
+	messageRole: "user" | "toolResult";
+	/** Number of image blocks removed from this message. */
+	count: number;
+}
+
+export type RequestDiagnostic = RequestMediaOmission;
+
 export interface StreamOptions extends ProviderRequestOptions<Model<Api>> {
+	/**
+	 * Optional request-projection diagnostic, invoked before payload dispatch.
+	 * Observability only: implementations isolate callback failures.
+	 */
+	onRequestDiagnostics?: (diagnostics: readonly RequestDiagnostic[], model: Model<Api>) => void | Promise<void>;
 	/**
 	 * Optional callback invoked after an HTTP response is received and before
 	 * its body stream is consumed.
@@ -186,6 +213,13 @@ export interface StreamOptions extends ProviderRequestOptions<Model<Api>> {
 	 * Default: "short".
 	 */
 	cacheRetention?: CacheRetention;
+	/**
+	 * Place the prompt-cache marker on the last *shared* message instead of the last message.
+	 * A summary request appends an instruction that no later request replays, so marking it would
+	 * write a cache entry for a prefix that is discarded as soon as the summary lands. Providers
+	 * that send no cache markers ignore this.
+	 */
+	skipFinalCacheWrite?: boolean;
 	/**
 	 * Optional session identifier for providers that support session-based caching.
 	 * Providers can use this to enable prompt caching, request routing, or other
@@ -226,6 +260,7 @@ export type DeferredCancelOptions = ProviderRequestOptions<Model<Api>>;
  */
 export interface ApiOptionsMap {
 	"anthropic-messages": AnthropicOptions;
+	"google-generative-ai": GoogleOptions;
 	"openai-completions": OpenAICompletionsOptions;
 	"openai-responses": OpenAIResponsesOptions;
 }
@@ -310,10 +345,38 @@ export interface ThinkingContent {
 	redacted?: boolean;
 }
 
+/**
+ * A stored image an {@link ImageContent} names instead of carrying its bytes.
+ * Hosts write image bytes once to a content-addressed store and keep only this
+ * in history and memory; a request reads the bytes through the resolver set
+ * with `setImageAttachmentResolver` (see `resolveContextImages`).
+ */
+export interface ImageAttachmentRef {
+	/** Content address of the stored bytes, `sha256:<64 hex>`. */
+	id: string;
+	/** Decoded byte length of the stored image. */
+	bytes: number;
+	/** Intrinsic pixel size, when the format's header could be read; lets a renderer describe the image unread. */
+	width?: number;
+	height?: number;
+	/**
+	 * Identity of this occurrence in history. The same stored image read twice
+	 * is two occurrences, so a decision about one (an offload) leaves the other.
+	 */
+	occurrence: string;
+}
+
+/**
+ * An image block: inline base64 `data`, or an `attachment` reference whose
+ * bytes are read when a request is built. Exactly one of the two is the
+ * source; a resolved request copy carries both.
+ */
 export interface ImageContent {
 	type: "image";
-	data: string; // base64 encoded image data
+	/** Base64 encoded image data; absent when only `attachment` names the bytes. */
+	data?: string;
 	mimeType: string; // e.g., "image/jpeg", "image/png"
+	attachment?: ImageAttachmentRef;
 }
 
 export interface ToolCall {
@@ -813,6 +876,12 @@ export interface Model<TApi extends Api> {
 	maxTokens: number;
 	/** Default sampling parameters for this model. See {@link StreamOptions.samplingParams}; per-request keys override these. */
 	samplingParams?: Record<string, unknown>;
+	/**
+	 * Default prompt-cache retention for requests to this model. A request's
+	 * {@link StreamOptions.cacheRetention} takes precedence; when both are unset
+	 * adapters use `"short"`.
+	 */
+	cacheRetention?: CacheRetention;
 	headers?: Record<string, string>;
 	/** Compatibility overrides for OpenAI-compatible APIs. If not set, auto-detected from baseUrl. */
 	compat?: TApi extends "openai-completions"

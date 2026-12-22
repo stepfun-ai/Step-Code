@@ -32,7 +32,8 @@ export async function normalizeToolResultImages(
 	let changed = false;
 
 	for (const block of content) {
-		if (block.type !== "image") {
+		// Already stored as an attachment: it was normalized when it was stored.
+		if (block.type !== "image" || typeof block.data !== "string") {
 			normalized.push(block);
 			continue;
 		}
