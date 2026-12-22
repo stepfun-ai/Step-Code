@@ -18,9 +18,16 @@ import { liveSubagentSessions } from "../src/features/subagent/lane-lifecycle.ts
 import {
 	buildSubagentChildEnv,
 	createSubagentRpcSession,
+	exitErrorMessage,
 	resolveSubagentTurnIdleTimeoutMs,
 } from "../src/features/subagent/rpc-adapter.ts";
 import { WORKFLOW_ACL_ENV } from "../src/features/workflow/acl-extension.ts";
+import {
+	SUBAGENT_NO_STEP_ROUTE_ENV,
+	SUBAGENT_SEARCH_URL_ENV,
+	SUBAGENT_STEP_API_KEY_ENV,
+	SUBAGENT_STEP_API_URL_ENV,
+} from "../src/step/subagent-route.ts";
 
 const agent: StepAgentConfig = {
 	name: "general",
@@ -47,9 +54,16 @@ function runInput(overrides: Partial<StepSubagentRunInput> = {}): StepSubagentRu
 	return { agent, task: "do the thing", cwd: process.cwd(), ...overrides };
 }
 
-function envFor(input: StepSubagentRunInput = runInput(), command = "step"): NodeJS.ProcessEnv {
-	return buildSubagentChildEnv(input, { command, args: [] });
+function envFor(overrides: Partial<StepSubagentRunInput> = {}, command = "step"): NodeJS.ProcessEnv {
+	return buildSubagentChildEnv(runInput(overrides), { command, args: [] });
 }
+
+test("a subagent keeps an embedding host's client marker", () => {
+	vi.stubEnv("STEP_CLIENT", "custom-client");
+	const env = envFor();
+	expect(env[CHILD_MARKER]).toBe("1");
+	expect(env.STEP_CLIENT).toBe("custom-client");
+});
 
 // Regression: `subagent -> workflow` used to be ungated because
 // STEP_DISABLE_WORKFLOW was keyed off `workflowAcl`, a permission payload rather
@@ -62,7 +76,7 @@ test("every rpc child is barred from fanning out again, with or without a workfl
 	expect(plain[CHILD_MARKER]).toBe("1");
 	expect(plain.STEP_DISABLE_WORKFLOW).toBe("1");
 
-	const nested = envFor(runInput({ workflowAcl: { baseCwd: "/repo" } }));
+	const nested = envFor({ workflowAcl: { baseCwd: "/repo" } });
 	expect(nested[CHILD_MARKER]).toBe("1");
 	expect(nested.STEP_DISABLE_WORKFLOW).toBe("1");
 });
@@ -114,7 +128,7 @@ test("every rpc child is stripped of scheduling authority", () => {
 });
 
 test("a child stamps its session header from the child env; a user session stays unmarked", async () => {
-	const env = envFor(runInput({ parentSessionId: "parent-1" }));
+	const env = envFor({ parentSessionId: "parent-1" });
 	expect(childSessionHeader(env)).toEqual({ origin: "subagent", parentSessionId: "parent-1" });
 	expect(childSessionHeader({})).toEqual({});
 
@@ -130,7 +144,7 @@ test("a child stamps its session header from the child env; a user session stays
 });
 
 test("a child's session header names the parent tool call that spawned it", async () => {
-	const env = envFor(runInput({ parentSessionId: "parent-1", parentToolCallId: "toolu_spawn" }));
+	const env = envFor({ parentSessionId: "parent-1", parentToolCallId: "toolu_spawn" });
 	expect(env[PARENT_TOOL_CALL_ID_ENV]).toBe("toolu_spawn");
 	expect(childSessionHeader(env)).toEqual({
 		origin: "subagent",
@@ -145,10 +159,31 @@ test("a child's session header names the parent tool call that spawned it", asyn
 	expect(envFor()[PARENT_TOOL_CALL_ID_ENV]).toBeUndefined();
 });
 
+test("a parent route reaches the child only through its dedicated variables", () => {
+	const search = "https://api.test.com/v1/search";
+	const routed = envFor({ childRoute: { apiBaseUrl: "https://api.test.com/v1", searchUrl: search, apiKey: "k" } });
+	expect(routed[SUBAGENT_STEP_API_URL_ENV]).toBe("https://api.test.com/v1");
+	expect(routed[SUBAGENT_SEARCH_URL_ENV]).toBe(search);
+	expect(routed[SUBAGENT_STEP_API_KEY_ENV]).toBe("k");
+
+	const plain = envFor();
+	expect(plain[SUBAGENT_STEP_API_URL_ENV]).toBeUndefined();
+	expect(plain[SUBAGENT_SEARCH_URL_ENV]).toBeUndefined();
+	expect(plain[SUBAGENT_STEP_API_KEY_ENV]).toBeUndefined();
+});
+
+test("a parent without a Step route tells the child to use no Step credential", () => {
+	const env = envFor({ childRoute: null });
+	expect(env[SUBAGENT_NO_STEP_ROUTE_ENV]).toBe("1");
+	expect(env[SUBAGENT_STEP_API_URL_ENV]).toBeUndefined();
+	expect(env[SUBAGENT_STEP_API_KEY_ENV]).toBeUndefined();
+	expect(envFor()[SUBAGENT_NO_STEP_ROUTE_ENV]).toBeUndefined();
+});
+
 test("a workflow ACL is forwarded, and a stale inherited one is cleared", () => {
 	vi.stubEnv(WORKFLOW_ACL_ENV, JSON.stringify({ baseCwd: "/inherited" }));
 
-	const nested = envFor(runInput({ workflowAcl: { baseCwd: "/repo", readOnly: ["/repo/src"] } }));
+	const nested = envFor({ workflowAcl: { baseCwd: "/repo", readOnly: ["/repo/src"] } });
 	expect(JSON.parse(String(nested[WORKFLOW_ACL_ENV]))).toEqual({
 		baseCwd: "/repo",
 		readOnly: ["/repo/src"],
@@ -157,6 +192,64 @@ test("a workflow ACL is forwarded, and a stale inherited one is cleared", () => 
 	// Node's spawn drops undefined env values, so this clears the parent's ACL
 	// instead of leaking it to a child that was not spawned by a workflow.
 	expect(envFor()[WORKFLOW_ACL_ENV]).toBeUndefined();
+});
+
+// Regression: a host launched with a relative TSX_TSCONFIG_PATH=../../tsconfig.json
+// spawns a child in the session cwd, where tsx could not
+// find that file and exited 1 before the CLI started.
+test("a relative tsx tsconfig path is anchored to the parent cwd; absolute and unset stay as they are", () => {
+	vi.stubEnv("TSX_TSCONFIG_PATH", "../../tsconfig.json");
+	expect(envFor().TSX_TSCONFIG_PATH).toBe(path.resolve("../../tsconfig.json"));
+
+	vi.stubEnv("TSX_TSCONFIG_PATH", "/abs/tsconfig.json");
+	expect(envFor().TSX_TSCONFIG_PATH).toBe("/abs/tsconfig.json");
+
+	vi.stubEnv("TSX_TSCONFIG_PATH", "");
+	expect(envFor().TSX_TSCONFIG_PATH).toBe("");
+});
+
+// A child must not inherit the host's own launch mode. An Electron host runs as
+// Electron's Node, and that flag then reaches everything the child spawns — a
+// shell, an editor — where it is wrong. The one exception is the child that *is*
+// our Electron binary running a script, which only starts at all with the flag.
+test("a child starts from a clean environment, and only our own binary asks for Node mode", () => {
+	const stubElectron = (version: string | undefined): void => {
+		const versions = process.versions as unknown as Record<string, string | undefined>;
+		if (version === undefined) delete versions.electron;
+		else versions.electron = version;
+	};
+	const original = process.versions.electron;
+	vi.stubEnv("ELECTRON_RUN_AS_NODE", "1");
+	vi.stubEnv("NODE_OPTIONS", "--require=/preload.cjs --inspect=9229");
+	try {
+		stubElectron(undefined);
+		// A host that inherited the flag cleans it out: a plain Node child never gets it.
+		expect(envFor().ELECTRON_RUN_AS_NODE).toBeUndefined();
+
+		stubElectron("44.7.0");
+		// The `step` binary case: someone else's executable, so no flag either.
+		expect(envFor({}, "step").ELECTRON_RUN_AS_NODE).toBeUndefined();
+		// The Electron case: our own executable needs it, or it starts as an application.
+		const electronEnv = envFor({}, process.execPath);
+		expect(electronEnv.ELECTRON_RUN_AS_NODE).toBe("1");
+		expect(electronEnv.NODE_OPTIONS).toBe("--require=/preload.cjs");
+	} finally {
+		stubElectron(original);
+	}
+});
+
+test("an exit-code error carries a bounded, redacted stderr tail", () => {
+	expect(exitErrorMessage(1, "  \n")).toBe("Subagent exited with code 1");
+
+	const message = exitErrorMessage(1, "Error: Cannot resolve tsconfig at path: /x/tsconfig.json\n");
+	expect(message).toBe("Subagent exited with code 1:\nError: Cannot resolve tsconfig at path: /x/tsconfig.json");
+
+	const long = exitErrorMessage(2, `${"a".repeat(5_000)}LAST LINE`);
+	expect(long.endsWith("LAST LINE")).toBe(true);
+	expect(long.length).toBeLessThan(2_100);
+
+	const secret = exitErrorMessage(1, "Authorization: Bearer sk-abcdefghijklmnopqrstuvwxyz0123456789");
+	expect(secret).not.toContain("sk-abcdefghijklmnopqrstuvwxyz0123456789");
 });
 
 test("turn idle timeout honors the env override and rejects junk", () => {
@@ -270,48 +363,17 @@ test("the wall-clock limit ends a turn even while the child keeps streaming", as
 	}
 }, 20_000);
 
-// A child must not inherit the host's own launch mode. Desktop runs the host as
-// Electron's Node, and that flag then reaches everything the child spawns — a
-// shell, an editor — where it is wrong. The one exception is the child that *is*
-// our Electron binary running a script, which only starts at all with the flag.
-test("a child starts from a clean environment, and only our own binary asks for Node mode", () => {
-	const stubElectron = (version: string | undefined): void => {
-		const versions = process.versions as unknown as Record<string, string | undefined>;
-		if (version === undefined) delete versions.electron;
-		else versions.electron = version;
-	};
-	const original = process.versions.electron;
-	vi.stubEnv("ELECTRON_RUN_AS_NODE", "1");
-	vi.stubEnv("NODE_OPTIONS", "--require=/preload.cjs");
-	try {
-		stubElectron(undefined);
-		// A host that inherited the flag cleans it out: a plain Node child never gets it.
-		expect(envFor().ELECTRON_RUN_AS_NODE).toBeUndefined();
-
-		stubElectron("44.7.0");
-		// The `step` binary case: someone else's executable, so no flag either.
-		expect(buildSubagentChildEnv(runInput(), { command: "step", args: [] }).ELECTRON_RUN_AS_NODE).toBeUndefined();
-		// The Electron case: our own executable needs it, or it starts as an application.
-		const electronEnv = buildSubagentChildEnv(runInput(), { command: process.execPath, args: [] });
-		expect(electronEnv.ELECTRON_RUN_AS_NODE).toBe("1");
-		expect(electronEnv.NODE_OPTIONS).toBe("--require=/preload.cjs");
-	} finally {
-		stubElectron(original);
-	}
-});
-
-// A plain Node/step host that merely inherited a stray selector must not be
-// mistaken for Electron. A standalone `step` is not named node/bun, so its
-// invocation is execPath and would otherwise receive the flag again.
+// The reviewer's probe: a plain Node/step host that merely *inherited* a stray
+// ELECTRON_RUN_AS_NODE must not be mistaken for Electron. If it were, the child it
+// spawns would be handed the flag, and the CLI's own basename check makes this path
+// real (a standalone `step` is not named node/bun, so the invocation is execPath).
 test("a stray inherited selector does not make a plain host add the flag back", () => {
 	const versions = process.versions as unknown as Record<string, string | undefined>;
 	const original = versions.electron;
 	vi.stubEnv("ELECTRON_RUN_AS_NODE", "1");
 	try {
 		delete versions.electron;
-		expect(
-			buildSubagentChildEnv(runInput(), { command: process.execPath, args: [] }).ELECTRON_RUN_AS_NODE,
-		).toBeUndefined();
+		expect(envFor({}, process.execPath).ELECTRON_RUN_AS_NODE).toBeUndefined();
 	} finally {
 		if (original === undefined) delete versions.electron;
 		else versions.electron = original;

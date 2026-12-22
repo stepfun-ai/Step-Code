@@ -411,6 +411,53 @@ describe("the guard can be turned off", () => {
 	});
 });
 
+describe("a pending user decision", () => {
+	it("honors stop even when the guard is disabled while the dialog is open", async () => {
+		const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+		const pi = {
+			on(name: string, handler: (event: unknown, ctx: unknown) => unknown) {
+				handlers.set(name, handler);
+			},
+		} as unknown as ExtensionAPI;
+		let enabled = true;
+		let resolveChoice!: (choice: "stop") => void;
+		const guard = createRepeatToolCallGuard(pi, {
+			enabled: () => enabled,
+			clarify: () =>
+				new Promise<"stop">((resolve) => {
+					resolveChoice = resolve;
+				}),
+		});
+		const fire = (name: string, event: unknown): unknown => handlers.get(name)?.(event, {} as ExtensionContext);
+		for (let run = 1; run <= REPEAT_REFUSE_AFTER; run++) {
+			fire("message_end", {
+				message: {
+					role: "assistant",
+					content: [{ type: "toolCall", id: `r${run}`, name: "read_file", arguments: { path: "a.md" } }],
+				},
+			});
+			fire("tool_result", {
+				toolCallId: `r${run}`,
+				toolName: "read_file",
+				content: [{ type: "text", text: "alpha" }],
+				isError: false,
+			});
+			fire("turn_end", {});
+		}
+		fire("message_end", {
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", id: "refused", name: "read_file", arguments: { path: "a.md" } }],
+			},
+		});
+
+		const pending = guard.decide("refused", {} as ExtensionContext);
+		enabled = false;
+		resolveChoice("stop");
+		await expect(pending).resolves.toMatchObject({ block: true, terminate: true, stopTurn: true });
+	});
+});
+
 describe("identities", () => {
 	it("separates calls by tool and by every argument", () => {
 		expect(callIdentity("read_file", { path: "a" })).not.toBe(callIdentity("read_file", { path: "b" }));

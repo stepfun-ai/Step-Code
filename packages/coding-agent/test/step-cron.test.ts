@@ -9,8 +9,10 @@ import {
 	type CronDelivery,
 	CronFileStore,
 	type CronJob,
+	type CronTaskChange,
 	createStepCronExtension,
 	SimpleCronExpression,
+	STEP_CRON_JOBS_CHANNEL,
 	StepCronRuntime,
 } from "../src/features/step-cron.ts";
 
@@ -276,6 +278,71 @@ test("cron extension exposes create/list/update/delete and steer delivery", asyn
 		await handler({ type: "session_shutdown" } as never, harness.ctx);
 });
 
+test("the job count reaches the session event bus as it changes, for hosts that close idle sessions", async () => {
+	vi.useFakeTimers();
+	const harness = createHarness();
+	const counts: unknown[] = [];
+	const api = {
+		...harness.api,
+		events: { emit: (channel: string, data: unknown) => channel === STEP_CRON_JOBS_CHANNEL && counts.push(data) },
+	} as unknown as ExtensionAPI;
+	createStepCronExtension({ enabled: true })(api);
+	for (const handler of harness.handlers.get("session_start") ?? [])
+		await handler({ type: "session_start" } as never, harness.ctx);
+	expect(counts).toEqual([]);
+	const create = harness.tools.get("cron_create")!;
+	await create.execute(
+		"create",
+		{ cron: "* * * * *", prompt: "audit", recurring: false, durable: false } as never,
+		undefined,
+		undefined,
+		harness.ctx,
+	);
+	expect(counts).toEqual([{ jobs: 1 }]);
+	// The one-shot fires and leaves; the count drops back without another call.
+	vi.advanceTimersByTime(120_000);
+	expect(harness.sent).toHaveLength(1);
+	expect(counts).toEqual([{ jobs: 1 }, { jobs: 0 }]);
+	for (const handler of harness.handlers.get("session_shutdown") ?? [])
+		await handler({ type: "session_shutdown" } as never, harness.ctx);
+	expect(counts).toEqual([{ jobs: 1 }, { jobs: 0 }]);
+});
+
+test("another session's durable task does not keep this one open", async () => {
+	// A host that closes idle sessions keeps one with jobs alive. `this.jobs`
+	// holds the neighbors' records too, so counting the map let a task in another
+	// conversation pin this session open forever.
+	vi.useFakeTimers();
+	const cwd = makeDirectory();
+	const first = createHarness();
+	Object.assign(first.ctx, { cwd });
+	first.session.id = "session-a";
+	createStepCronExtension({ enabled: true })(first.api);
+	await emitCron(first, "session_start");
+	await first.tools
+		.get("cron_create")!
+		.execute("create", { cron: "0 9 * * *", prompt: "a", durable: true } as never, undefined, undefined, first.ctx);
+	await emitCron(first, "session_shutdown");
+
+	const second = createHarness();
+	Object.assign(second.ctx, { cwd });
+	second.session.id = "session-b";
+	const counts: unknown[] = [];
+	const api = {
+		...second.api,
+		events: { emit: (channel: string, data: unknown) => channel === STEP_CRON_JOBS_CHANNEL && counts.push(data) },
+	} as unknown as ExtensionAPI;
+	createStepCronExtension({ enabled: true })(api);
+	await emitCron(second, "session_start");
+	expect(counts).toEqual([]);
+	// Its own task is counted.
+	await second.tools
+		.get("cron_create")!
+		.execute("create", { cron: "0 9 * * *", prompt: "b", durable: true } as never, undefined, undefined, second.ctx);
+	expect(counts).toEqual([{ jobs: 1 }]);
+	await emitCron(second, "session_shutdown");
+});
+
 /** Model a session whose fired message starts a run that lasts until agent_settled. */
 function trackRuns(harness: Harness, startsRun: () => boolean = () => true) {
 	const state = { running: false, failDelivery: false };
@@ -438,6 +505,64 @@ test("a host without a dialog surface refuses rather than silently scheduling", 
 			.get("cron_create")!
 			.execute("create", { cron: "* * * * *", prompt: "no dialog" } as never, undefined, undefined, harness.ctx),
 	).rejects.toThrow("no dialog surface");
+});
+
+test("the session's preset decides whether a scheduled-task change asks", async () => {
+	// This gate used to be its own third permission system: `requireApproval`
+	// asked on every change no matter which preset the session ran under, so a
+	// session on Full Access still stopped for a dialog. The host reports the
+	// preset's *mode*, which is what every tool call is decided by.
+	const cases: Array<{ mode: "auto" | "confirm" | undefined; asks: boolean }> = [
+		{ mode: "auto", asks: false },
+		{ mode: "confirm", asks: true },
+		// A host that reports no mode keeps the gate.
+		{ mode: undefined, asks: true },
+	];
+	for (const { mode, asks } of cases) {
+		const harness = createHarness();
+		createStepCronExtension({ enabled: true, requireApproval: true, permissionMode: () => mode })(harness.api);
+		await emitCron(harness, "session_start");
+		const confirm = harness.ctx.ui.confirm as ReturnType<typeof vi.fn>;
+		confirm.mockResolvedValue(true);
+		await harness.tools
+			.get("cron_create")!
+			.execute("create", { cron: "* * * * *", prompt: "p" } as never, undefined, undefined, harness.ctx);
+		expect(confirm.mock.calls.length, `mode ${mode ?? "(none)"}`).toBe(asks ? 1 : 0);
+		await emitCron(harness, "session_shutdown");
+	}
+});
+
+test("an automatic mode cannot create a task on a host with no dialog surface", async () => {
+	// `auto` means "do not ask", not "ask nobody": a host that cannot show a
+	// dialog has no way to have agreed, so it is refused before the mode is read.
+	const harness = createHarness();
+	Object.assign(harness.ctx, { hasUI: false });
+	createStepCronExtension({ enabled: true, requireApproval: true, permissionMode: () => "auto" })(harness.api);
+	await expect(
+		harness.tools
+			.get("cron_create")!
+			.execute("create", { cron: "* * * * *", prompt: "p" } as never, undefined, undefined, harness.ctx),
+	).rejects.toThrow("no dialog surface");
+});
+
+test("the approval dialog names the tool the way the host's card expects", async () => {
+	// The host derives the card's identity by stripping `Approve ` off the title.
+	// A free-form title kept its question mark and reached the card as a
+	// mixed-language "是否允许调用 scheduled task update？？".
+	const harness = createHarness();
+	createStepCronExtension({ enabled: true, requireApproval: true, permissionMode: () => "confirm" })(harness.api);
+	await emitCron(harness, "session_start");
+	const confirm = harness.ctx.ui.confirm as ReturnType<typeof vi.fn>;
+	confirm.mockResolvedValueOnce(false);
+	await expect(
+		harness.tools
+			.get("cron_create")!
+			.execute("create", { cron: "* * * * *", prompt: "p" } as never, undefined, undefined, harness.ctx),
+	).rejects.toThrow("not approved");
+	const title = String(confirm.mock.calls[0]?.[0]);
+	expect(title).toBe("Approve cron_create");
+	expect(title).not.toContain("?");
+	await emitCron(harness, "session_shutdown");
 });
 
 test("durable creation is rejected in an untrusted project", async () => {
@@ -1022,6 +1147,47 @@ describe("desktop cron task fields", () => {
 		expect(runtime.list()[0]?.status).toBe("enabled");
 	});
 
+	test("reports each state and expiry change of a task, with who caused it", () => {
+		let now = Date.UTC(2026, 0, 1, 12, 0);
+		const directory = makeDirectory();
+		const changes: CronTaskChange[] = [];
+		const runtime = new StepCronRuntime({
+			now: () => now,
+			jitterRatio: 0,
+			storagePath: path.join(directory, "tasks.json"),
+			onTaskChanged: (change) => changes.push(change),
+		});
+		const created = runtime.create("0 9 * * *", "desktop task", true, true, true, {
+			sessionId: "cron-task-1",
+			status: "enabled",
+			autoExpireMs: null,
+			jitter: false,
+			origin: "desktop",
+		}).job;
+		// Creation is the deferred creation event's business, not a change.
+		expect(changes).toEqual([]);
+
+		runtime.update(created.id, { status: "paused" });
+		runtime.update(created.id, { title: "renamed" });
+		const expiresAt = now + 60 * 60 * 1000;
+		runtime.update(created.id, { status: "enabled", expiresAt });
+		expect(changes.map(({ field, value, reason }) => ({ field, value, reason }))).toEqual([
+			{ field: "state", value: "paused", reason: "user" },
+			{ field: "state", value: "enabled", reason: "user" },
+			{ field: "expires_at", value: expiresAt, reason: "user" },
+		]);
+
+		// The expiry is noticed on a later tick, but took effect when the task ran out.
+		changes.length = 0;
+		now = expiresAt + 5 * 60 * 1000;
+		runtime.tick();
+		expect(changes).toMatchObject([{ field: "state", value: "expired", reason: "expired", effectiveAt: expiresAt }]);
+
+		changes.length = 0;
+		runtime.delete(created.id);
+		expect(changes).toMatchObject([{ field: "state", value: "deleted", reason: "user" }]);
+	});
+
 	test("runNow hands off without advancing the schedule or completing a one-shot", () => {
 		const now = Date.UTC(2026, 0, 1, 12, 0);
 		const deliveries: CronDelivery[] = [];
@@ -1077,6 +1243,24 @@ describe("desktop cron task fields", () => {
 			fullAccessAcknowledged: true,
 		}).job;
 		expect(() => runtime.update(created.id, { fullAccessAcknowledged: false })).toThrow(/risk acknowledgment/);
+	});
+
+	test("clearing a task's model deletes the field instead of writing an empty one", () => {
+		// `{ ...null }` is `{}`, and the record validator rejects a model without a
+		// provider — the whole task then disappeared on the next restart. The proof
+		// is a real write and reload: what is on disk has no `model` key at all.
+		const filePath = path.join(makeDirectory(), "tasks.json");
+		const now = Date.UTC(2026, 0, 1, 12, 0);
+		const runtime = new StepCronRuntime({ now: () => now, storagePath: filePath, jitterRatio: 0 });
+		const created = runtime.create("* * * * *", "p", false, true, true, {
+			model: { provider: "mygw", modelId: "fixture-model", thinkingLevel: "high" },
+		}).job;
+		expect(created.model).toEqual({ provider: "mygw", modelId: "fixture-model", thinkingLevel: "high" });
+		runtime.update(created.id, { model: null });
+
+		const stored = new CronFileStore(filePath).load();
+		expect(stored.map((job) => job.id)).toEqual([created.id]);
+		expect("model" in (stored[0] ?? {})).toBe(false);
 	});
 
 	test("one-shot and repeating schedules cannot leak into each other", () => {

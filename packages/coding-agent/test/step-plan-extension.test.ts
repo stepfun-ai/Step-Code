@@ -8,7 +8,7 @@ import { afterEach, beforeAll, beforeEach, expect, test, vi } from "vitest";
 import { createEventBus } from "../src/core/event-bus.ts";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "../src/core/extensions/types.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
-import { SessionManager } from "../src/core/session-manager.ts";
+import { SessionManager, sessionEntryToContextMessages } from "../src/core/session-manager.ts";
 import { PLAN_MODE_BLOCK_VERSION } from "../src/features/plan-mode-prompt.ts";
 import { getPlanFilePath } from "../src/features/plan-mode-tools.ts";
 import { createStepExtension } from "../src/features/step.ts";
@@ -55,6 +55,7 @@ const PLAN_TOOLS_UNDER_TEST = [
 	"clarify_user",
 	"write_file",
 	"edit_file",
+	"apply_patch",
 	"exit_plan_mode",
 ];
 
@@ -144,6 +145,17 @@ function createHarness(
 		},
 		sendMessage: (...args: Parameters<ExtensionAPI["sendMessage"]>) => {
 			customMessages.push(args);
+			const [message, options] = args;
+			// Mirror AgentSession: a message that asks for no turn is appended to the
+			// transcript right away, which is how a mode change becomes history.
+			if (!options?.triggerTurn && options?.deliverAs !== "nextTurn") {
+				session.appendCustomMessageEntry(
+					message.customType,
+					message.content ?? [],
+					message.display,
+					message.details,
+				);
+			}
 		},
 		sendUserMessage: (...args: Parameters<ExtensionAPI["sendUserMessage"]>) => {
 			userMessages.push(args);
@@ -704,7 +716,7 @@ test("a review requested change clears the fact so the session does not wait on 
 	// changes mean updating the plan and submitting again; a second hidden
 	// instruction could not be kept in the same request as the notes.
 	expect(harness.userMessages.at(-1)?.[0]).toBe("split the second step");
-	expect(harness.customMessages).toEqual([]);
+	expect(harness.customMessages.some(([message]) => message.customType === "step-plan-approved")).toBe(false);
 });
 
 test("/plan approve refuses a file edited after the review", async () => {
@@ -888,7 +900,7 @@ test("/plan off answers a proposal a caller handoff left waiting", async () => {
 	expect(lastPlanEntry(harness)).toMatchObject({ enabled: false });
 	expect(lastPlanEntry(harness).pendingProposalHash).toBeUndefined();
 	// Leaving is not approving: no implementation turn starts.
-	expect(harness.customMessages).toEqual([]);
+	expect(harness.customMessages.some(([message]) => message.customType === "step-plan-approved")).toBe(false);
 });
 
 test("/plan off is idempotent and never turns the mode back on", async () => {
@@ -1047,7 +1059,7 @@ test("a revision requested mid-run is queued behind the running turn", async () 
 		"split the second step",
 		{ expandPromptTemplates: true, deliverAs: "followUp" },
 	]);
-	expect(harness.customMessages).toEqual([]);
+	expect(harness.customMessages.some(([message]) => message.customType === "step-plan-approved")).toBe(false);
 	// The old proposal is no longer waiting, so the session holds no gate while
 	// the model revises and submits again.
 	expect(lastPlanEntry(harness)).toMatchObject({ enabled: true });
@@ -1439,6 +1451,7 @@ test("entering and leaving plan mode keeps an equivalent tool set in its origina
 		"read_file",
 		"write_file",
 		"edit_file",
+		"apply_patch",
 		"run_command",
 		"find_tools",
 		"custom_tool",
@@ -1505,6 +1518,7 @@ test("entering plan mode appends only the plan tools a profile lacks", async () 
 			"clarify_user",
 			"write_file",
 			"edit_file",
+			"apply_patch",
 			"exit_plan_mode",
 		],
 	]);
@@ -1762,6 +1776,7 @@ test("a stale legacy baseline is not replayed onto a newer plan entry", async ()
 		"clarify_user",
 		"write_file",
 		"edit_file",
+		"apply_patch",
 		"exit_plan_mode",
 		"late_tool",
 	];
@@ -2712,128 +2727,351 @@ test("default mode announces nothing and leaves the request untouched", async ()
 	expect(await requestView(harness, messages)).toEqual(messages);
 });
 
-test("/plan announces plan mode once, and leaving it announces Default once", async () => {
+/** The request the extension builds from this session's own transcript. */
+function sessionView(harness: Harness): Array<Record<string, unknown>> {
+	return harness.session.buildContextEntries().flatMap(sessionEntryToContextMessages) as unknown as Array<
+		Record<string, unknown>
+	>;
+}
+
+/** Modes of the collaboration-mode blocks the transcript recorded, in order. */
+function recordedModes(harness: Harness): Array<string | undefined> {
+	return harness.session
+		.getEntries()
+		.flatMap((entry) =>
+			entry.type === "custom_message" && entry.customType === "step-plan-mode"
+				? [(entry.details as { mode?: string } | undefined)?.mode]
+				: [],
+		);
+}
+
+/** Modes of the collaboration-mode blocks a request carries, in order. */
+function appendedModes(messages: Array<Record<string, unknown>>): Array<string | undefined> {
+	return messages.flatMap((message) =>
+		message.customType === "step-plan-mode" ? [(message.details as { mode?: string } | undefined)?.mode] : [],
+	);
+}
+
+function message(role: string, text: string, timestamp: number): Record<string, unknown> {
+	return { role, content: [{ type: "text", text }], timestamp };
+}
+
+test("/plan records plan mode once, and leaving records Default once", async () => {
 	const cwd = makeWorkspace();
 	const harness = createHarness({ cwd });
 	createStepPlanExtension()(harness.api);
 	const planPath = path.join(cwd, ".stepcode", "plans", "session-sess-1.md");
 
 	await enterPlanMode(harness, harness.ctx());
-	const planBlock = await startTurn(harness);
-	expect(planBlock).toMatchObject({
-		customType: "step-plan-mode",
-		display: false,
-		details: { mode: "plan", planFilePath: planPath },
-	});
-	expect(planBlock?.content).toContain("<collaboration_mode>");
-	expect(planBlock?.content).toContain(planPath);
-	expect(planBlock?.content).toContain("exit_plan_mode");
-	// Append-only: an unchanged mode is never repeated.
+	expect(recordedModes(harness)).toEqual(["plan"]);
+	const recordedPlan = harness.session.getEntries().find((entry) => entry.type === "custom_message");
+	expect(recordedPlan).toMatchObject({ details: { mode: "plan", planFilePath: planPath } });
+	expect(String(recordedPlan?.content)).toContain("<collaboration_mode>");
+	expect(String(recordedPlan?.content)).toContain(planPath);
+	expect(String(recordedPlan?.content)).toContain("exit_plan_mode");
+	// The mode is a transcript fact now, so no later turn has to say it again.
 	expect(await startTurn(harness)).toBeUndefined();
 
 	await harness.commands.get("plan")!.handler("", harness.ctx());
-	const defaultBlock = await startTurn(harness);
-	expect(defaultBlock).toMatchObject({ customType: "step-plan-mode", details: { mode: "default" } });
-	expect(defaultBlock?.content).toContain("Collaboration Mode: Default");
+	expect(recordedModes(harness)).toEqual(["plan", "default"]);
 	expect(await startTurn(harness)).toBeUndefined();
-	// The block travels as a hidden message; plan state entries are unchanged in shape.
+	// Plan state still travels as its own entries; the blocks are ordinary messages.
 	expect(harness.appended.every((entry) => entry.customType === "step-plan")).toBe(true);
 });
 
-test("/plan <task> announces plan mode on the turn that carries the task", async () => {
+test("a recorded block keeps the history boundary where the mode changed", async () => {
+	const harness = createHarness({ cwd: makeWorkspace() });
+	createStepPlanExtension()(harness.api);
+	harness.session.appendMessage(message("user", "Inspect the parser", 1) as never);
+	await enterPlanMode(harness, harness.ctx());
+	harness.session.appendMessage(message("assistant", "Working", 3) as never);
+
+	const first = await requestView(harness, sessionView(harness));
+	// Between the message it answered and the one that followed it: appending later
+	// messages never pushes the block to the tail.
+	expect(appendedModes(first)).toEqual(["plan"]);
+	expect(first.map((entry) => entry.customType ?? entry.role)).toEqual(["user", "step-plan-mode", "assistant"]);
+	expect(await requestView(harness, sessionView(harness))).toEqual(first);
+	expect(await startTurn(harness)).toBeUndefined();
+});
+
+test("the context hook never moves a block the request already carries", async () => {
+	const harness = createHarness({ cwd: makeWorkspace() });
+	createStepPlanExtension()(harness.api);
+	harness.session.appendMessage(message("user", "Inspect the parser", 1) as never);
+	await enterPlanMode(harness, harness.ctx());
+	harness.session.appendMessage(message("assistant", "Working", 3) as never);
+	// A request can omit messages the history has (live-context elision, a host
+	// filter), which pushes the canonical index past the block's real position.
+	// A block the request already carries is a transcript fact, not a position to
+	// recompute, so it stays where the session put it.
+	const dropped = sessionView(harness).slice(1);
+	expect(dropped.map((entry) => entry.customType ?? entry.role)).toEqual(["step-plan-mode", "assistant"]);
+	const view = await requestView(harness, dropped);
+	expect(view.map((entry) => entry.customType ?? entry.role)).toEqual(["step-plan-mode", "assistant"]);
+	expect(await requestView(harness, dropped)).toEqual(view);
+});
+
+test("blocks recorded at one boundary keep the order they were recorded in", async () => {
+	const harness = createHarness({ cwd: makeWorkspace() });
+	createStepPlanExtension()(harness.api);
+	harness.session.appendMessage(message("user", "Inspect the parser", 1) as never);
+	await enterPlanMode(harness, harness.ctx());
+	await harness.commands.get("plan")!.handler("", harness.ctx());
+	harness.session.appendMessage(message("assistant", "Working", 3) as never);
+	const full = sessionView(harness);
+	expect(appendedModes(full)).toEqual(["plan", "default"]);
+
+	// The request was built after the Plan block and before the Default one. The
+	// missing block follows its predecessor; it must never be inserted in front of it.
+	const withoutDefault = full.filter((entry) => (entry.details as { mode?: string } | undefined)?.mode !== "default");
+	const view = await requestView(harness, withoutDefault);
+	expect(view.map((entry) => entry.customType ?? entry.role)).toEqual([
+		"user",
+		"step-plan-mode",
+		"step-plan-mode",
+		"assistant",
+	]);
+	expect(appendedModes(view)).toEqual(["plan", "default"]);
+
+	// Neither block is in the request: they still keep the order they were recorded in.
+	const withoutBlocks = full.filter((entry) => entry.customType !== "step-plan-mode");
+	const rebuilt = await requestView(harness, withoutBlocks);
+	expect(rebuilt.map((entry) => entry.customType ?? entry.role)).toEqual([
+		"user",
+		"step-plan-mode",
+		"step-plan-mode",
+		"assistant",
+	]);
+	expect(appendedModes(rebuilt)).toEqual(["plan", "default"]);
+});
+
+test("a block keeps its place when the request carries fewer messages than the history", async () => {
+	const harness = createHarness({ cwd: makeWorkspace() });
+	createStepPlanExtension()(harness.api);
+	harness.session.appendMessage(message("user", "First", 1) as never);
+	harness.session.appendMessage(message("user", "Second", 2) as never);
+	harness.session.appendMessage(message("user", "Third", 3) as never);
+	await enterPlanMode(harness, harness.ctx());
+	harness.session.appendMessage(message("assistant", "Working", 5) as never);
+	const full = sessionView(harness);
+	expect(appendedModes(full)).toEqual(["plan"]);
+
+	// A projection can drop messages the transcript still has (live-context
+	// elision). The boundary is measured in the request, so a message that shows up
+	// in a later request never jumps in front of the block.
+	const first = await requestView(harness, [full[0]!]);
+	expect(first.map((entry) => entry.customType ?? entry.role)).toEqual(["user", "step-plan-mode"]);
+	const grown = await requestView(harness, [full[0]!, full.at(-1)!]);
+	expect(grown.map((entry) => entry.customType ?? entry.role)).toEqual(["user", "step-plan-mode", "assistant"]);
+});
+
+test("a block the request leaves out comes back even when another says the same thing", async () => {
+	const harness = createHarness({ cwd: makeWorkspace() });
+	createStepPlanExtension()(harness.api);
+	await enterPlanMode(harness, harness.ctx());
+	await harness.commands.get("plan")!.handler("off", harness.ctx());
+	await enterPlanMode(harness, harness.ctx());
+	await harness.commands.get("plan")!.handler("off", harness.ctx());
+	const full = sessionView(harness);
+	expect(appendedModes(full)).toEqual(["plan", "default", "plan", "default"]);
+
+	// Both Default blocks say exactly the same thing. This projection keeps the
+	// second and leaves the first out: matching on what a block says would let the
+	// survivor stand in for the missing one and then add a copy of itself after it.
+	const firstDefault = full.findIndex(
+		(entry) =>
+			entry.customType === "step-plan-mode" && (entry.details as { mode?: string } | undefined)?.mode === "default",
+	);
+	expect(firstDefault).toBeGreaterThan(0);
+	const elided = full.filter((_entry, index) => index !== firstDefault);
+	expect(appendedModes(await requestView(harness, elided))).toEqual(["plan", "default", "plan", "default"]);
+});
+
+test("a repair comes after the stale block it replaces when a turn appends no announcement", async () => {
+	const planFilePath = "/workspace/.stepcode/plans/session-sess-1.md";
+	const harness = createHarness({
+		entries: [
+			{ type: "custom", customType: "step-plan", data: { enabled: true, planSource: "agent", planFilePath } },
+		],
+	});
+	// A block written by an older build: the mode is on, the wording is not current.
+	harness.session.appendCustomMessageEntry("step-plan-mode", "<collaboration_mode>", false, {
+		mode: "plan",
+		planFilePath,
+	});
+	createStepPlanExtension()(harness.api);
+	await restoreLifecycle(harness, "session_start");
+
+	// A turn started by a command's own message never runs `before_agent_start`, so
+	// the request hook is the only thing that can restate the mode. The current
+	// wording has to be what the model reads last, or the stale rules win.
+	const view = await requestView(harness, sessionView(harness));
+	expect(appendedModes(view)).toEqual(["plan", "plan"]);
+	const blocks = view.filter((entry) => entry.customType === "step-plan-mode");
+	expect(blocks.at(-1)).toMatchObject({ details: { mode: "plan", version: PLAN_MODE_BLOCK_VERSION } });
+});
+
+test("blocks written in the same millisecond keep their identity", async () => {
+	const harness = createHarness({ cwd: makeWorkspace() });
+	createStepPlanExtension()(harness.api);
+	// A scripted run can change the mode twice inside one millisecond. The clock is
+	// not an identity; the entry a block was written as is.
+	vi.useFakeTimers({ toFake: ["Date"] });
+	vi.setSystemTime(new Date("2026-12-09T00:00:00.000Z"));
+	try {
+		await enterPlanMode(harness, harness.ctx());
+		await harness.commands.get("plan")!.handler("off", harness.ctx());
+		await enterPlanMode(harness, harness.ctx());
+		await harness.commands.get("plan")!.handler("off", harness.ctx());
+	} finally {
+		vi.useRealTimers();
+	}
+	const full = sessionView(harness);
+	expect(appendedModes(full)).toEqual(["plan", "default", "plan", "default"]);
+	const blocks = full.filter((entry) => entry.customType === "step-plan-mode");
+	expect(new Set(blocks.map((entry) => entry.timestamp)).size).toBe(1);
+
+	// One of the four blocks is missing from this projection. Which one it is can
+	// only be answered by the entry, not by the clock the four of them share.
+	const firstDefault = full.findIndex(
+		(entry) =>
+			entry.customType === "step-plan-mode" && (entry.details as { mode?: string } | undefined)?.mode === "default",
+	);
+	const elided = full.filter((_entry, index) => index !== firstDefault);
+	expect(appendedModes(await requestView(harness, elided))).toEqual(["plan", "default", "plan", "default"]);
+});
+
+test("/plan <task> records plan mode on the turn that carries the task", async () => {
 	const harness = createHarness({ cwd: makeWorkspace() });
 	createStepPlanExtension()(harness.api);
 	await harness.commands.get("plan")!.handler("plan the parser rewrite", harness.ctx());
 	expect(harness.userMessages).toEqual([["plan the parser rewrite", { expandPromptTemplates: true }]]);
-	expect((await startTurn(harness))?.details.mode).toBe("plan");
+	expect(recordedModes(harness)).toEqual(["plan"]);
+	expect(await requestView(harness, sessionView(harness))).toEqual([
+		expect.objectContaining({ customType: "step-plan-mode", details: expect.objectContaining({ mode: "plan" }) }),
+	]);
 });
 
-test("toggling plan mode on and off between turns announces nothing", async () => {
+test("toggling plan mode on and off between turns records both transitions", async () => {
 	const harness = createHarness({ cwd: makeWorkspace() });
 	createStepPlanExtension()(harness.api);
 	await enterPlanMode(harness, harness.ctx());
 	await harness.commands.get("plan")!.handler("", harness.ctx());
+	// A mode that was on and off before any request still happened, and the model
+	// reads the same two blocks the transcript recorded.
+	expect(recordedModes(harness)).toEqual(["plan", "default"]);
+	expect(appendedModes(await requestView(harness, sessionView(harness)))).toEqual(["plan", "default"]);
 	expect(await startTurn(harness)).toBeUndefined();
 });
 
-test("the context hook restores a compacted announcement without writing history", async () => {
-	const cwd = makeWorkspace();
-	const harness = createHarness({ cwd });
+test("the context hook repairs an announcement compaction summarized away", async () => {
+	const harness = createHarness({ cwd: makeWorkspace() });
 	createStepPlanExtension()(harness.api);
 	await enterPlanMode(harness, harness.ctx());
-	const announced = await startTurn(harness);
-	const appendedBefore = harness.appended.length;
+	const kept = harness.session.appendCustomEntry("marker");
+	harness.session.appendCompaction("earlier planning", kept, 1_000);
 	const entriesBefore = harness.session.getEntries().length;
 
-	// Compaction summarized the block away: the request view gets it back.
-	const compacted = [{ role: "compactionSummary", summary: "earlier work", timestamp: 1 }];
-	const restored = await requestView(harness, compacted);
+	const restored = await requestView(harness, sessionView(harness));
 	expect(restored).toHaveLength(2);
 	expect(restored[1]).toMatchObject({
 		role: "custom",
 		customType: "step-plan-mode",
 		display: false,
-		content: announced?.content,
+		details: { mode: "plan" },
 	});
-
-	// With the block still present, nothing is added.
-	const intact = [{ role: "custom", ...announced, timestamp: 1 }];
-	expect(await requestView(harness, intact)).toEqual(intact);
-
-	expect(harness.appended).toHaveLength(appendedBefore);
+	// The repair is derived from the transcript, so every request rebuilds it in
+	// the same place, and repairing a request never writes history.
+	expect(await requestView(harness, sessionView(harness))).toEqual(restored);
 	expect(harness.session.getEntries()).toHaveLength(entriesBefore);
 });
 
-test("an approval mid-run shows the Default block on the next request of the same run", async () => {
+test("leaving after compaction still records a Default block", async () => {
+	const harness = createHarness({ cwd: makeWorkspace() });
+	createStepPlanExtension()(harness.api);
+	await enterPlanMode(harness, harness.ctx());
+	const kept = harness.session.appendCustomEntry("marker");
+	harness.session.appendCompaction("earlier planning", kept, 1_000);
+	await harness.commands.get("plan")!.handler("off", harness.ctx());
+
+	// The summary may still carry Plan rules, so the exit is recorded even though
+	// no Plan block is visible any more.
+	const view = await requestView(harness, sessionView(harness));
+	expect(view.at(-1)).toMatchObject({ customType: "step-plan-mode", details: { mode: "default" } });
+	expect(await startTurn(harness)).toBeUndefined();
+});
+
+test("a branch summary rewrites where the mode block belongs", async () => {
+	const harness = createHarness({ cwd: makeWorkspace() });
+	createStepPlanExtension()(harness.api);
+	harness.session.appendMessage(message("user", "Inspect the parser", 1) as never);
+	const marker = harness.session.appendMessage(message("assistant", "Working", 2) as never);
+	await enterPlanMode(harness, harness.ctx());
+	harness.session.appendMessage(message("user", "Continue", 3) as never);
+	// Navigating back past the recorded block takes it out of the branch, so the
+	// live mode has to be announced again after the summary.
+	harness.session.branchWithSummary(marker, "earlier planning");
+	const view = await requestView(harness, sessionView(harness));
+	expect(appendedModes(view)).toEqual(["plan"]);
+	expect(view.at(-1)).toMatchObject({ customType: "step-plan-mode", details: { mode: "plan" } });
+});
+
+test.each(["session_start", "session_tree"] as const)(
+	"%s keeps a recorded block where the transcript put it",
+	async (type) => {
+		const harness = createHarness({ cwd: makeWorkspace() });
+		createStepPlanExtension()(harness.api);
+		await enterPlanMode(harness, harness.ctx());
+		harness.session.appendMessage(message("user", "Shared branch prefix", 1) as never);
+		const before = await requestView(harness, sessionView(harness));
+		await restoreLifecycle(harness, type);
+		expect(await requestView(harness, sessionView(harness))).toEqual(before);
+		expect(await startTurn(harness)).toBeUndefined();
+	},
+);
+
+test("a branch that already recorded its exit is not re-announced on restore", async () => {
+	const harness = createHarness({ cwd: makeWorkspace() });
+	createStepPlanExtension()(harness.api);
+	await enterPlanMode(harness, harness.ctx());
+	// A different branch: the mode ended there, and its Default block is recorded.
+	harness.session.appendCustomEntry("step-plan", { version: 3, enabled: false });
+	harness.session.appendCustomMessageEntry("step-plan-mode", "Default", false, { mode: "default" });
+	await restoreLifecycle(harness, "session_tree");
+	// Both transitions stay where the transcript recorded them; the restore adds
+	// no third block for a mode that is already off.
+	expect(appendedModes(await requestView(harness, sessionView(harness)))).toEqual(["plan", "default"]);
+	expect(await startTurn(harness)).toBeUndefined();
+});
+
+test("an approval mid-run records the Default block on the next request", async () => {
 	const cwd = makeWorkspace();
 	const harness = createHarness({ cwd, review: [REVIEW_KEYS.enter] });
 	createStepPlanExtension()(harness.api);
 	await enterPlanMode(harness, harness.ctx());
-	const announced = await startTurn(harness);
 	const planPath = path.join(cwd, ".stepcode", "plans", "session-sess-1.md");
 	mkdirSync(path.dirname(planPath), { recursive: true });
 	writeFileSync(planPath, "# Plan\n");
 	await runTool(harness, "exit_plan_mode", {}, harness.ctx());
 
-	const view = await requestView(harness, [{ role: "custom", ...announced, timestamp: 1 }]);
+	expect(recordedModes(harness)).toEqual(["plan", "default"]);
+	const view = await requestView(harness, sessionView(harness));
+	expect(appendedModes(view)).toEqual(["plan", "default"]);
 	expect(view.at(-1)).toMatchObject({ customType: "step-plan-mode", details: { mode: "default" } });
-	// The next turn persists the Default block once.
-	expect((await startTurn(harness))?.details.mode).toBe("default");
 	expect(await startTurn(harness)).toBeUndefined();
 });
 
-test("a compacted Plan block is re-announced while planning and still retracted after leaving", async () => {
-	const harness = createHarness({ cwd: makeWorkspace() });
-	createStepPlanExtension()(harness.api);
-	await enterPlanMode(harness, harness.ctx());
-	expect((await startTurn(harness))?.details.mode).toBe("plan");
-
-	// Compaction keeps only entries from the marker on: the Plan block is summarized away.
-	const kept = harness.session.appendCustomEntry("marker");
-	harness.session.appendCompaction("earlier planning", kept, 1000);
-	expect((await startTurn(harness))?.details.mode).toBe("plan");
-
-	const second = harness.session.appendCustomEntry("marker");
-	harness.session.appendCompaction("more planning", second, 1000);
-	await harness.commands.get("plan")!.handler("", harness.ctx());
-	// The summary may still carry Plan rules, so leaving owes a Default block even
-	// though no Plan block is visible any more.
-	const view = await requestView(harness, [{ role: "compactionSummary", summary: "more planning", timestamp: 1 }]);
-	expect(view.at(-1)).toMatchObject({ customType: "step-plan-mode", details: { mode: "default" } });
-	expect((await startTurn(harness))?.details.mode).toBe("default");
-	expect(await startTurn(harness)).toBeUndefined();
-});
-
-test("--plan at startup announces plan mode on the first turn", async () => {
+test("--plan at startup records plan mode for the first turn", async () => {
 	const harness = createHarness({ cwd: makeWorkspace(), flags: { plan: true } });
 	createStepPlanExtension()(harness.api);
 	await harness.emit({ type: "session_start", reason: "startup" }, harness.ctx());
-	expect((await startTurn(harness))?.details.mode).toBe("plan");
+	expect(recordedModes(harness)).toEqual(["plan"]);
 	expect(await startTurn(harness)).toBeUndefined();
 });
 
 test.each(["session_start", "session_tree"] as const)(
-	"%s restore re-announces only when the visible block disagrees with the mode",
+	"%s repairs the request only when the recorded block disagrees with the mode",
 	async (type) => {
 		const planFilePath = "/workspace/.stepcode/plans/session-sess-1.md";
 		const announced = (mode: "plan" | "default") =>
@@ -2864,7 +3102,14 @@ test.each(["session_start", "session_tree"] as const)(
 		});
 		createStepPlanExtension()(stale.api);
 		await restoreLifecycle(stale, type);
-		expect(await startTurn(stale)).toMatchObject({ details: announced("plan") });
+		// The repair is a request projection, not a message the turn writes: a
+		// recorded copy would sit after this turn's user message, so the next request
+		// would carry the same rules at a new position.
+		const staleView = await requestView(stale, sessionView(stale));
+		expect(appendedModes(staleView)).toEqual(["plan", "plan"]);
+		expect(staleView.at(-1)).toMatchObject({ details: announced("plan") });
+		expect(recordedModes(stale)).toEqual(["plan"]);
+		expect(await requestView(stale, sessionView(stale))).toEqual(staleView);
 		expect(await startTurn(stale)).toBeUndefined();
 
 		// The same plan state recorded before announcements existed: announce once.
@@ -2875,7 +3120,10 @@ test.each(["session_start", "session_tree"] as const)(
 		});
 		createStepPlanExtension()(unannounced.api);
 		await restoreLifecycle(unannounced, type);
-		expect(await startTurn(unannounced)).toMatchObject({ details: announced("plan") });
+		const unannouncedView = await requestView(unannounced, sessionView(unannounced));
+		expect(unannouncedView).toHaveLength(1);
+		expect(unannouncedView[0]).toMatchObject({ details: announced("plan") });
+		expect(recordedModes(unannounced)).toEqual([]);
 		expect(await startTurn(unannounced)).toBeUndefined();
 
 		// A finished cycle whose Default block is recorded: nothing more to say.

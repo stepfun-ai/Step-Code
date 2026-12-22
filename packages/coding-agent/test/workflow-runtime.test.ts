@@ -1,6 +1,8 @@
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import fs, { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import os, { tmpdir } from "node:os";
 import path from "node:path";
+import { setImmediate as yieldTurn } from "node:timers/promises";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { acquireWorkflowAdmission, resetWorkflowAdmission } from "../src/features/workflow/admission.ts";
 import {
@@ -33,6 +35,7 @@ import type {
 } from "../src/features/workflow/types.ts";
 
 const cleanups: string[] = [];
+const persistence: Array<{ journal: WorkflowJournal; progress: WorkflowProgressStore }> = [];
 let runSequence = 0;
 
 beforeEach(() => {
@@ -40,11 +43,26 @@ beforeEach(() => {
 	vi.spyOn(os, "cpus").mockReturnValue(Array(10).fill(cpu));
 });
 
-afterEach(async () => {
-	vi.useRealTimers();
-	vi.restoreAllMocks();
-	resetWorkflowAdmission();
+async function drainFixtureWrites(): Promise<void> {
+	await Promise.allSettled(
+		persistence.splice(0).flatMap(({ journal, progress }) => [journal.flush(), progress.flush()]),
+	);
+}
+
+async function cleanupWorkspaces(): Promise<void> {
+	await drainFixtureWrites();
 	await Promise.all(cleanups.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
+}
+
+afterEach(async () => {
+	try {
+		await cleanupWorkspaces();
+	} finally {
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+		syncBuiltinESMExports();
+		resetWorkflowAdmission();
+	}
 });
 
 async function workspace(): Promise<string> {
@@ -71,11 +89,13 @@ function runtimeAt(
 	runSequence += 1;
 	const paths = createWorkflowRunPaths(cwd, `test_${runSequence}`);
 	const journal = new WorkflowJournal(paths, options.resumeFrom);
+	const progress = new WorkflowProgressStore(paths.progressPath, initialProgress(`test_${runSequence}`));
 	const runtime = new WorkflowRuntime({
 		cwd,
 		runId: `test_${runSequence}`,
 		name: "test",
 		journal,
+		progress,
 		runner,
 		budgetTotal: options.budgetTotal,
 		maxConcurrency: options.maxConcurrency,
@@ -86,6 +106,7 @@ function runtimeAt(
 		vmExecutor: options.vmExecutor,
 		nestedWorkflow: options.nestedWorkflow,
 	});
+	persistence.push({ journal, progress });
 	return { runtime, journal, paths };
 }
 
@@ -256,6 +277,62 @@ test("a failing terminal progress write never replaces the run's terminal error"
 		{ status: "failed", error: expect.stringContaining("provider exploded") },
 	]);
 });
+
+test.each([false, true])(
+	"a rejected progress flush still waits for the journal's settlement (script failure: %s)",
+	async (scriptFailure) => {
+		const cwd = await workspace();
+		const paths = createWorkflowRunPaths(cwd, "flush_settlement");
+		let release!: () => void;
+		let entered!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const beganFlush = new Promise<void>((resolve) => {
+			entered = resolve;
+		});
+		class HeldJournal extends WorkflowJournal {
+			override async flush(): Promise<void> {
+				entered();
+				await gate;
+				await super.flush();
+			}
+		}
+		class FailedProgress extends WorkflowProgressStore {
+			override async flush(): Promise<void> {
+				throw new Error("progress flush failed");
+			}
+		}
+		const journal = new HeldJournal(paths);
+		const progress = new FailedProgress(paths.progressPath, initialProgress("flush_settlement"));
+		const runtime = new WorkflowRuntime({
+			cwd,
+			runId: "flush_settlement",
+			name: "test",
+			journal,
+			progress,
+			vmExecutor: async () => {
+				if (scriptFailure) throw new Error("original script failure");
+				return { value: "ok", meta: {} };
+			},
+		});
+		let settled = false;
+		const pending = runtime.runScript("return 'ok';", null).finally(() => {
+			settled = true;
+		});
+		void pending.catch(() => undefined);
+		try {
+			await beganFlush;
+			await yieldTurn();
+			expect(settled).toBe(false);
+		} finally {
+			release();
+			await Promise.allSettled([pending, journal.flush(), progress.flush()]);
+		}
+		if (scriptFailure) await expect(pending).rejects.toThrow("original script failure");
+		else expect(await pending).toMatchObject({ status: "completed", value: "ok" });
+	},
+);
 
 test("a failed progress write while recording a node keeps the failure classified once", async () => {
 	const cwd = await workspace();
@@ -544,7 +621,9 @@ test("a transient progress write failure does not poison later writes", async ()
 	await mkdir(path.join(blocked, "progress.json"), { recursive: true });
 	const target = store as unknown as { path: string };
 	target.path = path.join(blocked, "progress.json");
-	await expect(store.update({ message: "first failure" })).rejects.toThrow(/EISDIR|ENOTDIR/);
+	// POSIX renames onto a directory with EISDIR/ENOTDIR, Windows with EPERM/EACCES;
+	// either way the write must report a real filesystem failure.
+	await expect(store.update({ message: "first failure" })).rejects.toThrow(/EISDIR|ENOTDIR|EPERM|EACCES/);
 	target.path = paths.progressPath;
 	await store.update({ status: "completed", message: "recovered" });
 	expect(JSON.parse(await readFile(paths.progressPath, "utf8"))).toMatchObject({
@@ -831,6 +910,63 @@ test("resume re-runs a call that failed while replaying the ones after it", asyn
 	await resumed.journal.initialize("failed-resume");
 	for (const prompt of ["a", "b", "c"]) expect(await resumed.runtime.agent(prompt)).toBe(prompt);
 	expect(calls).toEqual(["b"]);
+});
+
+test("fixture cleanup waits for telemetry after a cached agent call returns", async () => {
+	const cwd = await workspace();
+	const original = runtimeAt(cwd, async (input) => observed(input.prompt));
+	await original.journal.initialize("cleanup-source");
+	await original.runtime.agent("cached");
+	await original.journal.flush();
+	const resumed = runtimeAt(cwd, async () => observed("unexpected"), { resumeFrom: original.paths });
+	await resumed.journal.initialize("cleanup-resume");
+	let release!: () => void;
+	let entered!: () => void;
+	const gate = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const writing = new Promise<void>((resolve) => {
+		entered = resolve;
+	});
+	const append = fs.appendFile;
+	const remove = fs.rm;
+	const appendSpy = vi.spyOn(fs, "appendFile").mockImplementation(async (...args) => {
+		if (String(args[0]) === resumed.paths.telemetryPath) {
+			entered();
+			await gate;
+		}
+		return append(...args);
+	});
+	let removals = 0;
+	const removeSpy = vi.spyOn(fs, "rm").mockImplementation(async (...args) => {
+		if (String(args[0]) === cwd) removals++;
+		return remove(...args);
+	});
+	syncBuiltinESMExports();
+	let cleanup: Promise<void> | undefined;
+	let cleanupSettled = false;
+	try {
+		expect(await resumed.runtime.agent("cached")).toBe("cached");
+		await writing;
+		cleanup = cleanupWorkspaces().finally(() => {
+			cleanupSettled = true;
+		});
+		void cleanup.catch(() => undefined);
+		await yieldTurn();
+		expect(removals).toBe(0);
+		expect(cleanupSettled).toBe(false);
+	} finally {
+		release();
+		try {
+			await drainFixtureWrites();
+			await cleanup;
+		} finally {
+			appendSpy.mockRestore();
+			removeSpy.mockRestore();
+			syncBuiltinESMExports();
+		}
+	}
+	expect(removals).toBe(1);
 });
 
 test("resume records replayed calls under the resumed run's own sequence numbers", async () => {
@@ -1504,6 +1640,7 @@ test("named tool profiles resolve and writable agents remain single-writer", asy
 		"find_tools",
 		"write_file",
 		"edit_file",
+		"apply_patch",
 		"run_command",
 	]);
 
@@ -1653,6 +1790,7 @@ test("HoH iterate carries evidence through Planner, Developer, and QA", async ()
 		"find_tools",
 		"write_file",
 		"edit_file",
+		"apply_patch",
 		"run_command",
 	]);
 	const persisted = await readJsonLines<{ plan: Record<string, unknown> }>(execution.paths.evidencePath);

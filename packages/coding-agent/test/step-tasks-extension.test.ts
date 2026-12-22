@@ -8,7 +8,7 @@ import type {
 	ToolRenderContext,
 } from "../src/core/extensions/types.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
-import { createStepTasksExtension, type StepTask } from "../src/features/step-tasks.ts";
+import { createStepTasksExtension, type StepTask, TASK_LIST_DESCRIPTION_CHARS } from "../src/features/step-tasks.ts";
 import type { Theme } from "../src/theme/theme.ts";
 
 interface TasksSnapshot {
@@ -189,8 +189,8 @@ test("task_update drives the lifecycle, keeps dependencies symmetric, and task_l
 	await run(tools, "task_update", { taskId: first.id, status: "in_progress", owner: "worker-a" });
 	let list = (await run(tools, "task_list", {})) as Array<Record<string, unknown>>;
 	expect(list).toEqual([
-		{ id: "1", subject: "One", status: "in_progress", owner: "worker-a", blockedBy: [] },
-		{ id: "2", subject: "Two", status: "pending", owner: undefined, blockedBy: ["1"] },
+		{ id: "1", subject: "One", description: "first", status: "in_progress", owner: "worker-a", blockedBy: [] },
+		{ id: "2", subject: "Two", description: "second", status: "pending", owner: undefined, blockedBy: ["1"] },
 	]);
 
 	await run(tools, "task_update", { taskId: first.id, status: "completed" });
@@ -204,6 +204,31 @@ test("task_update drives the lifecycle, keeps dependencies symmetric, and task_l
 	const survivor = (await run(tools, "task_get", { taskId: second.id })) as StepTask;
 	expect(survivor.blockedBy).toEqual([]);
 	await expect(run(tools, "task_get", { taskId: first.id })).rejects.toThrow("No task with id");
+});
+
+test("task_list carries what choosing the next step needs, so no follow-up task_get is needed", async () => {
+	const { api, tools } = createApi();
+	createStepTasksExtension()(api);
+	const long = "详".repeat(TASK_LIST_DESCRIPTION_CHARS + 50);
+	await run(tools, "task_create", {
+		subject: "Short",
+		description: "Implement the tokenizer",
+		activeForm: "Implementing the tokenizer",
+	});
+	await run(tools, "task_create", { subject: "Long", description: long });
+
+	const list = (await run(tools, "task_list", {})) as Array<Record<string, unknown>>;
+	expect(list[0]).toMatchObject({
+		subject: "Short",
+		description: "Implement the tokenizer",
+		activeForm: "Implementing the tokenizer",
+	});
+	// Bounded by code point, and the cut is marked so a clipped text never reads as complete.
+	const description = list[1]?.description as string;
+	expect(Array.from(description)).toHaveLength(TASK_LIST_DESCRIPTION_CHARS + 1);
+	expect(description.endsWith("…")).toBe(true);
+	// The full text stays reachable in one call for the rare task that needs it.
+	expect(((await run(tools, "task_get", { taskId: "2" })) as StepTask).description).toBe(long);
 });
 
 test("session_start restores the latest persisted snapshot and keeps ids monotonic", async () => {
@@ -394,7 +419,7 @@ test("session_start restores only the active branch and allocates IDs beyond sib
 	createStepTasksExtension()(reloaded.api);
 	await reloaded.emit({ type: "session_start" }, createContext([], source.sessionManager));
 	expect(await run(reloaded.tools, "task_list", {})).toEqual([
-		{ id: "1", subject: "Base", status: "pending", owner: undefined, blockedBy: [] },
+		{ id: "1", subject: "Base", description: "pending here", status: "pending", owner: undefined, blockedBy: [] },
 	]);
 	expect(await run(reloaded.tools, "task_create", { subject: "This branch", description: "new" })).toMatchObject({
 		id: "3",
@@ -417,7 +442,7 @@ test("session_tree restores sibling task contents without changing either branch
 	source.sessionManager.branch(completedBranch);
 	await source.emit({ type: "session_tree" }, ctx);
 	expect(await run(source.tools, "task_list", {})).toEqual([
-		{ id: "1", subject: "Base", status: "completed", owner: undefined, blockedBy: [] },
+		{ id: "1", subject: "Base", description: "first", status: "completed", owner: undefined, blockedBy: [] },
 	]);
 	source.sessionManager.branch(siblingBranch);
 	await source.emit({ type: "session_tree" }, ctx);
@@ -794,7 +819,7 @@ test("task tool descriptions identify todos rather than work execution", () => {
 	expect(tools.get("task_update")!.description).toContain("does not execute or schedule");
 	expect(tools.get("task_get")!.description).toContain("including completed");
 	expect(tools.get("task_list")!.description).toContain("unfinished prerequisites");
-	expect(tools.get("task_list")!.description).toContain("resume existing work");
+	expect(tools.get("task_list")!.description).toContain("resume work");
 });
 
 test("a new five-step plan excludes the previous three tasks and resumes them only explicitly", async () => {
@@ -848,7 +873,7 @@ test("plan boundaries survive turns, compaction and reload without reviving arch
 	await source.emit({ type: "agent_end" }, ctx);
 	await source.emit({ type: "turn_start" }, ctx);
 	expect(await run(source.tools, "task_list", {})).toEqual([
-		{ id: "2", subject: "Current", status: "in_progress", owner: undefined, blockedBy: [] },
+		{ id: "2", subject: "Current", description: "new", status: "in_progress", owner: undefined, blockedBy: [] },
 	]);
 	const kept = source.sessionManager.appendCustomEntry("retained", {});
 	source.sessionManager.appendCompaction("summary", kept, 1000);
@@ -976,8 +1001,8 @@ test("resuming a plan preserves dependencies and metadata without mutating archi
 		metadata: { nested: { value: 2 } },
 	});
 	expect(await run(source.tools, "task_list", {})).toEqual([
-		{ id: "1", subject: "One", status: "completed", owner: "worker", blockedBy: [] },
-		{ id: "2", subject: "Two", status: "pending", owner: undefined, blockedBy: [] },
+		{ id: "1", subject: "One", description: "one", status: "completed", owner: "worker", blockedBy: [] },
+		{ id: "2", subject: "Two", description: "two", status: "pending", owner: undefined, blockedBy: [] },
 	]);
 	expect(source.tools.get("task_create")!.executionMode).toBe("sequential");
 	expect(source.tools.get("task_update")!.executionMode).toBe("sequential");

@@ -8,7 +8,7 @@
 // does — so the run's outcome can only arrive on `agent_settled`. `SETTLED_MODE`
 // selects the two shapes a real child can produce:
 //
-//   failure  — the run ended without an actionable answer
+//   failure  — a repeat guard stopped the run without an actionable answer
 //   success  — a normal settled run, whose transcript is the only evidence
 const MODE = process.env.SETTLED_MODE ?? "success";
 
@@ -77,9 +77,9 @@ async function handle(line) {
 		write({
 			type: "agent_settled",
 			failure: {
-				kind: "incomplete_turn",
-				reason: "no_visible_output",
-				message: "The model returned no visible answer or executable tool call.",
+				kind: "guard_stop",
+				reason: "single_turn_loop",
+				message: "Repeat guard stopped the child after a single-turn loop.",
 			},
 		});
 		return;
