@@ -14,14 +14,11 @@ import {
 	createStepGoalExtension,
 	type InlineExtension,
 	type StepExtensionOptions,
-	type StepTelemetryReporter,
 	type TraceHeaderPolicy,
 } from "@step-harness/coding-agent";
 import { createLarkConnectionExtension } from "#ui/index";
 
 export interface StepExtensionFactoryDeps {
-	/** Shared telemetry runtime handed to every Step extension. */
-	telemetry: StepTelemetryReporter;
 	traceHeaderPolicy: TraceHeaderPolicy;
 	/** Accessor for the live Step settings manager (policy restore/persist). */
 	stepSettings: StepExtensionOptions["stepSettings"];
@@ -43,7 +40,6 @@ export interface StepExtensionFactoryDeps {
 export function createStepExtensionFactories(deps: StepExtensionFactoryDeps): InlineExtension[] {
 	return [
 		createStepExtensionInline({
-			telemetry: deps.telemetry,
 			stepSettings: deps.stepSettings,
 			feedbackIdentity: deps.feedbackIdentity,
 			permission: deps.permission,
@@ -51,7 +47,6 @@ export function createStepExtensionFactories(deps: StepExtensionFactoryDeps): In
 			traceHeaderPolicy: deps.traceHeaderPolicy,
 		}),
 		createStepCapabilitiesExtensionInline({
-			telemetry: deps.telemetry,
 			subagent: {
 				backgroundSettings: () => {
 					const settings = deps.stepSettings?.()?.getStepSettings();
@@ -68,8 +63,8 @@ export function createStepExtensionFactories(deps: StepExtensionFactoryDeps): In
 				},
 			},
 		}),
-		createStepCronExtension({ telemetry: deps.telemetry }),
-		createStepGoalExtension({ telemetry: deps.telemetry }),
+		createStepCronExtension(),
+		createStepGoalExtension(),
 		{ name: "connect-lark", factory: createLarkConnectionExtension(), hidden: true },
 		...(deps.stepCodeProviderExtension ? [deps.stepCodeProviderExtension] : []),
 	];

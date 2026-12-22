@@ -3,10 +3,11 @@
  * Handles TUI rendering and user interaction, delegating business logic to AgentSession.
  */
 
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentMessage, ThinkingLevel } from "@step-harness/agent-core";
+import { type AgentMessage, childEnvironment, type ThinkingLevel } from "@step-harness/agent-core";
 import type {
 	AutocompleteProviderFactory,
 	EditorFactory,
@@ -51,6 +52,7 @@ import {
 	defaultModelPerProvider,
 	detectCacheMiss,
 	ensureTool,
+	extensionForImageMimeType,
 	FooterDataProvider,
 	findExactModelReferenceMatch,
 	formatHttpIdleTimeoutMs,
@@ -69,6 +71,7 @@ import {
 	hasTrustRequiringProjectResources,
 	InteractiveThemeController,
 	IS_STEP_ENTRYPOINT,
+	imageAttachmentPath,
 	KeybindingsManager,
 	keyDisplayText,
 	keyHint,
@@ -85,6 +88,9 @@ import {
 	openBrowser,
 	openStepSession,
 	ProjectTrustStore,
+	PromptUndoError,
+	type PromptUndoResult,
+	type PromptUndoScope,
 	parseChangelog,
 	parseGitUrl,
 	type ReadonlyFooterDataProvider,
@@ -200,6 +206,7 @@ import { StepSelectorFrame } from "./view/dialogs/step-dialog.ts";
 import { ThinkingSelectorComponent } from "./view/dialogs/thinking-selector.ts";
 import { TreeSelectorComponent } from "./view/dialogs/tree-selector.ts";
 import { TrustSelectorComponent } from "./view/dialogs/trust-selector.ts";
+import { UndoScopeSelectorComponent } from "./view/dialogs/undo-scope-selector.ts";
 import { UserMessageSelectorComponent } from "./view/dialogs/user-message-selector.ts";
 import { CustomEntryComponent } from "./view/editor/custom-entry.ts";
 import { STEP_EDITOR_PLACEHOLDER, StepEditor } from "./view/editor/step-editor.ts";
@@ -1488,6 +1495,7 @@ export class InteractiveMode {
 			return new Promise((resolve) => {
 				const proc = spawn("tmux", ["show", "-gv", option], {
 					stdio: ["ignore", "pipe", "ignore"],
+					env: childEnvironment(),
 				});
 				let stdout = "";
 				const timer = setTimeout(() => {
@@ -2480,6 +2488,9 @@ export class InteractiveMode {
 			abort: () => {
 				this.restoreQueuedMessagesToEditor({ abort: true });
 			},
+			stopTask: (reason) => this.session.stopTask(reason),
+			resumeTask: () => this.session.resumeTask(),
+			isTaskStopped: () => this.session.isTaskStopped(),
 			hasPendingMessages: () => this.session.pendingMessageCount > 0,
 			hasPendingUserDecision: () => this.session.hasPendingUserDecision,
 			registerAutomaticTurnGuard: (guard) => this.session.registerAutomaticTurnGuard(guard),
@@ -2499,9 +2510,6 @@ export class InteractiveMode {
 				})();
 			},
 			getSystemPrompt: () => this.session.systemPrompt,
-			stopTask: (reason) => this.session.stopTask(reason),
-			resumeTask: () => this.session.resumeTask(),
-			isTaskStopped: () => this.session.isTaskStopped(),
 		});
 
 		// Set up the extension shortcut handler on the default editor
@@ -4068,7 +4076,12 @@ export class InteractiveMode {
 		this.unregisterSignalHandlers();
 
 		const signals: NodeJS.Signals[] = ["SIGTERM"];
-		if (process.platform !== "win32") {
+		if (process.platform === "win32") {
+			// Ctrl+C in raw mode arrives as input handled by the TUI; these cover
+			// the cooked intervals (startup/shutdown) and Ctrl+Break. The console
+			// close event (CTRL_CLOSE_EVENT) cannot be observed from Node.
+			signals.push("SIGINT", "SIGBREAK");
+		} else {
 			signals.push("SIGHUP");
 		}
 
@@ -4679,6 +4692,7 @@ export class InteractiveMode {
 					clearOnShrink: this.settingsManager.getClearOnShrink(),
 					showTerminalProgress: this.settingsManager.getShowTerminalProgress(),
 					statusTips: this.settingsManager.getStatusTips(),
+					turnCompleteNotification: this.settingsManager.getTurnCompleteNotification(),
 					tuiMode: this.ui.mode,
 					fullscreenExitOutput: this.settingsManager.getFullscreenExitOutput(),
 					fullscreenScrollbar: this.settingsManager.getFullscreenScrollbar(),
@@ -4838,6 +4852,10 @@ export class InteractiveMode {
 					onStatusTipsChange: (enabled) => {
 						this.settingsManager.setStatusTips(enabled);
 						// Applies next turn: the tip is picked in turn_start.
+					},
+					onTurnCompleteNotificationChange: (mode) => {
+						this.settingsManager.setTurnCompleteNotification(mode);
+						// Applies to the next settled run: session-events reads it live.
 					},
 					onTuiModeChange: (mode) => {
 						if (!this.switchTuiMode(mode)) {
@@ -5234,6 +5252,116 @@ export class InteractiveMode {
 				},
 			};
 		});
+	}
+
+	/**
+	 * `/undo`: remove the latest prompt turn from the active branch and put the
+	 * typed prompt back into the editor. A turn that changed tracked files asks
+	 * for a scope first; cancelling leaves the interrupted turn stopped and
+	 * changes nothing.
+	 */
+	async handleUndoCommand(): Promise<void> {
+		try {
+			// A committed undo whose text never reached this editor is replayed
+			// instead of undoing a second turn.
+			const pending = await this.session.resolvePendingUndo();
+			if (pending) {
+				this.restoreUndoResult(pending);
+				this.session.ackPromptUndo(pending.operationId);
+				this.rebuildChatFromMessages();
+				this.redraw.requestRender();
+				this.showStatus("Restored the undone message to the input");
+				return;
+			}
+			const preview = await this.session.beginUndo();
+			// Only a tracked file change needs a decision. A turn that wrote solely
+			// through a command has nothing to choose: its history goes, and the
+			// unrecorded writes are named in the status instead of a dialog that
+			// offers a choice it cannot make.
+			if (preview.files.length === 0) {
+				const result = await this.session.commitUndo("conversation");
+				this.restoreUndoResult(result);
+				this.session.ackPromptUndo(result.operationId);
+				this.rebuildChatFromMessages();
+				this.redraw.requestRender();
+				this.showStatus(
+					preview.blocked.length
+						? `Undid the last message; files stay (${preview.blocked
+								.map((blocked) => blocked.path)
+								.slice(0, 3)
+								.join(", ")} cannot be reverted).`
+						: "Undid the last message; files were kept.",
+				);
+				return;
+			}
+			let scope: PromptUndoScope = "conversation";
+			{
+				const choice = await new Promise<PromptUndoScope | undefined>((resolve) => {
+					this.showSelector((done) => {
+						const selector = new UndoScopeSelectorComponent(
+							{ fileCount: preview.files.length, blocked: preview.blocked.map((blocked) => blocked.path) },
+							(selected) => {
+								done();
+								resolve(selected);
+							},
+						);
+						return { component: selector, focus: selector.getSelectList() };
+					});
+				});
+				if (!choice) {
+					this.session.cancelUndo();
+					this.showStatus("Undo cancelled. The interrupted turn stays stopped.");
+					return;
+				}
+				scope = choice;
+			}
+			const result = await this.session.commitUndo(scope);
+			this.restoreUndoResult(result);
+			this.session.ackPromptUndo(result.operationId);
+			this.rebuildChatFromMessages();
+			this.redraw.requestRender();
+			this.showStatus(
+				scope === "files"
+					? `Undid the last message; restored ${result.files.length} file${result.files.length === 1 ? "" : "s"}.`
+					: "Undid the last message; files were kept.",
+			);
+		} catch (error: unknown) {
+			this.session.cancelUndo();
+			if (error instanceof PromptUndoError && error.code === "empty") {
+				this.showStatus("Nothing to undo");
+				return;
+			}
+			this.showError(error instanceof Error ? error.message : String(error));
+			this.redraw.requestRender();
+		}
+	}
+
+	/** Put an undone prompt back into the editor, its images as pasted placeholders again. */
+	private restoreUndoResult(result: PromptUndoResult): void {
+		this.pastedImages.reset();
+		const placeholders: string[] = [];
+		for (const image of result.images) {
+			let imagePath = image.attachment
+				? imageAttachmentPath({ attachment: image.attachment, mimeType: image.mimeType })
+				: undefined;
+			if (!imagePath && image.data) {
+				const extension = extensionForImageMimeType(image.mimeType) ?? "png";
+				imagePath = path.join(os.tmpdir(), `${APP_NAME}-undo-${randomUUID()}.${extension}`);
+				try {
+					fs.writeFileSync(imagePath, Buffer.from(image.data, "base64"));
+				} catch {
+					imagePath = undefined;
+				}
+			}
+			if (!imagePath) continue;
+			placeholders.push(`[Image #${this.pastedImages.register(imagePath)}]`);
+		}
+		const text = placeholders.length
+			? result.text.trim()
+				? `${result.text} ${placeholders.join(" ")}`
+				: placeholders.join(" ")
+			: result.text;
+		this.editor.setText(text);
 	}
 
 	showUserMessageSelector(): void {
@@ -6848,16 +6976,6 @@ ${followUpRow}| \`${dequeue}\` | Restore queued messages |
 
 		this.bashComponent = undefined;
 		this.redraw.requestRender();
-	}
-
-	async handleCompactCommand(customInstructions?: string): Promise<void> {
-		this.clearStatusIndicator();
-
-		try {
-			await this.session.compact(customInstructions);
-		} catch {
-			// Ignore, will be emitted as an event
-		}
 	}
 
 	stop(fullscreenExitOutput = this.settingsManager.getFullscreenExitOutput()): void {

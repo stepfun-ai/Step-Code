@@ -43,6 +43,7 @@ import {
 	WorkingStatusIndicator,
 } from "../view/index.ts";
 import type { RuntimeContext } from "./context.ts";
+import { notifyRunSettled } from "./desktop-notification.ts";
 import { keepLatestTaskUpdateResult, registerTaskUpdateCall } from "./task-update-transcript.ts";
 
 /**
@@ -373,6 +374,7 @@ export async function handleSessionEvent(ctx: RuntimeContext, event: AgentSessio
 			// A settled run is not automatically a successful one, and the transcript line
 			// alone reads as a remark about one turn. Say the run ended, and why.
 			if (event.failure) ctx.showError(event.failure.message);
+			notifyRunSettled(ctx, event);
 			await ctx.checkShutdownRequested();
 			break;
 

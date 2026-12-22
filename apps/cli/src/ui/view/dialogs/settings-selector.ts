@@ -4,6 +4,7 @@ import type {
 	FullscreenExitOutput,
 	MermaidRenderingMode,
 	TuiMode,
+	TurnCompleteNotificationMode,
 } from "@step-harness/coding-agent";
 import {
 	DynamicBorder,
@@ -86,6 +87,7 @@ export interface SettingsConfig {
 	clearOnShrink: boolean;
 	showTerminalProgress: boolean;
 	statusTips: boolean;
+	turnCompleteNotification: TurnCompleteNotificationMode;
 	tuiMode: TuiMode;
 	fullscreenExitOutput: FullscreenExitOutput;
 	fullscreenScrollbar: ScrollViewScrollbar;
@@ -122,6 +124,7 @@ export interface SettingsCallbacks {
 	onClearOnShrinkChange: (enabled: boolean) => void;
 	onShowTerminalProgressChange: (enabled: boolean) => void;
 	onStatusTipsChange: (enabled: boolean) => void;
+	onTurnCompleteNotificationChange: (mode: TurnCompleteNotificationMode) => void;
 	onTuiModeChange: (mode: TuiMode) => void;
 	onFullscreenExitOutputChange: (output: FullscreenExitOutput) => void;
 	onFullscreenScrollbarChange: (mode: ScrollViewScrollbar) => void;
@@ -761,6 +764,17 @@ export class SettingsSelectorComponent extends Container {
 			values: ["true", "false"],
 		});
 
+		// Run-complete notification (insert after status tips)
+		const statusTipsIndex = items.findIndex((item) => item.id === "status-tips");
+		items.splice(statusTipsIndex + 1, 0, {
+			id: "turn-complete-notification",
+			label: "Run notifications",
+			description:
+				"Desktop notification when the agent finishes: unfocused (default; needs a terminal that reports focus), always, or never",
+			currentValue: config.turnCompleteNotification,
+			values: ["never", "unfocused", "always"],
+		});
+
 		// Add borders
 		this.addChild(new DynamicBorder());
 
@@ -854,6 +868,9 @@ export class SettingsSelectorComponent extends Container {
 						break;
 					case "status-tips":
 						callbacks.onStatusTipsChange(newValue === "true");
+						break;
+					case "turn-complete-notification":
+						callbacks.onTurnCompleteNotificationChange(newValue as TurnCompleteNotificationMode);
 						break;
 					case "tui-mode":
 						callbacks.onTuiModeChange(newValue as TuiMode);

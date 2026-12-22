@@ -55,7 +55,7 @@ describe("editInExternalEditor", () => {
 	});
 
 	it("starts the editor without the host's Electron Node mode", async () => {
-		// The editor may itself be an Electron application (VS Code and friends). Inheriting the
+		// The editor may itself be an Electron application. Inheriting the
 		// selector makes it start as Node, find no script and exit, so the file never opens.
 		const previous = process.env.ELECTRON_RUN_AS_NODE;
 		process.env.ELECTRON_RUN_AS_NODE = "1";

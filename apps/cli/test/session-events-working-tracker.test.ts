@@ -48,6 +48,11 @@ test("settlement displays a final failure even when it equals the turn explanati
 		isInitialized: true,
 		footer: { invalidate: vi.fn() },
 		showError,
+		// Settlement also offers the desktop notification; this test is about the
+		// transcript line, so the notification is switched off.
+		settingsManager: { getTurnCompleteNotification: () => "never" },
+		sessionManager: { getSessionName: () => undefined, getCwd: () => "/tmp" },
+		ui: { getTerminalFocusState: () => "unfocused" },
 		checkShutdownRequested: vi.fn(),
 	} as unknown as RuntimeContext;
 	const failure = {

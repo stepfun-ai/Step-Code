@@ -160,7 +160,6 @@ export interface RuntimeContext {
 	handleClearCommand(): Promise<void>;
 	handleClipboardPaste(imageOnly?: boolean): Promise<void>;
 	handleCloneCommand(): Promise<void>;
-	handleCompactCommand(customInstructions?: string): Promise<void>;
 	handleCopyCommand(options?: { flashConfirmation?: boolean; preferSelection?: boolean }): Promise<void>;
 	handleCtrlC(): void;
 	handleCtrlD(): void;
@@ -180,6 +179,7 @@ export interface RuntimeContext {
 	handleShareCommand(): Promise<void>;
 	handleStepLogoutCommand(): Promise<void>;
 	handleThinkingCommand(searchTerm?: string): void;
+	handleUndoCommand(): Promise<void>;
 	isCommandInput(text: string): boolean;
 	queueCompactionMessage(text: string, mode: "steer" | "followUp", images?: ImageContent[]): void;
 	showModelSelector(initialSearchInput?: string): void;

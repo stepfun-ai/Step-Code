@@ -1,14 +1,18 @@
-import type { ToolDefinition, ToolRenderContext } from "@step-harness/coding-agent";
 import {
 	convertToPng,
 	createAllToolDefinitions,
 	getTextOutput as getRenderedTextOutput,
+	imageDataSync,
+	isAttachedImage,
 	keyHint,
+	patchHeaderPaths,
 	readToolCommandNotice,
 	renderDiff,
 	renderToolPath,
 	replaceTabs,
+	type ToolDefinition,
 	type ToolName,
+	type ToolRenderContext,
 	theme,
 } from "@step-harness/coding-agent";
 import {
@@ -42,6 +46,7 @@ const STEP_TOOL_NAMES = new Set([
 	"read_file",
 	"write_file",
 	"edit_file",
+	"apply_patch",
 	"run_command",
 ]);
 
@@ -282,6 +287,15 @@ function formatStepCallTitle(toolName: string, args: unknown, cwd: string, width
 			argument = path;
 			pathArgument = path;
 			break;
+		case "apply_patch": {
+			// A patch names its files in its own text; the title lists the first and counts the rest.
+			const patched = patchHeaderPaths(readStringArg(args, "input"));
+			const [first, ...rest] = patched;
+			argument = first;
+			pathArgument = first;
+			if (rest.length > 0) argumentSuffix = ` +${rest.length} more`;
+			break;
+		}
 		default:
 			break;
 	}
@@ -388,6 +402,25 @@ export interface ToolExecutionOptions {
 	presentation?: "native" | "step";
 	/** Shared Step animation clock; omitted for the native Pi presentation. */
 	spinner?: StepToolSpinnerState;
+}
+
+/**
+ * A result whose attachment images carry their bytes, for a terminal that can
+ * draw images. History holds a reference; this component keeps the one copy it
+ * draws. An unreadable attachment stays a reference and is skipped when drawn.
+ */
+function withImageBytes<T extends { content: Array<{ type: string; data?: string; mimeType?: string }> }>(
+	result: T,
+): T {
+	if (!result.content.some((block) => isAttachedImage(block))) return result;
+	return {
+		...result,
+		content: result.content.map((block) => {
+			if (!isAttachedImage(block)) return block;
+			const data = imageDataSync(block);
+			return data === undefined ? block : { type: "image", data, mimeType: block.mimeType };
+		}),
+	};
 }
 
 export class ToolExecutionComponent extends Container {
@@ -583,7 +616,7 @@ export class ToolExecutionComponent extends Container {
 		},
 		isPartial = false,
 	): void {
-		this.result = result;
+		this.result = getCapabilities().images ? withImageBytes(result) : result;
 		this.isPartial = isPartial;
 		this.updateDisplay();
 		this.maybeConvertImagesForKitty();
