@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -14,6 +14,7 @@ import {
 	releaseOwnerGracefully,
 	releaseOwnerProcessesSync,
 } from "../src/core/process-registry.ts";
+import { isProcessAlive as alive, waitForProcessExit } from "./support/process-liveness.ts";
 
 const workspaces: string[] = [];
 const spawned: number[] = [];
@@ -68,26 +69,6 @@ async function ordinary(): Promise<number> {
 	spawned.push(child.pid);
 	await waitForFile(ready);
 	return child.pid;
-}
-
-/**
- * Whether a pid is a running process.
- *
- * `kill(pid, 0)` alone is not enough: a child that this process has not reaped yet is a zombie,
- * which still accepts signals. A zombie is dead for the purpose of these tests.
- */
-function alive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-	} catch {
-		return false;
-	}
-	try {
-		const state = execFileSync("ps", ["-o", "state=", "-p", String(pid)], { encoding: "utf8" }).trim();
-		return !state.startsWith("Z");
-	} catch {
-		return false;
-	}
 }
 
 afterEach(() => {
@@ -147,7 +128,7 @@ describe("process registry", () => {
 		// The child wrote its marker on SIGTERM, then the escalation stopped it.
 		expect(existsSync(marker)).toBe(true);
 		expect(readFileSync(marker, "utf8")).toBe("term");
-		expect(alive(pid)).toBe(false);
+		await waitForProcessExit(pid);
 	}, 20_000);
 
 	test("sync release stops trees immediately and forgets them", async () => {

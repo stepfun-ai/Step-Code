@@ -1,8 +1,9 @@
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
+import { isProcessAlive as alive } from "./support/process-liveness.ts";
 
 const workspaces: string[] = [];
 
@@ -10,20 +11,6 @@ function workspace(): string {
 	const dir = mkdtempSync(path.join(tmpdir(), "step-foreground-guard-"));
 	workspaces.push(dir);
 	return dir;
-}
-
-function alive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-	} catch {
-		return false;
-	}
-	try {
-		const state = execFileSync("ps", ["-o", "state=", "-p", String(pid)], { encoding: "utf8" }).trim();
-		return !state.startsWith("Z");
-	} catch {
-		return false;
-	}
 }
 
 async function waitFor(check: () => boolean, timeoutMs = 20_000): Promise<void> {

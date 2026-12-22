@@ -1,24 +1,11 @@
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { ExtensionAPI } from "../src/core/extensions/types.ts";
 import { forgetProcess, registerProcess, releaseAllProcessesSync } from "../src/core/process-registry.ts";
 import { createStepPsExtension } from "../src/features/step-ps.ts";
+import { isProcessAlive as alive, waitForProcessExit } from "./support/process-liveness.ts";
 
 const spawned: number[] = [];
-
-function alive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-	} catch {
-		return false;
-	}
-	try {
-		const state = execFileSync("ps", ["-o", "state=", "-p", String(pid)], { encoding: "utf8" }).trim();
-		return !state.startsWith("Z");
-	} catch {
-		return false;
-	}
-}
 
 function spawnLongLived(): number {
 	const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], {
@@ -109,7 +96,7 @@ describe("/ps", () => {
 		const text = await runPs(session, `kill ${target}`);
 
 		expect(text).toContain(`Stopped background command ${target}`);
-		expect(alive(target)).toBe(false);
+		await waitForProcessExit(target);
 		expect(alive(bystander)).toBe(true);
 	}, 20_000);
 
@@ -141,7 +128,7 @@ describe("/ps", () => {
 		const text = await runPs(session, "kill all");
 
 		expect(text).toContain("Stopped 1 background command");
-		expect(alive(bash)).toBe(false);
+		await waitForProcessExit(bash);
 		expect(alive(agent)).toBe(true);
 	}, 20_000);
 

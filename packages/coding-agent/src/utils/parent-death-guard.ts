@@ -14,6 +14,11 @@
  * previous generation cannot cancel a live lease, and a pid that was recycled after its owner
  * exited is never signalled.
  *
+ * A host that shuts down on purpose asks the supervisor to leave through the same channel
+ * (`shutdownParentDeathGuard`). It still reclaims every armed group on the way out: an updater
+ * replaces the install directory while the supervisor itself — our executable — is still running,
+ * and a tree left behind would outlive the one process that knew about it.
+ *
  * Why the supervisor exists at all, rather than just `process.on("exit")`: `exit` handlers do not
  * run on `SIGKILL`, and a crashed Electron main process is exactly the case that left a dev server
  * running for days.
@@ -37,6 +42,7 @@ export interface ParentDeathGuard {
  */
 const SUPERVISOR_SOURCE = `
 import { spawn } from "node:child_process";
+import { win32 } from "node:path";
 
 const targets = new Map();
 let armed = true;
@@ -54,9 +60,14 @@ const taskkill = (targetPid, force) => {
   const root = process.env.SystemRoot || process.env.windir;
   const executable = root ? win32.join(root, "System32", "taskkill.exe") : "taskkill.exe";
   try {
+    // detached is what makes the kill land: terminate exits this process in the same turn it
+    // sends the escalation, and Windows terminates a still-running child of a dying process.
+    // Without it the escalation's taskkill is killed before it can act, so a host killed with
+    // SIGKILL left its background commands running.
     const child = spawn(executable, [...(force ? ["/F"] : []), "/T", "/PID", String(targetPid)], {
       stdio: "ignore",
       windowsHide: true,
+      detached: true,
     });
     const fallbackKill = () => {
       try { process.kill(targetPid, "SIGKILL"); } catch {}
@@ -96,6 +107,22 @@ process.once("disconnect", terminate);
 process.once("SIGTERM", terminate);
 process.on("message", (message) => {
   if (!message || typeof message !== "object") return;
+  if (message.type === "shutdown") {
+    // The host is going away on purpose and cannot wait: it is about to exit, and an updater is
+    // waiting to replace this executable. Reclaim every armed group now and leave. There is no
+    // second chance to escalate, so this is the force path; on Windows the taskkill is detached
+    // and still lands after this process is gone.
+    armed = false;
+    const pending = [...targets.values()];
+    targets.clear();
+    for (const { pid: targetPid } of pending) {
+      if (process.platform === "win32") taskkill(targetPid, true);
+      else signalGroup(targetPid, "SIGKILL");
+    }
+    clearInterval(keepAlive);
+    process.exit(0);
+    return;
+  }
   const pid = Number(message.pid);
   const leaseId = typeof message.leaseId === "string" ? message.leaseId : "";
   if (!leaseId || !Number.isFinite(pid) || pid <= 0) return;
@@ -111,6 +138,109 @@ process.on("message", (message) => {
 `;
 
 let supervisor: ChildProcess | undefined;
+/** Set once the host has asked for shutdown: nothing may spawn a new supervisor after that. */
+let retired = false;
+let supervisorShutdown: Promise<ParentDeathGuardShutdown> | undefined;
+
+/** Deadline for the supervisor to act on the shutdown request before it is killed. */
+const SUPERVISOR_SHUTDOWN_GRACE_MS = 500;
+/** Deadline for a killed supervisor to be reaped before the host gives up on it. */
+const SUPERVISOR_SHUTDOWN_KILL_MS = 500;
+/** Deadline to observe a supervisor that is already leaving after its IPC channel closed. */
+const SUPERVISOR_DISCONNECT_GRACE_MS = 500;
+
+/** What {@link shutdownParentDeathGuard} observed. */
+export interface ParentDeathGuardShutdown {
+	/** True when the supervisor was seen to exit before the deadline. */
+	readonly stopped: boolean;
+	/** True when it ignored the request and had to be killed. */
+	readonly killed: boolean;
+}
+
+/**
+ * Stop the detached supervisor during a normal host shutdown.
+ *
+ * Separate from disarming one lease: the host is about to exit, so nothing should keep the
+ * supervisor — under Electron, a copy of the installed executable — alive while an updater
+ * replaces files. The supervisor reclaims its remaining groups on the way out; a host that dies
+ * without calling this still gets the same cleanup from the channel's `disconnect`.
+ *
+ * Resolving is not the same as success: `stopped` is false when the supervisor could not be
+ * reaped, and the caller decides whether that is worth failing on. This never rejects — the host
+ * is already leaving, and a guard that cannot be stopped must not be what breaks the exit.
+ */
+export function shutdownParentDeathGuard(): Promise<ParentDeathGuardShutdown> {
+	retired = true;
+	if (supervisorShutdown !== undefined) return supervisorShutdown;
+	const child = supervisor;
+	if (child === undefined) return Promise.resolve({ stopped: true, killed: false });
+	const promise = stopSupervisor(child);
+	supervisorShutdown = promise;
+	void promise.then(() => {
+		if (supervisorShutdown === promise) supervisorShutdown = undefined;
+	});
+	return promise;
+}
+
+function stopSupervisor(child: ChildProcess): Promise<ParentDeathGuardShutdown> {
+	return new Promise((resolve) => {
+		let settled = false;
+		let killed = false;
+		let graceTimer: NodeJS.Timeout | undefined;
+		let killTimer: NodeJS.Timeout | undefined;
+		let disconnectTimer: NodeJS.Timeout | undefined;
+		const settle = (stopped: boolean) => {
+			if (settled) return;
+			settled = true;
+			if (graceTimer !== undefined) clearTimeout(graceTimer);
+			if (killTimer !== undefined) clearTimeout(killTimer);
+			if (disconnectTimer !== undefined) clearTimeout(disconnectTimer);
+			child.off("exit", onExit);
+			child.off("error", onError);
+			if (stopped && supervisor === child) supervisor = undefined;
+			resolve({ stopped, killed });
+		};
+		const onExit = () => settle(true);
+		const kill = () => {
+			if (settled || killed) return;
+			killed = true;
+			if (graceTimer !== undefined) clearTimeout(graceTimer);
+			if (disconnectTimer !== undefined) clearTimeout(disconnectTimer);
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				// Gone between the check and the signal; the exit listener already covers this.
+			}
+			// Deliberately not unref'd: waiting for the reaping is the only thing this promise does,
+			// and an unref'd timer would let the host exit mid-wait with the promise unsettled.
+			killTimer = setTimeout(() => settle(false), SUPERVISOR_SHUTDOWN_KILL_MS);
+		};
+		const onError = () => {
+			if (child.connected) kill();
+		};
+		// Registered before any early return, so an exit that lands in between is still seen.
+		child.once("exit", onExit);
+		child.once("error", onError);
+		if (child.exitCode !== null || child.signalCode !== null) {
+			settle(true);
+			return;
+		}
+		if (!child.connected) {
+			// The supervisor's own disconnect handler is already reclaiming leases. Killing it here
+			// would cancel that cleanup, so give it a bounded chance to exit and report if it outlives us.
+			disconnectTimer = setTimeout(() => settle(false), SUPERVISOR_DISCONNECT_GRACE_MS);
+			return;
+		}
+		graceTimer = setTimeout(kill, SUPERVISOR_SHUTDOWN_GRACE_MS);
+		try {
+			child.send({ type: "shutdown" }, (error) => {
+				if (error) kill();
+			});
+		} catch {
+			kill();
+		}
+	});
+}
 
 function isUsable(candidate: ChildProcess | undefined): candidate is ChildProcess {
 	return candidate !== undefined && candidate.connected === true;
@@ -192,10 +322,12 @@ function waitForMessage(
  *
  * Returns `undefined` when the supervisor cannot be started or the pid is unusable; callers then
  * fall back to whatever reclamation they already had. This never throws: a guard failing must not
- * fail the command the user asked for.
+ * fail the command the user asked for. It also returns `undefined` once the host has begun
+ * shutting down ({@link shutdownParentDeathGuard}): a command starting at that point has nothing
+ * left to guard it, and a second supervisor would outlive the host.
  */
 export function armParentDeathGuard(pid: number, graceMs = 3_000): ParentDeathGuard | undefined {
-	if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
+	if (retired || !Number.isSafeInteger(pid) || pid <= 0) return undefined;
 	const leaseId = randomUUID();
 	const guardian = isUsable(supervisor) ? supervisor : spawnSupervisor();
 	if (!guardian) return undefined;

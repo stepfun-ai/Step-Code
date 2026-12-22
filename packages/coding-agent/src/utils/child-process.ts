@@ -1,6 +1,7 @@
 import {
 	type ChildProcess,
 	type ChildProcessByStdio,
+	execFile as nodeExecFile,
 	spawn as nodeSpawn,
 	spawnSync as nodeSpawnSync,
 	type SpawnOptions,
@@ -16,11 +17,6 @@ import crossSpawn from "cross-spawn";
 
 const EXIT_STDIO_GRACE_MS = 100;
 
-/**
- * Spawn through the shared child-environment boundary. When `options.env` is
- * omitted the child starts from `childEnvironment()`. Callers launching our own
- * Electron binary must pass `nodeModeEnvironment()` explicitly.
- */
 export function spawnProcess(
 	command: string,
 	args: string[],
@@ -34,7 +30,48 @@ export function spawnProcess(command: string, args: string[], options: SpawnOpti
 		: nodeSpawn(command, args, { ...options, env });
 }
 
-/** Synchronous counterpart of `spawnProcess`, with the same environment default. */
+export interface ExecFileTextOptions {
+	cwd?: string;
+	env?: NodeJS.ProcessEnv;
+	signal?: AbortSignal;
+	timeout?: number;
+	maxBuffer?: number;
+	/** Hide a Windows console window when spawned from a non-console host. */
+	windowsHide?: boolean;
+}
+
+/** Captured output of a finished `execFileText` call. */
+export interface ExecFileTextResult {
+	stdout: string;
+	stderr: string;
+}
+
+/**
+ * Run an executable and capture its output as UTF-8 text.
+ *
+ * Use this instead of `promisify(execFile)`. The promisified form relies on a
+ * custom-promisify hook that Electron's Node runtime does not honour when
+ * running under `ELECTRON_RUN_AS_NODE=1`: there it resolves with the
+ * stdout string itself, so `result.stdout` is undefined and every caller that
+ * reads it fails. The callback form passes both streams in every runtime.
+ *
+ * A failure rejects with the original error, carrying `stdout` and `stderr`.
+ */
+export function execFileText(
+	command: string,
+	args: readonly string[],
+	options: ExecFileTextOptions = {},
+): Promise<ExecFileTextResult> {
+	return new Promise((resolve, reject) => {
+		const env = options.env === undefined ? childEnvironment() : options.env;
+		nodeExecFile(command, [...args], { ...options, env, encoding: "utf8" }, (error, stdout, stderr) => {
+			const output = { stdout: String(stdout ?? ""), stderr: String(stderr ?? "") };
+			if (error) reject(Object.assign(error, output));
+			else resolve(output);
+		});
+	});
+}
+
 export function spawnProcessSync(
 	command: string,
 	args: string[],
@@ -44,6 +81,15 @@ export function spawnProcessSync(
 	return process.platform === "win32"
 		? crossSpawn.sync(command, args, { ...options, env })
 		: nodeSpawnSync(command, args, { ...options, env });
+}
+
+/** Windows PowerShell 5.1 must rebuild its own module path instead of inheriting PowerShell 7's. */
+export function windowsPowerShellEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+	const env = childEnvironment(source);
+	for (const name of Object.keys(env)) {
+		if (name.toUpperCase() === "PSMODULEPATH") delete env[name];
+	}
+	return env;
 }
 
 /**

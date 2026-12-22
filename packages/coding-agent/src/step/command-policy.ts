@@ -1,4 +1,16 @@
-import { inspectShellScript, type ShellInput, type ShellInvocation, type ShellWord } from "./shell-analysis.ts";
+import {
+	inspectShellScript,
+	type ShellDirectoryChain,
+	type ShellInput,
+	type ShellInvocation,
+	type ShellWord,
+} from "./shell-analysis.ts";
+import {
+	commandWriteTargets,
+	resolveShellWriteTarget,
+	type ShellCommand,
+	type ShellWriteTarget,
+} from "./shell-write-targets.ts";
 
 const DANGEROUS_LIFECYCLE_COMMANDS = new Set(["reboot", "shutdown"]);
 const DANGEROUS_LIFECYCLE_SUBCOMMANDS = new Set(["init", "loginctl", "systemctl", "telinit"]);
@@ -79,12 +91,6 @@ const VARIABLE_BUILTINS: Readonly<Record<string, { flags: string; values: string
 	export: { flags: "fnp", values: "" },
 };
 
-interface ShellCommand {
-	name: string;
-	args: readonly (string | undefined)[];
-	operands: readonly ShellWord[];
-}
-
 type CommandApprovalRule =
 	| { id: string; kind: "shell"; matches: (command: ShellCommand) => boolean }
 	| { id: string; kind: "pattern"; pattern: RegExp };
@@ -96,22 +102,39 @@ const COMMAND_APPROVAL_RULES: readonly CommandApprovalRule[] = [
 	{ id: "format-filesystem", kind: "pattern", pattern: /\bmkfs(?:\.[\w.-]+)?\b/iu },
 	{ id: "copy-device", kind: "pattern", pattern: /\bdd\b[^;&|\n]*\bif=/iu },
 	{ id: "truncate-device", kind: "pattern", pattern: /(?:^|[;&|]\s*):\s*>\s*\/dev\//imu },
-	{
-		id: "destructive-git",
-		kind: "pattern",
-		pattern:
-			/\bgit\s+(?:reset\s+--hard|clean\s+-[^\n]*f|push\s+[^\n]*(?:--force(?:-with-lease(?:=\S*)?)?|-f)(?=\s|$))/iu,
-	},
+	// Structured on parsed invocations, so git global options (`git -C repo push -f`)
+	// and wrappers (`sudo`, `bash -c`) are seen.
+	{ id: "destructive-git", kind: "shell", matches: isDestructiveGit },
 	{ id: "destructive-sql", kind: "pattern", pattern: /\b(?:drop\s+database|truncate\s+table)\b/iu },
 ];
 
 export type CommandPolicyAnalysis =
 	| { kind: "matched"; ruleId: string }
 	| { kind: "unresolved"; reason: string }
-	| { kind: "ordinary" };
+	| {
+			kind: "ordinary";
+			/**
+			 * Absolute (not normalized) locations the command statically writes,
+			 * present when a working directory was supplied. Static inspection
+			 * only: a path computed at run time, a script file, `eval` of dynamic
+			 * text, or an unlisted program can still write elsewhere.
+			 */
+			writeTargets?: string[];
+	  };
+
+export interface CommandPolicyOptions {
+	/** Working directory the command starts in; enables `writeTargets`. */
+	cwd?: string;
+	/** Home directory for `~` expansion; defaults to `os.homedir()`. */
+	homeDir?: string;
+}
 
 /** An ordinary result means no static rule matched, not that a program is sandboxed. */
-export function analyzeCommandPolicy(command: string, dialect: "bash" | "unsupported" = "bash"): CommandPolicyAnalysis {
+export function analyzeCommandPolicy(
+	command: string,
+	dialect: "bash" | "unsupported" = "bash",
+	options: CommandPolicyOptions = {},
+): CommandPolicyAnalysis {
 	const inspection = collectShellCommands(command);
 	if (inspection.syntaxUnresolved) return { kind: "unresolved", reason: inspection.unresolved ?? "shell-syntax" };
 	const rule = COMMAND_APPROVAL_RULES.find((candidate) =>
@@ -120,7 +143,27 @@ export function analyzeCommandPolicy(command: string, dialect: "bash" | "unsuppo
 	if (rule) return { kind: "matched", ruleId: rule.id };
 	if (dialect !== "bash") return { kind: "unresolved", reason: "unsupported-shell" };
 	if (inspection.unresolved) return { kind: "unresolved", reason: inspection.unresolved };
-	return { kind: "ordinary" };
+	if (options.cwd === undefined) return { kind: "ordinary" };
+	return { kind: "ordinary", writeTargets: resolveWriteTargets(inspection, options.cwd, options.homeDir) };
+}
+
+/** Statically visible write locations; see `CommandPolicyAnalysis.writeTargets` for the limits. */
+export function findCommandWriteTargets(command: string, cwd: string, homeDir?: string): string[] {
+	return resolveWriteTargets(collectShellCommands(command), cwd, homeDir);
+}
+
+function resolveWriteTargets(
+	inspection: { commands: readonly ShellCommand[]; writes: readonly ShellWriteTarget[] },
+	cwd: string,
+	homeDir: string | undefined,
+): string[] {
+	const targets = [
+		...inspection.writes,
+		...inspection.commands.flatMap((current) =>
+			commandWriteTargets(current).map((target): ShellWriteTarget => ({ target, cd: current.cd })),
+		),
+	].flatMap((target) => resolveShellWriteTarget(target, cwd, homeDir) ?? []);
+	return [...new Set(targets)];
 }
 
 /** Detection alone is not authorization: callers must also handle unresolved analysis. */
@@ -154,6 +197,91 @@ function isRecursiveForceRemove(command: ShellCommand): boolean {
 	return recursive && force;
 }
 
+/** Git global options that consume the following word (`git -C dir`, `git -c key=value`). */
+const GIT_GLOBAL_VALUE_OPTIONS = new Set([
+	"-C",
+	"-c",
+	"--git-dir",
+	"--work-tree",
+	"--namespace",
+	"--super-prefix",
+	"--config-env",
+	"--attr-source",
+]);
+const GIT_PUSH_DESTRUCTIVE_OPTIONS = new Set(["--force", "--force-with-lease", "--mirror", "--delete"]);
+const GIT_PUSH_VALUE_OPTIONS = new Set(["--push-option", "--receive-pack", "--exec", "--repo"]);
+
+/**
+ * `git push` that can overwrite or delete remote refs, `git reset --hard`, and
+ * forced `git clean`. A dynamic word before the subcommand leaves it unknown
+ * and is not reported; dynamic push arguments are treated as ordinary data.
+ */
+function isDestructiveGit(command: ShellCommand): boolean {
+	if (command.name !== "git") return false;
+	const { args } = command;
+	let index = 0;
+	while (index < args.length) {
+		const arg = args[index];
+		if (arg === undefined) return false;
+		if (!arg.startsWith("-")) break;
+		// `--git-dir=x`, `--no-pager`, `-P`, `--bare`, ...: one word each.
+		index += GIT_GLOBAL_VALUE_OPTIONS.has(arg) ? 2 : 1;
+	}
+	const subcommand = args[index];
+	const rest = args.slice(index + 1);
+	const optionWords = rest.slice(0, rest.indexOf("--") < 0 ? undefined : rest.indexOf("--"));
+	switch (subcommand) {
+		case "push":
+			return isDestructivePush(rest);
+		case "reset":
+			return optionWords.includes("--hard");
+		case "clean":
+			return optionWords.some((arg) => {
+				if (arg === "--force") return true;
+				if (arg === undefined || !arg.startsWith("-") || arg.startsWith("--")) return false;
+				// `-e <pattern>` takes a value; an attached pattern is not a flag cluster.
+				const cluster = arg.includes("e") ? arg.slice(0, arg.indexOf("e")) : arg;
+				return cluster.includes("f");
+			});
+		default:
+			return false;
+	}
+}
+
+function isDestructivePush(args: readonly (string | undefined)[]): boolean {
+	let optionsEnded = false;
+	for (let index = 0; index < args.length; index += 1) {
+		const arg = args[index];
+		if (arg === undefined) continue;
+		if (!optionsEnded && arg === "--") {
+			optionsEnded = true;
+			continue;
+		}
+		if (!optionsEnded && arg.startsWith("--")) {
+			const separator = arg.indexOf("=");
+			const name = separator < 0 ? arg : arg.slice(0, separator);
+			if (GIT_PUSH_DESTRUCTIVE_OPTIONS.has(name)) return true;
+			if (separator < 0 && GIT_PUSH_VALUE_OPTIONS.has(name)) index += 1;
+			continue;
+		}
+		if (!optionsEnded && arg.startsWith("-") && arg.length > 1) {
+			for (let position = 1; position < arg.length; position += 1) {
+				const flag = arg[position];
+				if (flag === "f" || flag === "d") return true;
+				if (flag === "o") {
+					// `-o <push option>`: the rest of the word, or the next word, is its value.
+					if (position === arg.length - 1) index += 1;
+					break;
+				}
+			}
+			continue;
+		}
+		// A forced refspec (`+main`) or a deletion (`:main`).
+		if (arg.startsWith("+") || arg.startsWith(":")) return true;
+	}
+	return false;
+}
+
 function isLifecycleCommand(command: ShellCommand): boolean {
 	return (
 		DANGEROUS_LIFECYCLE_COMMANDS.has(command.name) ||
@@ -164,20 +292,24 @@ function isLifecycleCommand(command: ShellCommand): boolean {
 
 function collectShellCommands(command: string): {
 	commands: ShellCommand[];
+	/** Output redirections, with the full directory chain of their script. */
+	writes: ShellWriteTarget[];
 	unresolved?: string;
 	syntaxUnresolved: boolean;
 } {
 	const commands: ShellCommand[] = [];
+	const writes: ShellWriteTarget[] = [];
 	let unresolved: string | undefined;
 	let syntaxUnresolved = false;
 	let analyzedCharacters = 0;
-	const pending = [{ text: command, depth: 0 }];
+	// `cd` is the directory chain a nested script (`bash -c`, `eval`) starts in.
+	const pending: { text: string; depth: number; cd: ShellDirectoryChain }[] = [{ text: command, depth: 0, cd: [] }];
 	const seen = new Set<string>();
 	const arrayVariables = new Set<string>();
 	const arrayValues: { target: string; value?: string; depth: number }[] = [];
-	const enqueue = (text: string | undefined, depth: number): void => {
+	const enqueue = (text: string | undefined, depth: number, cd: ShellDirectoryChain = []): void => {
 		if (text === undefined) unresolved ??= "dynamic-script";
-		else if (!seen.has(text)) pending.push({ text, depth });
+		else if (!seen.has(text)) pending.push({ text, depth, cd });
 	};
 	do {
 		for (let next = pending.shift(); next; next = pending.shift()) {
@@ -192,6 +324,8 @@ function collectShellCommands(command: string): {
 			for (const variable of parsed.arrayVariables) arrayVariables.add(variable);
 			syntaxUnresolved ||= parsed.unresolved !== undefined;
 			unresolved ??= parsed.unresolved;
+			const base = next.cd;
+			for (const write of parsed.writes) writes.push({ target: write.target, cd: [...base, ...(write.cd ?? [])] });
 			const invocations = [...parsed.commands];
 			for (let position = 0; position < invocations.length; position += 1) {
 				if (invocations.length > 4096) {
@@ -199,12 +333,13 @@ function collectShellCommands(command: string): {
 					break;
 				}
 				const invocation = invocations[position]!;
-				const unwrapped = unwrapInvocation(invocation.words);
+				const unwrapped = unwrapInvocation(invocation);
 				if (!unwrapped.command) {
 					unresolved ??= unwrapped.unresolved;
 					continue;
 				}
-				const current = unwrapped.command;
+				const local = [...(invocation.cd ?? []), ...unwrapped.command.cd];
+				const current: ShellCommand = { ...unwrapped.command, cd: [...base, ...local] };
 				commands.push(current);
 				unresolved ??= unwrapped.unresolved;
 				if (
@@ -221,19 +356,25 @@ function collectShellCommands(command: string): {
 					for (let index = 0; index < current.args.length; index += 1) {
 						if (!["-exec", "-execdir", "-ok", "-okdir"].includes(current.args[index] ?? "")) continue;
 						const end = current.args.findIndex((arg, offset) => offset > index && (arg === ";" || arg === "+"));
-						invocations.push({ words: current.operands.slice(index + 1, end < 0 ? undefined : end) });
+						const stop = end < 0 ? undefined : end;
+						invocations.push({
+							words: current.operands.slice(index + 1, stop),
+							staticPrefixes: current.prefixes.slice(index + 1, stop),
+							// -execdir runs in each found file's directory.
+							cd: current.args[index]?.endsWith("dir") ? [...local, undefined] : local,
+						});
 						index = end < 0 ? current.args.length : end;
 					}
 				}
 				if (current.name === "eval") {
 					const source = current.args[0] === "--" ? current.args.slice(1) : current.args;
-					enqueue(source.includes(undefined) ? undefined : source.join(" "), next.depth + 1);
+					enqueue(source.includes(undefined) ? undefined : source.join(" "), next.depth + 1, current.cd);
 				} else if (current.name === "let") {
 					for (const expression of current.args) {
-						enqueue(expression === undefined ? undefined : `((${expression}))`, next.depth + 1);
+						enqueue(expression === undefined ? undefined : `((${expression}))`, next.depth + 1, current.cd);
 					}
 				} else if (current.name === "trap" && !["-p", "-l", "-"].includes(current.args[0] ?? "")) {
-					enqueue(current.args[current.args[0] === "--" ? 1 : 0], next.depth + 1);
+					enqueue(current.args[current.args[0] === "--" ? 1 : 0], next.depth + 1, current.cd);
 				}
 				const builtin = inspectBuiltinOperands(current);
 				unresolved ??= builtin.unresolved;
@@ -241,10 +382,10 @@ function collectShellCommands(command: string): {
 				for (const assignment of builtin.arrayValues) arrayValues.push({ ...assignment, depth: next.depth + 1 });
 				if (!BOURNE_SHELLS.has(current.name) && !OTHER_SHELLS.has(current.name)) continue;
 				const script = interpreterScript(current);
-				if (script.kind === "script") enqueue(script.text, next.depth + 1);
+				if (script.kind === "script") enqueue(script.text, next.depth + 1, current.cd);
 				if (script.kind === "stdin") {
 					const input = invocation.input ?? pipelineInput(invocation.pipelineInput);
-					if (input) enqueue(input.text, next.depth + 1);
+					if (input) enqueue(input.text, next.depth + 1, current.cd);
 				}
 				if (script.kind === "unresolved") unresolved ??= "interpreter-options";
 				if (current.name !== "bash") {
@@ -262,14 +403,14 @@ function collectShellCommands(command: string): {
 				enqueue(`${assignment.target}=${assignment.value}`, assignment.depth);
 		}
 	} while (pending.length > 0);
-	return { commands, unresolved, syntaxUnresolved };
+	return { commands, writes, unresolved, syntaxUnresolved };
 }
 
 /** Resolve only the data flow we know: literal stdin passed through cat. */
 function pipelineInput(producer: ShellInvocation | undefined, depth = 0): ShellInput | undefined {
 	if (!producer) return undefined;
 	if (depth > MAX_SCRIPT_DEPTH) return {};
-	const { command } = unwrapInvocation(producer.words);
+	const { command } = unwrapInvocation(producer);
 	if (command?.name !== "cat" || command.args.some((arg) => arg !== "-" && arg !== "--")) return {};
 	return producer.input ?? pipelineInput(producer.pipelineInput, depth + 1) ?? {};
 }
@@ -369,17 +510,42 @@ function shellWordValue(word: ShellWord): string | undefined {
 	return typeof word === "string" ? word : undefined;
 }
 
-function unwrapInvocation(words: readonly ShellWord[]): { command?: ShellCommand; unresolved?: string } {
+/** Wrapper options that run the wrapped command in another directory. */
+const WRAPPER_CHDIR_OPTIONS: Readonly<Record<string, readonly string[]>> = {
+	env: ["-C", "--chdir"],
+	sudo: ["-D", "--chdir"],
+};
+
+/**
+ * Strip wrappers (sudo, env, timeout, xargs, ...) to the executed command. The
+ * returned `cd` holds only wrapper directory changes; callers prepend the
+ * shell-level chain.
+ */
+function unwrapInvocation(invocation: Pick<ShellInvocation, "words" | "staticPrefixes">): {
+	command?: ShellCommand;
+	unresolved?: string;
+} {
+	let words: readonly ShellWord[] = invocation.words;
+	let prefixes: readonly (string | undefined)[] = invocation.staticPrefixes ?? [];
+	const chdir: (string | undefined)[] = [];
+	const commandAt = (name: string, start: number): ShellCommand => {
+		const operands = words.slice(start);
+		return {
+			name,
+			args: operands.map(shellWordValue),
+			operands,
+			prefixes: operands.map((_, offset) => prefixes[start + offset]),
+			cd: chdir,
+		};
+	};
 	let index = 0;
 	while (index < words.length) {
 		const executable = shellWordValue(words[index]);
 		if (executable === undefined) return { unresolved: "dynamic-command" };
 		const name = normalizeExecutable(executable);
 		const valueOptions = Object.hasOwn(COMMAND_WRAPPERS, name) ? COMMAND_WRAPPERS[name]! : undefined;
-		if (!valueOptions) {
-			const operands = words.slice(index + 1);
-			return { command: { name, args: operands.map(shellWordValue), operands } };
-		}
+		if (!valueOptions) return { command: commandAt(name, index + 1) };
+		const chdirOptions = WRAPPER_CHDIR_OPTIONS[name] ?? [];
 		const wrapperIndex = index++;
 		let replacement: string | undefined;
 		while (index < words.length) {
@@ -399,10 +565,7 @@ function unwrapInvocation(words: readonly ShellWord[]): { command?: ShellCommand
 				break;
 			}
 			if (!option.startsWith("-") || option === "-") break;
-			if (name === "command" && /^-[^-]*[vV]/u.test(option)) {
-				const operands = words.slice(wrapperIndex + 1);
-				return { command: { name, args: operands.map(shellWordValue), operands } };
-			}
+			if (name === "command" && /^-[^-]*[vV]/u.test(option)) return { command: commandAt(name, wrapperIndex + 1) };
 			if (name === "env" && (option.startsWith("--split-string") || /^-[^-]*S/u.test(option))) {
 				return { unresolved: "wrapper-split-string" };
 			}
@@ -411,14 +574,21 @@ function unwrapInvocation(words: readonly ShellWord[]): { command?: ShellCommand
 			if (option.startsWith("--")) {
 				const separator = option.indexOf("=");
 				const optionName = separator < 0 ? option : option.slice(0, separator);
-				if (valueOptions.includes(optionName)) takesNextValue = separator < 0;
-				else if (separator >= 0 || !WRAPPER_FLAGS[name]?.includes(optionName))
+				if (valueOptions.includes(optionName)) {
+					takesNextValue = separator < 0;
+					if (chdirOptions.includes(optionName)) {
+						chdir.push(takesNextValue ? shellWordValue(words[index]) : option.slice(separator + 1));
+					}
+				} else if (separator >= 0 || !WRAPPER_FLAGS[name]?.includes(optionName))
 					return { unresolved: "wrapper-options" };
 			} else {
 				for (let flag = 1; flag < option.length; flag += 1) {
 					const token = `-${option[flag]}`;
 					if (valueOptions.includes(token)) {
 						takesNextValue = flag === option.length - 1;
+						if (chdirOptions.includes(token)) {
+							chdir.push(takesNextValue ? shellWordValue(words[index]) : option.slice(flag + 1));
+						}
 						if (name === "xargs" && token === "-I") {
 							replacement = takesNextValue ? shellWordValue(words[index]) : option.slice(flag + 1);
 							if (!replacement) return { unresolved: "xargs-input" };
@@ -442,12 +612,23 @@ function unwrapInvocation(words: readonly ShellWord[]): { command?: ShellCommand
 			const remaining = words.slice(index).map(shellWordValue);
 			// Input either appends arguments or replaces text inside existing words.
 			// Keep that uncertainty in argv instead of analyzing the placeholder as code.
+			// A replaced word keeps its static text before the placeholder as a path prefix.
+			const placeholder = replacement;
+			prefixes = Array.from({ length: index }, (_, position) => prefixes[position]).concat(
+				placeholder === undefined
+					? [...remaining.map((_, offset) => prefixes[index + offset]), undefined]
+					: remaining.map((word, offset) =>
+							word?.includes(placeholder)
+								? word.slice(0, word.indexOf(placeholder)) || undefined
+								: prefixes[index + offset],
+						),
+			);
 			words = words
 				.slice(0, index)
 				.concat(
-					replacement === undefined
+					placeholder === undefined
 						? [...remaining, undefined]
-						: remaining.map((word) => (word?.includes(replacement!) ? undefined : word)),
+						: remaining.map((word) => (word?.includes(placeholder) ? undefined : word)),
 				);
 		}
 	}

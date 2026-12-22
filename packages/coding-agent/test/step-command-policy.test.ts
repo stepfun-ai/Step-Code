@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ExtensionContext, ToolCallEvent } from "../src/core/extensions/types.ts";
-import { isDangerousCommand } from "../src/step/command-policy.ts";
+import { analyzeCommandPolicy, isDangerousCommand } from "../src/step/command-policy.ts";
 import {
 	decideStepToolCall,
 	STEP_PERMISSION_PRESETS,
@@ -205,5 +205,52 @@ describe("mandatory command approval", () => {
 			action: "confirm",
 			hazardous: true,
 		});
+	});
+});
+
+// Regression: git global options and wrappers must not hide destructive subcommands.
+describe("destructive git detection", () => {
+	it.each([
+		"git -C x push --force origin main",
+		"git -c a=b push -f",
+		"git --git-dir=.git push -f",
+		"git --git-dir .git --work-tree . push -f",
+		"git --no-pager push --force",
+		"git -P push --force-with-lease origin main",
+		"git push origin +main",
+		"git push -uf origin main",
+		"git push -fu origin main",
+		"git push --mirror",
+		"git push --delete origin x",
+		"git push -d origin x",
+		"git push origin :main",
+		"git -C x reset --hard",
+		"git -C x clean -fdx",
+		"git clean -xdf",
+		"git clean --force",
+		"cd ~/r && git push --force origin main",
+		"sudo git -C x push -f",
+		'bash -c "git -C x push -f"',
+		"env GIT_TRACE=1 git -C x push --force",
+	])("matches %s", (command) => {
+		expect(analyzeCommandPolicy(command)).toEqual({ kind: "matched", ruleId: "destructive-git" });
+	});
+
+	it.each([
+		"git -C sub status",
+		"git push origin main",
+		"git push -u origin feat",
+		"git push -o ci.skip origin feat",
+		"git push origin fix-f",
+		// Not a push: the option is meaningless here, but it is not destructive.
+		"git log --force-with-lease",
+		"git reset --soft HEAD~1",
+		"git clean -n",
+		"git clean -e keep-file -n",
+		// Data, not a git invocation. The previous raw-text rule matched this;
+		// the structured rule (like recursive-force-remove) does not.
+		'echo "git push -f"',
+	])("does not match %s", (command) => {
+		expect(analyzeCommandPolicy(command).kind).toBe("ordinary");
 	});
 });

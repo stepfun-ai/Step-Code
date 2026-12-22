@@ -73,7 +73,7 @@ function findExecutableOnPath(executable: string): string | null {
 	if (process.platform === "win32") return findWindowsExecutables(executable).next().value ?? null;
 	// Unix: preserve which behavior for Termux and special filesystems.
 	try {
-		const result = spawnSync("which", [executable], { encoding: "utf-8", timeout: 5000 });
+		const result = spawnSync("which", [executable], { encoding: "utf-8", timeout: 5000, env: childEnvironment() });
 		if (result.status === 0 && result.stdout) return result.stdout.trim().split(/\r?\n/)[0] || null;
 	} catch {
 		/* Ignore errors. */

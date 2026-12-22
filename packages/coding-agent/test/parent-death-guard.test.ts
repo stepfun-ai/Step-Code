@@ -1,8 +1,15 @@
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, test } from "vitest";
+import { isProcessAlive as alive } from "./support/process-liveness.ts";
+
+/** A module path the generated host scripts can `import`: an absolute Windows path is not a specifier. */
+function guardModuleUrl(): string {
+	return pathToFileURL(path.resolve(__dirname, "../src/utils/parent-death-guard.ts")).href;
+}
 
 const workspaces: string[] = [];
 const spawned: number[] = [];
@@ -11,20 +18,6 @@ function workspace(): string {
 	const dir = mkdtempSync(path.join(tmpdir(), "step-parent-guard-"));
 	workspaces.push(dir);
 	return dir;
-}
-
-function alive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-	} catch {
-		return false;
-	}
-	try {
-		const state = execFileSync("ps", ["-o", "state=", "-p", String(pid)], { encoding: "utf8" }).trim();
-		return !state.startsWith("Z");
-	} catch {
-		return false;
-	}
 }
 
 async function waitFor(check: () => boolean, timeoutMs = 15_000): Promise<void> {
@@ -83,7 +76,7 @@ describe("parent-death guard", () => {
 	test("reclaims an armed child when the host is SIGKILLed", async () => {
 		const dir = workspace();
 		const ready = path.join(dir, "ready");
-		const hostScript = guardedHostScript(path.resolve(__dirname, "../src/utils/parent-death-guard.ts"), ready);
+		const hostScript = guardedHostScript(guardModuleUrl(), ready);
 		const hostFile = path.join(dir, "host.mts");
 		writeFileSync(hostFile, hostScript, "utf8");
 
@@ -110,6 +103,48 @@ describe("parent-death guard", () => {
 		expect(alive(childPid)).toBe(false);
 	}, 60_000);
 
+	test("an explicit shutdown reclaims the armed child before the host can exit", async () => {
+		const dir = workspace();
+		const ready = path.join(dir, "ready");
+		const stopped = path.join(dir, "stopped");
+		const hostScript = [
+			'import { spawn } from "node:child_process";',
+			'import { writeFileSync } from "node:fs";',
+			`import { armParentDeathGuard, shutdownParentDeathGuard } from ${JSON.stringify(guardModuleUrl())};`,
+			'const child = spawn(process.execPath, ["-e", "process.on(\\"SIGTERM\\", () => {}); setInterval(() => {}, 1 << 30)"], { stdio: "ignore", detached: true });',
+			"child.unref();",
+			"const guard = armParentDeathGuard(child.pid, 300);",
+			"if (!guard) throw new Error('guard unavailable');",
+			"await guard.ready;",
+			`writeFileSync(${JSON.stringify(ready)}, String(child.pid));`,
+			"const result = await shutdownParentDeathGuard();",
+			`writeFileSync(${JSON.stringify(stopped)}, JSON.stringify(result));`,
+			// Still running: the host waited for the supervisor instead of exiting under it.
+			"setInterval(() => {}, 1 << 30);",
+		].join("\n");
+		const hostFile = path.join(dir, "host.mts");
+		writeFileSync(hostFile, hostScript, "utf8");
+		const host = spawn(process.execPath, ["--import", "tsx", hostFile], {
+			stdio: "ignore",
+			env: process.env,
+		});
+		if (host.pid === undefined) throw new Error("host did not start");
+		spawned.push(host.pid);
+
+		await waitFor(() => existsSync(stopped), 30_000);
+		const childPid = Number.parseInt(readFileSync(ready, "utf8").trim(), 10);
+		spawned.push(childPid);
+		const result = JSON.parse(readFileSync(stopped, "utf8")) as { stopped: boolean; killed: boolean };
+
+		// The host declared a normal shutdown, so the supervisor left — and took the guarded tree with
+		// it. Nothing else knows about that pid once the supervisor is gone, so a tree left here would
+		// outlive the only process that could reclaim it.
+		expect(result.stopped).toBe(true);
+		await waitFor(() => !alive(childPid), 20_000);
+		expect(alive(childPid)).toBe(false);
+		expect(alive(host.pid)).toBe(true);
+	}, 60_000);
+
 	test("a disarm keeps a normally exited child from being reported", async () => {
 		const dir = workspace();
 		const childScript = path.join(dir, "child.mjs");
@@ -119,9 +154,7 @@ describe("parent-death guard", () => {
 			childScript,
 			[
 				'import { writeFileSync } from "node:fs";',
-				`import { armParentDeathGuard } from ${JSON.stringify(
-					path.resolve(__dirname, "../src/utils/parent-death-guard.ts"),
-				)};`,
+				`import { armParentDeathGuard } from ${JSON.stringify(guardModuleUrl())};`,
 				"const guard = armParentDeathGuard(process.pid, 300);",
 				"if (!guard) throw new Error('guard unavailable');",
 				"await guard.ready;",

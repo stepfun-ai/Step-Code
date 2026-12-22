@@ -1,4 +1,6 @@
+import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { findCommandWriteTargets } from "../src/step/command-policy.ts";
 import { inspectShellScript } from "../src/step/shell-analysis.ts";
 
 // MR !95: syntax role, rather than text resemblance, determines executable contexts.
@@ -196,5 +198,146 @@ describe("shell syntax inspection", () => {
 	it("bounds input size and syntax nesting without throwing", () => {
 		expect(inspectShellScript(" ".repeat(128_001)).unresolved).toBeDefined();
 		expect(inspectShellScript(`${"(".repeat(200)}:${")".repeat(200)}`).unresolved).toBeDefined();
+	});
+});
+
+// Regression: statically visible write targets feed the workspace boundary.
+describe("shell write targets", () => {
+	const cwd = "/work/ws";
+	const home = "/home/user";
+	const targets = (command: string, base = cwd) =>
+		findCommandWriteTargets(command, base, home).map((target) => path.posix.resolve(target));
+
+	it.each([
+		["echo x > /etc/a", ["/etc/a"]],
+		["echo x >> /etc/a", ["/etc/a"]],
+		["echo x >| /etc/a", ["/etc/a"]],
+		["echo x &> /etc/a", ["/etc/a"]],
+		["echo x &>> /etc/a", ["/etc/a"]],
+		["cat <> /etc/a", ["/etc/a"]],
+		["echo x 2> /etc/a", ["/etc/a"]],
+		["echo x 2>> /etc/a", ["/etc/a"]],
+		["echo x >& /etc/a", ["/etc/a"]],
+		["> /etc/a", ["/etc/a"]],
+		["{ echo x; } > /etc/a", ["/etc/a"]],
+		["echo x > out.txt", ["/work/ws/out.txt"]],
+	])("redirection %s", (command, expected) => {
+		expect(targets(command)).toEqual(expected);
+	});
+
+	it.each([
+		"echo x 2>&1",
+		"echo x >&2",
+		"echo x 1>&2-",
+		"echo x > /dev/null 2>&1",
+		"echo x > /dev/stdout",
+		"echo x > /dev/stderr",
+		"echo x > /dev/tty",
+		"echo x > /dev/fd/3",
+		"cat < /etc/hosts",
+		"cat <<EOF\nx\nEOF",
+		'echo x > "$LOG"',
+		"echo x > $LOG",
+	])("ignores descriptor duplication, inert devices, reads, and wholly dynamic targets: %s", (command) => {
+		expect(targets(command)).toEqual([]);
+	});
+
+	it.each([
+		["tee -a /etc/a /etc/b", ["/etc/a", "/etc/b"]],
+		["cp a /etc/b", ["/etc/b"]],
+		["cp -r a b /etc/dir", ["/etc/dir"]],
+		["cp -t /etc/dir a b", ["/etc/dir"]],
+		["mv --target-directory=/etc/dir a", ["/etc/dir"]],
+		["install -m 644 a /etc/b", ["/etc/b"]],
+		["install -d /etc/x /etc/y", ["/etc/x", "/etc/y"]],
+		["ln -s /src /etc/link", ["/etc/link"]],
+		["touch /etc/a", ["/etc/a"]],
+		["touch -d now /etc/a", ["/etc/a"]],
+		["mkdir -p -m 700 /etc/a", ["/etc/a"]],
+		["rm -f /etc/a", ["/etc/a"]],
+		["rmdir /etc/a", ["/etc/a"]],
+		["chmod 644 /etc/a", ["/etc/a"]],
+		["chmod -w /etc/a", ["/etc/a"]],
+		["chmod -R u+x /etc/a", ["/etc/a"]],
+		["chown root:wheel /etc/a", ["/etc/a"]],
+		["chgrp wheel /etc/a", ["/etc/a"]],
+		["truncate -s 0 /etc/a", ["/etc/a"]],
+		["dd if=in of=/etc/a", ["/etc/a"]],
+		["sed -i 's/a/b/' /etc/a", ["/etc/a"]],
+		["sed -i.bak -e 's/a/b/' /etc/a", ["/etc/a"]],
+		["sed -i '' 's/a/b/' /etc/a", ["/etc/a"]],
+		["sed --in-place 's/a/b/' /etc/a", ["/etc/a"]],
+		["rsync -av src/ /etc/dst", ["/etc/dst"]],
+		["curl -sSo /etc/a https://example.com", ["/etc/a"]],
+		["curl --output /etc/a https://example.com", ["/etc/a"]],
+		["wget -O /etc/a https://example.com", ["/etc/a"]],
+		["wget --output-document=/etc/a https://example.com", ["/etc/a"]],
+		["tar -xzf a.tgz -C /etc/dir", ["/etc/dir"]],
+		["tar xzf a.tgz --directory /etc/dir", ["/etc/dir"]],
+		["tar xf a.tar", ["/work/ws"]],
+		["unzip a.zip -d /etc/dir", ["/etc/dir"]],
+		["sudo tee /etc/a", ["/etc/a"]],
+		["bash -c 'touch /etc/a'", ["/etc/a"]],
+	])("command operands %s", (command, expected) => {
+		expect(targets(command)).toEqual(expected);
+	});
+
+	it.each([
+		"sed 's/a/b/' /etc/a",
+		"tar -czf out.tgz -C /etc .",
+		"rsync -av src/ host:/etc/dst",
+		"curl https://example.com",
+		"wget -O - https://example.com",
+		"cat /etc/hosts",
+		"chmod 644",
+	])("ignores reads and non-writing forms: %s", (command) => {
+		expect(targets(command).filter((target) => target.startsWith("/etc"))).toEqual([]);
+	});
+
+	it("resolves relative targets against the starting directory and literal cd", () => {
+		expect(targets("echo x > hosts", "/etc")).toEqual(["/etc/hosts"]);
+		expect(targets("cd /etc && echo x > hosts")).toEqual(["/etc/hosts"]);
+		expect(targets("cd /etc; touch a; cd sub && touch b")).toEqual(["/etc/a", "/etc/sub/b"]);
+		expect(targets("cd ~/r && touch a")).toEqual(["/home/user/r/a"]);
+		expect(targets("pushd /etc && touch a")).toEqual(["/etc/a"]);
+		expect(targets("env -C /etc touch a")).toEqual(["/etc/a"]);
+		expect(targets("bash -c 'cd /etc && touch a'")).toEqual(["/etc/a"]);
+		expect(targets("if true; then cd /etc; fi; touch a")).toEqual(["/etc/a"]);
+	});
+
+	it("keeps directory changes inside subshells and pipelines", () => {
+		expect(targets("(cd /etc && touch a); touch b")).toEqual(["/etc/a", "/work/ws/b"]);
+		expect(targets("cd /etc | cat; touch b")).toEqual(["/work/ws/b"]);
+		expect(targets('echo "$(cd /etc)"; touch b')).toEqual(["/work/ws/b"]);
+	});
+
+	it("does not place relative targets after an unknown directory change", () => {
+		expect(targets('cd "$DIR" && touch a && touch /etc/b')).toEqual(["/etc/b"]);
+		expect(targets("cd - && touch a")).toEqual([]);
+	});
+
+	it("expands a leading tilde", () => {
+		expect(targets("touch ~/a ~")).toEqual(["/home/user/a", "/home/user"]);
+		expect(targets("echo x > ~/.profile")).toEqual(["/home/user/.profile"]);
+	});
+
+	it("uses the static directory of dynamic targets", () => {
+		expect(targets("echo x > /etc/$X")).toEqual(["/etc"]);
+		expect(targets('echo x > "/etc/$X.conf"')).toEqual(["/etc"]);
+		expect(targets("rm /etc/*.conf")).toEqual(["/etc"]);
+		expect(targets('cp a "$HOME/x"')).toEqual([]);
+		expect(targets("cp a ~/$X")).toEqual(["/home/user"]);
+		expect(targets("printf '%s' f | xargs -I{} cp {} /etc/{}")).toEqual(["/etc"]);
+	});
+
+	it("exposes redirection writes and directory context from syntax inspection", () => {
+		const result = inspectShellScript("cd /etc && echo x > hosts 2>&1");
+		expect(result.writes).toEqual([{ target: { value: "hosts" }, cd: ["/etc"] }]);
+		expect(result.commands[1]?.cd).toEqual(["/etc"]);
+		expect(inspectShellScript('echo "$X" /etc/$Y').commands[0]?.staticPrefixes).toEqual([
+			undefined,
+			undefined,
+			"/etc/",
+		]);
 	});
 });

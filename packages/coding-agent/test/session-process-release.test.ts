@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { ExtensionAPI } from "../src/core/extensions/types.ts";
 import {
@@ -8,22 +8,9 @@ import {
 	releaseAllProcessesSync,
 } from "../src/core/process-registry.ts";
 import { createStepExtension } from "../src/features/step.ts";
+import { isProcessAlive as alive, waitForProcessExit } from "./support/process-liveness.ts";
 
 const spawned: number[] = [];
-
-function alive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-	} catch {
-		return false;
-	}
-	try {
-		const state = execFileSync("ps", ["-o", "state=", "-p", String(pid)], { encoding: "utf8" }).trim();
-		return !state.startsWith("Z");
-	} catch {
-		return false;
-	}
-}
 
 function spawnLongLived(): number {
 	const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], {
@@ -91,18 +78,20 @@ describe("session-scoped process release", () => {
 			await new Promise((r) => setTimeout(r, 50));
 		}
 
-		expect(alive(mine)).toBe(false);
+		await waitForProcessExit(mine);
 		expect(alive(theirs)).toBe(true);
 		expect(listProcesses(session)).toEqual([]);
 		expect(listProcesses(other)).toHaveLength(1);
 	}, 20_000);
 
-	test("session_shutdown only releases on quit: new, resume, fork and reload keep the dev server", async () => {
-		// The regression this locks: `session_shutdown` fires for five reasons and only `quit` ends the
-		// session. `new`/`resume`/`fork` replace the runtime while the old conversation stays on disk,
-		// and `reload` keeps the same session object — killing on those stops a dev server the user is
-		// still watching. Types, so a new reason cannot be added without revisiting this list.
-		for (const reason of ["new", "resume", "fork", "reload"] as const) {
+	test("session_shutdown only releases on quit: new, resume, fork, reload and reclaim keep the dev server", async () => {
+		// The regression this locks: `session_shutdown` fires for more reasons than `quit`, and only
+		// `quit` ends the session. `new`/`resume`/`fork` replace the runtime while the old
+		// conversation stays on disk, `reload` keeps the same session object, and `reclaim` is a host
+		// dropping a live object it reopens under the same id — killing on those stops a dev server
+		// the user is still watching. Types, so a new reason cannot be added without revisiting this
+		// list.
+		for (const reason of ["new", "resume", "fork", "reload", "reclaim"] as const) {
 			const session = `session-${Math.random().toString(16).slice(2)}`;
 			const pid = spawnLongLived();
 			registerProcess({ pid, kind: "bash", ownerId: session, label: "npm run dev" });

@@ -5,8 +5,9 @@ import { arch, platform } from "os";
 import { join } from "path";
 import { Readable } from "stream";
 import { pipeline } from "stream/promises";
-import { APP_NAME, getBinDir } from "../config.ts";
+import { APP_NAME, getBinDir, getBundledToolsDir } from "../config.ts";
 import { isStepStorageContext, resolveStepAgentDir } from "../step/environment.ts";
+import { resolveArchiveExtraction } from "./archive.ts";
 import { fetchWithRetry } from "./management-http.ts";
 
 const NETWORK_TIMEOUT_MS = 10_000;
@@ -86,13 +87,20 @@ export function commandExists(cmd: string): boolean {
 	}
 }
 
-// Get the path to a tool (system-wide or in our tools dir)
-export function getToolPath(tool: "fd" | "rg", agentDir?: string): string | null {
+// Get the path to a tool: our managed tools dir, then system PATH, then the
+// copy bundled next to a standalone executable. The bundled fallback lets
+// installs that skip install.sh (npm) work offline without a GitHub download.
+export function getToolPath(
+	tool: "fd" | "rg",
+	agentDir?: string,
+	bundledToolsDir: string | undefined = getBundledToolsDir(),
+): string | null {
 	const config = TOOLS[tool];
 	if (!config) return null;
+	const fileName = config.binaryName + (platform() === "win32" ? ".exe" : "");
 
 	// Check our tools directory first
-	const localPath = join(getToolsDir(agentDir), config.binaryName + (platform() === "win32" ? ".exe" : ""));
+	const localPath = join(getToolsDir(agentDir), fileName);
 	if (existsSync(localPath)) {
 		return localPath;
 	}
@@ -102,6 +110,13 @@ export function getToolPath(tool: "fd" | "rg", agentDir?: string): string | null
 	for (const systemBinaryName of systemBinaryNames) {
 		if (commandExists(systemBinaryName)) {
 			return systemBinaryName;
+		}
+	}
+
+	if (bundledToolsDir) {
+		const bundledPath = join(bundledToolsDir, fileName);
+		if (existsSync(bundledPath)) {
+			return bundledPath;
 		}
 	}
 
@@ -179,8 +194,8 @@ function formatSpawnFailure(result: SpawnSyncReturns<Buffer>): string {
 	return `exit status ${result.status ?? "unknown"}`;
 }
 
-function runExtractionCommand(command: string, args: string[]): string | null {
-	const result = spawnSync(command, args, { env: childEnvironment(), stdio: "pipe" });
+function runExtractionCommand(command: string, args: string[], cwd?: string): string | null {
+	const result = spawnSync(command, args, { cwd, env: childEnvironment(), stdio: "pipe" });
 	if (!result.error && result.status === 0) {
 		return null;
 	}
@@ -194,51 +209,22 @@ function extractTarGzArchive(archivePath: string, extractDir: string, assetName:
 	}
 }
 
-function getWindowsTarCommand(): string {
-	const systemRoot = process.env.SystemRoot ?? process.env.WINDIR;
-	if (systemRoot) {
-		const systemTar = join(systemRoot, "System32", "tar.exe");
-		if (existsSync(systemTar)) {
-			return systemTar;
-		}
-	}
-	return "tar.exe";
-}
-
-function extractZipArchive(archivePath: string, extractDir: string, assetName: string): void {
-	const failures: string[] = [];
-
+export function extractZipArchive(archivePath: string, extractDir: string, assetName: string): void {
 	if (platform() === "win32") {
-		// Windows ships bsdtar as tar.exe, which supports zip files. Prefer the
-		// System32 binary over Git Bash's GNU tar, which does not handle zip archives.
-		const tarFailure = runExtractionCommand(getWindowsTarCommand(), ["xf", archivePath, "-C", extractDir]);
-		if (!tarFailure) return;
-		failures.push(tarFailure);
-
-		const script =
-			"& { param($archive, $destination) $ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath $archive -DestinationPath $destination -Force }";
-		const powershellFailure = runExtractionCommand("powershell.exe", [
-			"-NoLogo",
-			"-NoProfile",
-			"-NonInteractive",
-			"-ExecutionPolicy",
-			"Bypass",
-			"-Command",
-			script,
-			archivePath,
-			extractDir,
-		]);
-		if (!powershellFailure) return;
-		failures.push(powershellFailure);
-	} else {
-		const unzipFailure = runExtractionCommand("unzip", ["-q", archivePath, "-d", extractDir]);
-		if (!unzipFailure) return;
-		failures.push(unzipFailure);
-
-		const tarFailure = runExtractionCommand("tar", ["xf", archivePath, "-C", extractDir]);
-		if (!tarFailure) return;
-		failures.push(tarFailure);
+		const extractor = resolveArchiveExtraction(archivePath, extractDir, { platform: "win32" });
+		const failure = runExtractionCommand(extractor.command, extractor.args, extractor.cwd);
+		if (failure) throw new Error(`Failed to extract ${assetName}: ${failure}`);
+		return;
 	}
+
+	const failures: string[] = [];
+	const unzipFailure = runExtractionCommand("unzip", ["-q", archivePath, "-d", extractDir]);
+	if (!unzipFailure) return;
+	failures.push(unzipFailure);
+
+	const tarFailure = runExtractionCommand("tar", ["xf", archivePath, "-C", extractDir]);
+	if (!tarFailure) return;
+	failures.push(tarFailure);
 
 	throw new Error(`Failed to extract ${assetName}: ${failures.join("; ")}`);
 }
