@@ -1017,6 +1017,48 @@
 			],
 			"description": "Initial approval tier: `ask`, `approve-for-me` (default), or `full-access`. Legacy spellings are accepted and mapped: `confirm`/`auto`/`bypass`/`strict`/`plan`/`read-only` mean `ask`, `approve` means `approve-for-me`, `full`/`fullaccess`/`yolo`/`never-ask` mean `full-access`. Matching ignores case and surrounding spaces. Full Access also needs `fullAccessAcknowledged` from its one-time prompt."
 		},
+		"toolSearchMode": {
+			"anyOf": [
+				{
+					"type": "string",
+					"const": "off"
+				},
+				{
+					"type": "string",
+					"const": "auto"
+				},
+				{
+					"type": "string",
+					"const": "local"
+				},
+				{
+					"type": "string",
+					"const": "native"
+				}
+			],
+			"description": "Deferred tool loading mode (default off). `auto` prefers provider-native deferred tools where supported and falls back to local; `local` hides deferred definitions behind LocalToolSearch + DeferredToolCall; `native` requires an Anthropic Messages provider."
+		},
+		"tool_search_mode": {
+			"anyOf": [
+				{
+					"type": "string",
+					"const": "off"
+				},
+				{
+					"type": "string",
+					"const": "auto"
+				},
+				{
+					"type": "string",
+					"const": "local"
+				},
+				{
+					"type": "string",
+					"const": "native"
+				}
+			],
+			"description": "Deferred tool loading mode (default off). `auto` prefers provider-native deferred tools where supported and falls back to local; `local` hides deferred definitions behind LocalToolSearch + DeferredToolCall; `native` requires an Anthropic Messages provider."
+		},
 		"permissionMode": {
 			"anyOf": [
 				{
@@ -1568,6 +1610,27 @@
 				"repeat_single_turn_guard": {
 					"type": "boolean",
 					"description": "Notice repeated reasoning/text units, run-on output, or duplicate tool calls within one assistant response (default true)."
+				},
+				"tool_search_mode": {
+					"anyOf": [
+						{
+							"type": "string",
+							"const": "off"
+						},
+						{
+							"type": "string",
+							"const": "auto"
+						},
+						{
+							"type": "string",
+							"const": "local"
+						},
+						{
+							"type": "string",
+							"const": "native"
+						}
+					],
+					"description": "Deferred tool loading mode (default off). `auto` prefers provider-native deferred tools where supported and falls back to local; `local` hides deferred definitions behind LocalToolSearch + DeferredToolCall; `native` requires an Anthropic Messages provider."
 				}
 			},
 			"additionalProperties": false,
@@ -1901,6 +1964,10 @@
 						"shared": {
 							"type": "boolean",
 							"description": "Share one process-wide connection across sessions (default true). `false` gives each session its own."
+						},
+						"always_load": {
+							"type": "boolean",
+							"description": "Keep this server's tools resident instead of deferred by tool search."
 						},
 						"stepcode_source": {
 							"type": "string",

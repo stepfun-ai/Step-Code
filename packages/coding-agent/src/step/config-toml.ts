@@ -25,6 +25,8 @@ export interface StepMcpServerConfig {
 	disabled_tools?: string[];
 	/** False gives every session its own connection instead of the process-wide shared one. */
 	shared?: boolean;
+	/** Keep every tool from this server resident instead of deferred by tool search. */
+	always_load?: boolean;
 	/** Internal source marker for the connector management projection; ignored by the MCP runtime. */
 	stepcode_source?: "market";
 	oauth?: { client_id?: string; client_secret?: string; scopes?: string[]; callback_port?: number };

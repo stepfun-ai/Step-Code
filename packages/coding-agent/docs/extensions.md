@@ -2505,6 +2505,8 @@ If a slot renderer is not defined or throws:
 
 ### Dynamic Tool Loading
 
+Step also has a built-in tool search mode (`toolSearchMode` / `--toolsearch-mode`), independent of this extension API: a tool definition marked `shouldDefer: true` stays registered but leaves the provider's resident tool list; `alwaysLoad: true` keeps it resident; and `searchHint` adds keywords to its search rank. The session exposes `LocalToolSearch` + `DeferredToolCall` (or native `ToolSearch`) and resolves a deferred call into the real target before hooks, validation and execution run. Extension tools can opt into that catalog by setting those fields instead of managing `pi.setActiveTools()` themselves.
+
 Extensions can register many tools while keeping only a small initial set active. A tool can then add more tools with `pi.setActiveTools()` during execution. Step detects purely additive changes, records the newly available tool names on that tool result, and applies the updated active set before the next model request.
 
 This works with every model. Models with native deferred-loading support preserve the stable prompt prefix and load the new definitions at the tool-result position. Other models use the fallback described below.

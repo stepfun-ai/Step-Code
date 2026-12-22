@@ -12,6 +12,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import lockfile from "proper-lockfile";
 import { SettingsManager, type SettingsManagerCreateOptions } from "../core/settings-manager.ts";
+import type { ToolSearchMode } from "../core/tool-search/contracts.ts";
 import { stripBom } from "../utils/text.ts";
 import { normalizeAcpAgents, type StepAcpAgentsConfig } from "./acp-agents.ts";
 import { readStepConfig, StepTomlSettingsStorage, writeStepConfig } from "./config-toml.ts";
@@ -73,6 +74,22 @@ export interface StepSettings {
 	subagentMaxConcurrency?: number;
 	/** `[acp_agents]`: external ACP agents addressable through the subagent tool. */
 	acpAgents?: StepAcpAgentsConfig;
+	/**
+	 * `[tools] tool_search_mode`: deferred tool loading mode. `off` (default)
+	 * sends every active tool schema; `auto` picks native where the provider
+	 * supports it and local otherwise; `local` hides deferred definitions behind
+	 * LocalToolSearch + DeferredToolCall; `native` requires an Anthropic Messages
+	 * provider with `supportsToolReferences`.
+	 */
+	toolSearchMode?: ToolSearchMode;
+}
+
+export const STEP_TOOL_SEARCH_MODES: readonly ToolSearchMode[] = ["off", "auto", "local", "native"];
+
+export function normalizeStepToolSearchMode(value: unknown): ToolSearchMode | undefined {
+	return typeof value === "string" && (STEP_TOOL_SEARCH_MODES as readonly string[]).includes(value)
+		? (value as ToolSearchMode)
+		: undefined;
 }
 
 type JsonObject = Record<string, unknown>;
@@ -135,6 +152,8 @@ export interface StepSettingsManager extends SettingsManager {
 	setStepNonInteractiveApproval(mode: StepNonInteractiveApproval | undefined): void;
 	getStepAutoResume(): boolean | undefined;
 	setStepAutoResume(enabled: boolean | undefined): void;
+	/** Apply an in-memory product-setting override (CLI flags); never written to disk. */
+	applyStepOverrides(patch: Partial<StepSettings>): void;
 }
 
 interface ReadResult {
@@ -306,6 +325,10 @@ function normalizeSettings(value: JsonObject, resetLegacy = true): StepSettings 
 	if (subagentConcurrency !== undefined) result.subagentMaxConcurrency = subagentConcurrency;
 	const acpAgents = normalizeAcpAgents(value.acpAgents ?? value.acp_agents);
 	if (acpAgents && Object.keys(acpAgents.agents).length > 0) result.acpAgents = acpAgents.agents;
+	const toolSearchMode = [value.toolSearchMode, value.tool_search_mode, tools?.toolSearchMode, tools?.tool_search_mode]
+		.map(normalizeStepToolSearchMode)
+		.find((candidate) => candidate !== undefined);
+	if (toolSearchMode !== undefined) result.toolSearchMode = toolSearchMode;
 	if (resetLegacy) resetLegacyPermissionSettings(result, winningPresetCandidate, winningModeCandidate);
 	return result;
 }
@@ -350,6 +373,7 @@ export const STEP_SETTING_ALIASES: Record<keyof StepSettings, readonly string[]>
 	subagentBackgroundTimeoutSeconds: [],
 	subagentMaxConcurrency: [],
 	acpAgents: ["acp_agents"],
+	toolSearchMode: ["tool_search_mode"],
 };
 
 /** Nested table spellings each product setting also answers to. */
@@ -386,6 +410,7 @@ export const STEP_SETTING_NESTED_ALIASES: Record<keyof StepSettings, readonly (r
 	subagentBackgroundTimeoutSeconds: [["subagent", "background_timeout_seconds"]],
 	subagentMaxConcurrency: [["subagent", "max_concurrency"]],
 	acpAgents: [],
+	toolSearchMode: [["tools", "tool_search_mode"]],
 };
 
 function deleteNestedAlias(root: JsonObject, path: readonly string[]): void {
@@ -467,6 +492,14 @@ function validatePatch(settings: Partial<StepSettings>): Partial<StepSettings> {
 		(typeof settings.acpAgents !== "object" || settings.acpAgents === null || Array.isArray(settings.acpAgents))
 	) {
 		throw new Error("Invalid Step acpAgents setting: expected a table");
+	}
+	if (
+		settings.toolSearchMode !== undefined &&
+		normalizeStepToolSearchMode(settings.toolSearchMode) !== settings.toolSearchMode
+	) {
+		throw new Error(
+			`Invalid Step toolSearchMode setting: ${String(settings.toolSearchMode)} (expected off, auto, local, or native)`,
+		);
 	}
 	const normalized = { ...settings };
 	if (settings.permissionPreset !== undefined) {
@@ -675,11 +708,17 @@ class StepSettingsStore {
 class StepSettingsDecorator {
 	private readonly pi: SettingsManager;
 	private readonly store: StepSettingsStore;
+	private readonly overrides: Partial<StepSettings> = {};
 
 	constructor(pi: SettingsManager, options: StepSettingsDecoratorOptions = {}) {
 		this.pi = pi;
 		const projectTrusted = options.projectTrusted ?? pi.isProjectTrusted();
 		this.store = new StepSettingsStore(derivePaths(options), projectTrusted);
+	}
+
+	applyStepOverrides(patch: Partial<StepSettings>): void {
+		validatePatch(patch);
+		Object.assign(this.overrides, patch);
 	}
 
 	getPiSettingsManager(): SettingsManager {
@@ -706,7 +745,7 @@ class StepSettingsDecorator {
 				: savedPermissionSelection(global);
 		// A partial project setting must not reactivate a migrated legacy grant.
 		resetLegacyPermissionSettings(settings, policy.preset, policy.mode);
-		return settings;
+		return { ...settings, ...this.overrides };
 	}
 
 	getStepGlobalSettings(): StepSettings {
@@ -831,6 +870,7 @@ export function decorateStepSettingsManager(
 		"setStepNonInteractiveApproval",
 		"getStepAutoResume",
 		"setStepAutoResume",
+		"applyStepOverrides",
 		"setProjectTrusted",
 		"reload",
 		"flush",

@@ -8,6 +8,17 @@ For every catalog, `enabled_tools` is an allow list when present, and `disabled_
 
 Step listens for `notifications/tools/list_changed` from the start of the connection. Bursts are coalesced, with one listing in progress per server and a pending follow-up when notifications arrive during that listing. A successful refresh replaces the server's registered tools in one batch, adding new names, updating definitions, and removing names that disappeared. An empty successful catalog removes all of that server's tools. Pagination or output-schema preparation failures leave the previous catalog and tool count intact and produce a warning; a later notification can retry.
 
+## Tool search metadata
+
+MCP tools are deferred by default when `[tools] tool_search_mode` is not `off`:
+they stay registered and executable but leave the resident provider tool list
+until `LocalToolSearch`/`ToolSearch` loads them. A server declaration with
+`always_load = true` keeps all of its tools resident, and a single tool can opt
+out with `_meta["anthropic/alwaysLoad"]`. `_meta["anthropic/searchHint"]` (one
+line, whitespace normalized) gives the search score extra keywords for that
+tool. Each tool also carries its MCP server and original tool name so a search
+result and its announcement can name `mcp__<server>__<tool>` accurately.
+
 ## Shared connections
 
 One process keeps one connection per MCP server identity (`src/step/mcp-pool.ts`). The identity is the published name, the normalized declaration, the provision, and a digest of the resolved child environment or stored OAuth state, so a sign-in or edited setting yields a new connection for later sessions while sessions on the old one keep it. Each session leases the connection in `session_start` and publishes the shared catalog into its own registry; a `tools/list_changed` refresh runs once per connection and reaches every lease. Concurrent leases share one connection attempt; a failed attempt leaves the pool, so the next lease retries, unless a host holds the server (below).

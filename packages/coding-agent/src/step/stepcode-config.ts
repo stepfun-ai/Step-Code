@@ -21,6 +21,7 @@ import {
 	invalidSubagentMaxConcurrencyMessage,
 	isValidSubagentBackgroundTimeout,
 	isValidSubagentMaxConcurrency,
+	normalizeStepToolSearchMode,
 	resetLegacyPermissionSettings,
 	type StepSettings,
 	type StepSettingsManager,
@@ -155,6 +156,7 @@ export function decorateStepCodeSettingsManager(
 		"setStepNonInteractiveApproval",
 		"getStepAutoResume",
 		"setStepAutoResume",
+		"applyStepOverrides",
 		"reload",
 		"drainErrors",
 	]);
@@ -179,6 +181,7 @@ class StepCodeSettingsAuthority {
 	private defaultProvider: string | undefined;
 	private defaultModel: string | undefined;
 	private settings: StepSettings;
+	private readonly overrides: Partial<StepSettings> = {};
 	/** Load-time diagnostics for values this authority ignored, drained by the host. */
 	private readonly loadErrors: SettingsError[] = [];
 
@@ -227,7 +230,12 @@ class StepCodeSettingsAuthority {
 	}
 
 	getStepSettings(): StepSettings {
-		return structuredClone(this.settings);
+		return structuredClone({ ...this.settings, ...this.overrides });
+	}
+
+	applyStepOverrides(patch: Partial<StepSettings>): void {
+		validateStepSettings(patch);
+		Object.assign(this.overrides, patch);
 	}
 
 	getStepGlobalSettings(): StepSettings {
@@ -369,6 +377,9 @@ function readStepCodeSettings(root: JsonObject, report?: (error: Error) => void)
 	const repeatToolCallGuard = readBoolean(tools?.repeatCallGuard);
 	const repeatReasoningGuard = readBoolean(tools?.repeatReasoningGuard);
 	const repeatSingleTurnGuard = readBoolean(tools?.repeatSingleTurnGuard);
+	const toolSearchMode = normalizeStepToolSearchMode(
+		tools?.toolSearchMode ?? tools?.tool_search_mode ?? root.toolSearchMode ?? root.tool_search_mode,
+	);
 	const subagent = asObject(root.subagent);
 	const subagentBackground = readBoolean(subagent?.background);
 	const subagentTimeout = subagent?.backgroundTimeoutSeconds;
@@ -391,6 +402,7 @@ function readStepCodeSettings(root: JsonObject, report?: (error: Error) => void)
 		...(repeatToolCallGuard !== undefined ? { repeatToolCallGuard } : {}),
 		...(repeatReasoningGuard !== undefined ? { repeatReasoningGuard } : {}),
 		...(repeatSingleTurnGuard !== undefined ? { repeatSingleTurnGuard } : {}),
+		...(toolSearchMode !== undefined ? { toolSearchMode } : {}),
 		...(subagentBackground !== undefined ? { subagentBackground } : {}),
 		...(isValidSubagentBackgroundTimeout(subagentTimeout)
 			? { subagentBackgroundTimeoutSeconds: subagentTimeout }
@@ -413,6 +425,7 @@ function writeStepCodeSettings(root: Record<string, unknown>, patch: Partial<Ste
 	writeOptionalField(tools, "repeatCallGuard", patch, "repeatToolCallGuard");
 	writeOptionalField(tools, "repeatReasoningGuard", patch, "repeatReasoningGuard");
 	writeOptionalField(tools, "repeatSingleTurnGuard", patch, "repeatSingleTurnGuard");
+	writeOptionalField(tools, "toolSearchMode", patch, "toolSearchMode");
 	root.tools = tools;
 	if (Object.hasOwn(patch, "feedbackEnabled")) {
 		const feedback = asMutableObject(root.feedback) ?? {};
@@ -473,6 +486,14 @@ function validateStepSettings(settings: Partial<StepSettings>): void {
 	}
 	if (settings.repeatSingleTurnGuard !== undefined && typeof settings.repeatSingleTurnGuard !== "boolean") {
 		throw new Error(`Invalid Step repeatSingleTurnGuard setting: ${String(settings.repeatSingleTurnGuard)}`);
+	}
+	if (
+		settings.toolSearchMode !== undefined &&
+		normalizeStepToolSearchMode(settings.toolSearchMode) !== settings.toolSearchMode
+	) {
+		throw new Error(
+			`Invalid Step toolSearchMode setting: ${String(settings.toolSearchMode)} (expected off, auto, local, or native)`,
+		);
 	}
 	if (settings.subagentBackground !== undefined && typeof settings.subagentBackground !== "boolean") {
 		throw new Error(`Invalid Step subagentBackground setting: ${String(settings.subagentBackground)}`);

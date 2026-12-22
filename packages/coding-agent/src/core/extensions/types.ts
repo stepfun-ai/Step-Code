@@ -648,6 +648,20 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 	constrainedSampling?: false | ConstrainedSamplingConfig;
 	/** Controls whether ToolExecutionComponent renders the standard colored shell or the tool renders its own framing. */
 	renderShell?: "default" | "self";
+	/** Alternate names the runtime resolves to this tool (for example `LocalToolSearch`). */
+	aliases?: readonly string[];
+	/** Tool search: keep this tool's definition out of the resident prompt unless `alwaysLoad`. */
+	shouldDefer?: boolean;
+	/** Tool search: keep the full definition resident even when `shouldDefer` is set. */
+	alwaysLoad?: boolean;
+	/** Tool search: extra keyword hint for search ranking. */
+	searchHint?: string;
+	/** Tool search: MCP server identity for deferred MCP tools. */
+	mcpPresentation?: {
+		readonly serverName: string;
+		readonly toolName: string;
+		readonly pluginId?: string;
+	};
 
 	/** Optional compatibility shim to prepare raw tool call arguments before schema validation. Must return an object conforming to TParams. */
 	prepareArguments?: (args: unknown) => Static<TParams>;

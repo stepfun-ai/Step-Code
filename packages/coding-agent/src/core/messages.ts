@@ -7,6 +7,10 @@
 
 import { type AgentMessage, bashExecutionToText } from "@step-harness/agent-core";
 import type { ImageContent, Message, TextContent } from "@step-harness/providers";
+import type { CompactionToolSearchMetadata } from "./tool-search/contracts.ts";
+
+// The optional tool-search carrier lives on the runtime object; the shared
+// agent-core message interface stays product-neutral.
 
 export { type BashExecutionMessage, bashExecutionToText } from "@step-harness/agent-core";
 
@@ -90,6 +94,7 @@ export function createCompactionSummaryMessage(
 	tokensBefore: number,
 	timestamp: string,
 	transcriptPath?: string,
+	toolSearch?: CompactionToolSearchMetadata,
 ): CompactionSummaryMessage {
 	return {
 		role: "compactionSummary",
@@ -97,7 +102,8 @@ export function createCompactionSummaryMessage(
 		tokensBefore,
 		timestamp: new Date(timestamp).getTime(),
 		...(transcriptPath ? { transcriptPath } : {}),
-	};
+		...(toolSearch ? { toolSearch } : {}),
+	} as CompactionSummaryMessage;
 }
 
 /** Convert CustomMessageEntry to AgentMessage format */

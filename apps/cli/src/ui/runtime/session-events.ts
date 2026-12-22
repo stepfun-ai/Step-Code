@@ -27,6 +27,7 @@
 import {
 	type AgentSessionEvent,
 	createCompactionSummaryMessage,
+	DEFERRED_TOOL_CALL_NAME,
 	getStepGoalStatus,
 	INCOMPLETE_TURN_RECOVERY_ATTEMPTS,
 	INCOMPLETE_TURN_RECOVERY_CUSTOM_TYPE,
@@ -190,6 +191,9 @@ export async function handleSessionEvent(ctx: RuntimeContext, event: AgentSessio
 
 				for (const content of ctx.streamingMessage.content) {
 					if (content.type === "toolCall") {
+						// The wrapper is a transport detail: hide it while its arguments stream.
+						// The resolved target call creates the row at tool_execution_start.
+						if (content.name === DEFERRED_TOOL_CALL_NAME) continue;
 						if (!ctx.pendingTools.has(content.id)) {
 							const component = new ToolExecutionComponent(
 								content.name,
@@ -254,6 +258,32 @@ export async function handleSessionEvent(ctx: RuntimeContext, event: AgentSessio
 							isError: true,
 						});
 						keepLatestTaskUpdateResult(ctx.chatContainer, toolCallId, component, true);
+					}
+					// A hidden DeferredToolCall wrapper never got a row while streaming; a stop
+					// or failure still keeps its feedback, like any other tool call.
+					for (const content of ctx.streamingMessage.content) {
+						if (content.type !== "toolCall" || content.name !== DEFERRED_TOOL_CALL_NAME) continue;
+						if (ctx.pendingTools.has(content.id)) continue;
+						const component = new ToolExecutionComponent(
+							content.name,
+							content.id,
+							content.arguments,
+							{
+								showImages: ctx.settingsManager.getShowImages(),
+								imageWidthCells: ctx.settingsManager.getImageWidthCells(),
+								presentation: ctx.options.tuiStyle === "step" ? "step" : "native",
+								spinner: ctx.stepSpinner,
+							},
+							ctx.getRegisteredToolDefinition(content.name),
+							ctx.ui,
+							ctx.sessionManager.getCwd(),
+						);
+						component.setExpanded(ctx.toolOutputExpanded);
+						ctx.chatContainer.addChild(component);
+						component.updateResult({
+							content: [{ type: "text", text: errorMessage }],
+							isError: true,
+						});
 					}
 					for (const toolCallId of ctx.pendingTools.keys()) {
 						ctx.stepSpinner?.stop(toolCallId);

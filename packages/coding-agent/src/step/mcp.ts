@@ -69,6 +69,8 @@ interface ConnectedServer {
 	readonly catalogTimeoutMs: number;
 	/** Per-call timeout for this server, from `tool_timeout_sec`. */
 	readonly callTimeoutMs: number;
+	/** Keep this server's tools resident in model requests (tool search). */
+	readonly alwaysLoad: boolean;
 }
 
 interface ServerDeclaration {
@@ -88,6 +90,8 @@ interface ServerDeclaration {
 	disabled_tools?: string[];
 	/** False keeps one connection per session (stateful servers such as a browser or REPL). */
 	shared?: boolean;
+	/** Keep this server's tools resident instead of deferred by tool search. */
+	alwaysLoad?: boolean;
 	oauth?: {
 		client_id?: string;
 		client_secret?: string;
@@ -1290,6 +1294,8 @@ function normalizeDeclaration(value: Record<string, unknown>): ServerDeclaration
 			) as Record<string, string>;
 	}
 	if (typeof value.shared === "boolean") declaration.shared = value.shared;
+	if (typeof value.alwaysLoad === "boolean") declaration.alwaysLoad = value.alwaysLoad;
+	else if (typeof value.always_load === "boolean") declaration.alwaysLoad = value.always_load;
 	for (const key of ["enabled_tools", "disabled_tools"] as const) {
 		if (Array.isArray(value[key])) declaration[key] = value[key].filter(isString);
 	}
@@ -1417,6 +1423,7 @@ export async function connectStepMcpServer(
 			signal: lifetime,
 			catalogTimeoutMs: timeout,
 			callTimeoutMs,
+			alwaysLoad: input.declaration.alwaysLoad === true,
 		};
 	} catch (error) {
 		// Closing first lets the child's final stderr chunks arrive before the tail is read.
@@ -1649,10 +1656,26 @@ function remoteToolName(server: Pick<ConnectedServer, "name">, remote: McpTool):
 function createRemoteTool(server: ConnectedServer, remote: McpTool) {
 	const name = remoteToolName(server, remote);
 	const call = createMcpToolCaller(server.client, remote);
+	const meta = isRecord((remote as { _meta?: unknown })._meta)
+		? (remote as { _meta: Record<string, unknown> })._meta
+		: {};
+	const searchHint =
+		typeof meta["anthropic/searchHint"] === "string"
+			? meta["anthropic/searchHint"].replace(/\s+/g, " ").trim()
+			: undefined;
+	const alwaysLoad = server.alwaysLoad || meta["anthropic/alwaysLoad"] === true;
 	return {
 		name,
 		label: remote.title?.trim() || remote.name,
 		description: remote.description?.trim() || `MCP tool '${remote.name}' from server '${server.name}'.`,
+		shouldDefer: true,
+		...(alwaysLoad ? { alwaysLoad: true } : {}),
+		...(searchHint ? { searchHint } : {}),
+		mcpPresentation: {
+			serverName: server.name,
+			toolName: remote.name,
+			...(server.pluginId ? { pluginId: server.pluginId } : {}),
+		},
 		// The provider boundary accepts JSON Schema directly. Reconstructing it
 		// as TypeBox types loses constraints, local references and combinators.
 		parameters: remote.inputSchema,

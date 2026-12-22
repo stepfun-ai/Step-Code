@@ -97,6 +97,8 @@ For TypeScript definitions in your project, inspect `node_modules/@step-harness/
 
 Session entries contain `AgentMessage` objects. Understanding these types is essential for parsing sessions and writing extensions.
 
+Tool search adds optional fields to existing records without changing their shape: an assistant `toolCall` resolved from `DeferredToolCall` carries `modelCallWrapper: "DeferredToolCall"` while keeping the target name and inner input; the matching `toolResult` repeats that marker and may carry `toolReferences` (names a successful search loaded) and `addedToolNames` (dynamic activation markers); a native delivery is recorded in `toolSearchDelivery` on the first non-empty assistant entry after the search; a compaction entry may carry `toolSearch` with `preCompactDiscoveredTools` and `toolSearchDelivery`; and hidden announcements are ordinary `custom_message` entries with `customType: "step-tool-search-announcement"` and `display: false`. Older readers ignore these fields.
+
 A `custom_message` entry stores `customType`, `content`, `display` and `details`; the message a session projects from it also carries `entryId`, the entry's own id. That identity exists only in memory: it is how the live message, the rebuilt transcript and a request made from them are recognized as the same message. It is not written to the file, so it is absent when you construct a `CustomMessage` yourself.
 
 ### Content Blocks

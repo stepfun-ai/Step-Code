@@ -266,6 +266,11 @@ const McpServerSchema = Type.Object(
 					"Share one process-wide connection across sessions (default true). `false` gives each session its own.",
 			}),
 		),
+		always_load: Type.Optional(
+			Type.Boolean({
+				description: "Keep this server's tools resident instead of deferred by tool search.",
+			}),
+		),
 		stepcode_source: Type.Optional(
 			Type.Literal("market", {
 				description: "Internal source marker for the connector management projection; ignored by the MCP runtime.",
@@ -281,8 +286,18 @@ const McpServerSchema = Type.Object(
  * shape the settings storage merges; the nested spellings above are aliases the
  * loaders still honor.
  */
+const ToolSearchModeSchema = Type.Union(
+	[Type.Literal("off"), Type.Literal("auto"), Type.Literal("local"), Type.Literal("native")],
+	{
+		description:
+			"Deferred tool loading mode (default off). `auto` prefers provider-native deferred tools where supported and falls back to local; `local` hides deferred definitions behind LocalToolSearch + DeferredToolCall; `native` requires an Anthropic Messages provider.",
+	},
+);
+
 const StepProductProperties = {
 	permissionPreset: Type.Optional(PermissionPresetSchema),
+	toolSearchMode: Type.Optional(ToolSearchModeSchema),
+	tool_search_mode: Type.Optional(ToolSearchModeSchema),
 	permissionMode: Type.Optional(PermissionPresetSchema),
 	approvalMode: Type.Optional(ApprovalModeSchema),
 	nonInteractiveApproval: Type.Optional(NonInteractiveApprovalSchema),
@@ -347,6 +362,7 @@ const StepProductProperties = {
 							"Notice repeated reasoning/text units, run-on output, or duplicate tool calls within one assistant response (default true).",
 					}),
 				),
+				tool_search_mode: Type.Optional(ToolSearchModeSchema),
 			},
 			{ additionalProperties: false, description: "Tool policy tables." },
 		),

@@ -201,6 +201,7 @@ export function createSearchWebTool(
 		label: "search_web",
 		description: buildSearchWebDescription(),
 		promptSnippet: "Search the web for current or external information",
+		searchHint: "search the web for current information",
 		promptGuidelines: ["Use search_web for current facts and cite relevant URLs in a final Sources: section."],
 		parameters: searchWebSchema,
 		executionMode: "parallel",

@@ -532,6 +532,10 @@ async function failToolCallsFromTruncatedMessage(
 /**
  * Execute tool calls from an assistant message.
  */
+function findToolByName(tools: readonly AgentTool<any>[] | undefined, name: string): AgentTool<any> | undefined {
+	return tools?.find((tool) => tool.name === name || tool.aliases?.includes(name));
+}
+
 async function executeToolCalls(
 	currentContext: AgentContext,
 	assistantMessage: AssistantMessage,
@@ -541,7 +545,7 @@ async function executeToolCalls(
 ): Promise<ExecutedToolCallBatch> {
 	const toolCalls = assistantMessage.content.filter((c) => c.type === "toolCall");
 	const hasSequentialToolCall = toolCalls.some(
-		(tc) => currentContext.tools?.find((t) => t.name === tc.name)?.executionMode === "sequential",
+		(tc) => findToolByName(currentContext.tools, tc.name)?.executionMode === "sequential",
 	);
 	if (config.toolExecution === "sequential" || hasSequentialToolCall) {
 		return executeToolCallsSequential(currentContext, assistantMessage, toolCalls, config, signal, emit);
@@ -768,7 +772,7 @@ async function prepareToolCall(
 	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
 ): Promise<PreparedToolCall | ImmediateToolCallOutcome> {
-	const tool = currentContext.tools?.find((t) => t.name === toolCall.name);
+	const tool = findToolByName(currentContext.tools, toolCall.name);
 	if (!tool) {
 		return notExecutedOutcome(`Tool ${toolCall.name} not found`, { kind: "not_run", reason: "tool_not_found" });
 	}
@@ -1081,6 +1085,8 @@ function createToolResultMessage(finalized: FinalizedToolCallOutcome): ToolResul
 		details: finalized.result.details,
 		usage: finalized.result.usage,
 		...(finalized.result.addedToolNames?.length ? { addedToolNames: finalized.result.addedToolNames } : {}),
+		...(finalized.result.toolReferences?.length ? { toolReferences: finalized.result.toolReferences } : {}),
+		...(finalized.toolCall.modelCallWrapper ? { modelCallWrapper: finalized.toolCall.modelCallWrapper } : {}),
 		isError: finalized.isError,
 		timestamp: Date.now(),
 	};

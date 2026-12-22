@@ -308,6 +308,27 @@ compaction, and automatic continuation do not clear it. See
 [repeat guards](../../../docs/step-configuration.md#repeat-guards) for the
 detection and recovery contract.
 
+### Tool search
+
+| Setting | Type | Default | Description |
+|---------|------|---------|-------------|
+| `toolSearchMode` | string | `"off"` | Deferred tool loading mode: `"off"`, `"auto"`, `"local"`, or `"native"`. `[tools] tool_search_mode` is the same setting; `--toolsearch-mode` overrides it for one launch |
+
+`off` sends the full active tool catalog, exactly as before. `local` keeps
+deferred tool schemas out of the request, exposes `LocalToolSearch` and
+`DeferredToolCall`, and expands the matched definitions into `<functions>` text
+at the search result. `auto` picks `native` for an Anthropic Messages model
+that declares `supportsToolReferences` and `local` for every other tool-calling
+provider. `native` requires such a provider and fails the request before sending
+otherwise (it also needs the provider's native deferred-tool support). MCP
+server tools are deferred by default; `always_load = true` on a server keeps its
+tools resident. Applies to new sessions and sessions restored after a reload.
+
+```toml
+[tools]
+tool_search_mode = "off"
+```
+
 ### Search
 
 | Setting | Type | Default | Description |

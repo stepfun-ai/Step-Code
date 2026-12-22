@@ -83,6 +83,8 @@ export interface Args {
 	verbose?: boolean;
 	/** Context projection mode (step.compaction.contextProjection). */
 	contextProjection?: "off" | "lightweight-v1" | "clm-v1";
+	/** Deferred tool loading mode (step tool_search_mode). */
+	toolSearchMode?: "off" | "auto" | "local" | "native";
 	projectTrustOverride?: boolean;
 	/** Step tool approval mode (confirm or auto). */
 	approvalMode?: StepPermissionMode;
@@ -557,6 +559,23 @@ export function parseArgs(args: string[]): Args {
 					message: `Invalid context projection mode "${mode}". Valid values: off, lightweight-v1, clm-v1`,
 				});
 			}
+		} else if (arg === "--toolsearch-mode") {
+			const mode = args[i + 1];
+			if (mode === "off" || mode === "auto" || mode === "local" || mode === "native") {
+				result.toolSearchMode = mode;
+				i++;
+			} else if (mode === undefined || mode.startsWith("-")) {
+				result.diagnostics.push({
+					type: "error",
+					message: "--toolsearch-mode requires off, auto, local, or native",
+				});
+			} else {
+				i++;
+				result.diagnostics.push({
+					type: "error",
+					message: `Invalid tool search mode "${mode}". Valid values: off, auto, local, native`,
+				});
+			}
 		} else if (arg === "--approve" || arg === "-a") {
 			result.projectTrustOverride = true;
 		} else if (arg === "--no-approve" || arg === "-na") {
@@ -743,6 +762,7 @@ ${stepPermissionOptionsText}
   --list-models [search]         List available models (with optional fuzzy search)
   --verbose                      Force verbose startup (overrides quietStartup setting)
   --context-projection <mode>    Context projection: off (default, native compaction), clm-v1, or lightweight-v1
+  --toolsearch-mode <mode>       Deferred tool loading: off (default), auto, local, or native
   --tui-mode <mode>              TUI mode: regular (default) or fullscreen
   --approve, -a                  Trust project-local files for this run
   --no-approve, -na              Ignore project-local files for this run

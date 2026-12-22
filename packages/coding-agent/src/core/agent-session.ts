@@ -37,6 +37,7 @@ import {
 	isIncompleteAssistantTurn,
 	isTruncatedWithoutOutput,
 	promptCacheTtlMs,
+	resolveToolSearchCapability,
 } from "@step-harness/providers";
 import type {
 	AssistantMessage,
@@ -49,6 +50,7 @@ import type {
 	SimpleStreamOptions,
 	SkillInvocation,
 	TextContent,
+	Tool,
 	ToolResultMessage,
 	Usage,
 } from "@step-harness/providers/compat";
@@ -66,6 +68,7 @@ import {
 	streamSimple,
 } from "@step-harness/providers/compat";
 import { getAgentDir } from "../config.ts";
+import { getStepMcpStatuses } from "../step/mcp.ts";
 import { AUTO_RESUME_PROMPT } from "../step/permissions.ts";
 import { redactSecretString } from "../step/secret-redaction.ts";
 import { getThemeByName, theme } from "../theme/theme.ts";
@@ -179,11 +182,37 @@ import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.t
 import type { AgentRunFailure, GuardStopReason } from "./run-failure.ts";
 import { exportSessionToJsonl, serializeSessionToJsonl, snapshotSessionForExport } from "./session-export.ts";
 import type { BranchSummaryEntry, CompactionEntry, SessionEntry, SessionManager } from "./session-manager.ts";
-import { getLatestCompactionEntry } from "./session-manager.ts";
+import { getLatestCompactionEntry, sessionEntryToContextMessages } from "./session-manager.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import type { SlashCommandInfo } from "./slash-commands.ts";
 import { createSyntheticSourceInfo, type SourceInfo } from "./source-info.ts";
 import { type BuildSystemPromptOptions, buildSystemPrompt, type SystemPromptProduct } from "./system-prompt.ts";
+import {
+	agentMessagesToToolSearchEntries,
+	buildToolExposure,
+	buildToolSearchAnnouncement,
+	type CompactionToolSearchMetadata,
+	collectDiscoveredTools,
+	compactDiscoveryMetadata,
+	compactToolSearchDelivery,
+	createToolSearchControlDefinitions,
+	DEFERRED_TOOL_CALL_NAME,
+	isDeferredTool,
+	resolveDeferredToolCall,
+	sanitizeMcpDiagnostic,
+	TOOL_SEARCH_ANNOUNCEMENT_TYPE,
+	TOOL_SEARCH_NAME,
+	type ToolSearchControlHost,
+	type ToolSearchDelivery,
+	type ToolSearchEntry,
+	type ToolSearchExecutionContext,
+	type ToolSearchExposure,
+	type ToolSearchLiveView,
+	type ToolSearchMcpState,
+	type ToolSearchMode,
+	type ToolSearchToolContract,
+	toolSearchEntriesToMessages,
+} from "./tool-search/index.ts";
 import { writeFileAtomic } from "./tools/atomic-write.ts";
 import { type BashOperations, createLocalBashOperations } from "./tools/bash.ts";
 import { createAllToolDefinitions } from "./tools/index.ts";
@@ -485,6 +514,50 @@ function estimateRequestOverheadTokens(context: AgentContext): number {
 	return estimateTextTokens(context.systemPrompt ?? "") + estimateTextTokens(JSON.stringify(tools));
 }
 
+const TOOL_SEARCH_MODE_VALUES: readonly ToolSearchMode[] = ["off", "auto", "local", "native"];
+
+/** Product tool-search mode, read from the Step settings decorator when present. */
+function readRequestedToolSearchMode(settingsManager: SettingsManager): ToolSearchMode {
+	const carrier = settingsManager as unknown as { getStepSettings?: () => { toolSearchMode?: unknown } };
+	if (typeof carrier.getStepSettings === "function") {
+		try {
+			const mode = carrier.getStepSettings().toolSearchMode;
+			if (typeof mode === "string" && (TOOL_SEARCH_MODE_VALUES as readonly string[]).includes(mode)) {
+				return mode as ToolSearchMode;
+			}
+		} catch {
+			// Product settings that cannot be read leave tool search off.
+		}
+	}
+	return "off";
+}
+
+/** Whether persisted history carries tool-search facts whose request projection depends on the mode. */
+function hasToolSearchHistory(agentMessages: readonly AgentMessage[]): boolean {
+	for (const message of agentMessages) {
+		if (message.role === "custom" && message.customType === TOOL_SEARCH_ANNOUNCEMENT_TYPE) return true;
+		if (message.role === "compactionSummary" && (message as { toolSearch?: unknown }).toolSearch !== undefined) {
+			return true;
+		}
+		if (message.role === "assistant") {
+			if ((message as { toolSearchDelivery?: unknown }).toolSearchDelivery !== undefined) return true;
+			if (
+				Array.isArray(message.content) &&
+				message.content.some((block) => block.type === "toolCall" && block.modelCallWrapper !== undefined)
+			) {
+				return true;
+			}
+		}
+		if (
+			message.role === "toolResult" &&
+			((message.toolReferences?.length ?? 0) > 0 || message.modelCallWrapper !== undefined)
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // ============================================================================
 // Constants
 // ============================================================================
@@ -713,6 +786,18 @@ export class AgentSession {
 	private _liveContext?: LiveContextManager;
 	private _liveContextStream?: Agent["streamFunction"];
 	private _liveContextBaseStream?: Agent["streamFunction"];
+	/** Requested product tool-search mode; `off` keeps every existing request path unchanged. */
+	private _toolSearchMode: ToolSearchMode = "off";
+	/** The agent's original AgentMessage -> Message conversion, captured when projection is installed. */
+	private _baseConvertToLlm?: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
+	/** Exposure computed by the current convertToLlm call, keyed by the request's message array. */
+	private readonly _toolSearchExposures = new WeakMap<Message[], { exposure: ToolSearchExposure; tools: Tool[] }>();
+	/** Execution context of the latest main model request, read by ToolSearch / DeferredToolCall. */
+	private _lastToolSearchRequestContext?: ToolSearchExecutionContext;
+	/** Native definitions delivered by the latest stream, committed on its first non-empty assistant message. */
+	private _pendingToolSearchDelivery?: ToolSearchDelivery;
+	/** DeferredToolCall rejections recorded at message_end, consumed by the wrapper stub. */
+	private readonly _deferredToolCallRejections = new Map<string, string>();
 	private _lastClmRequest?: {
 		sessionId: string;
 		modelKey: string;
@@ -863,6 +948,7 @@ export class AgentSession {
 		this.agent.setQueueDeliveryFilter(this._queueDeliveryAllowed);
 		this.sessionManager = config.sessionManager;
 		this.settingsManager = config.settingsManager;
+		this._toolSearchMode = readRequestedToolSearchMode(this.settingsManager);
 		this._restoreTaskStopState();
 		this._scopedModels = config.scopedModels ?? [];
 		this._resourceLoader = config.resourceLoader;
@@ -899,6 +985,7 @@ export class AgentSession {
 		this._installAgentToolHooks();
 		this._installAgentNextTurnRefresh();
 		this._installBeforeModelRequestCompaction();
+		this._installToolSearchAnnouncement();
 		this._installContextProjection();
 		this._installLiveContext();
 
@@ -1256,6 +1343,334 @@ export class AgentSession {
 		};
 	}
 
+	// =========================================================================
+	// Tool search / deferred tool loading
+	// =========================================================================
+
+	private _toolSearchResolution(): {
+		capability: ReturnType<typeof resolveToolSearchCapability>;
+		supportsToolCall: boolean;
+	} {
+		const model = this.model;
+		return {
+			capability: model ? resolveToolSearchCapability(model) : { protocolSupported: false, defaultEnabled: false },
+			supportsToolCall: true,
+		};
+	}
+
+	private _toolSearchControlHost(): ToolSearchControlHost {
+		return {
+			context: () => this._lastToolSearchRequestContext ?? this._currentToolSearchContext(),
+			readLatest: () => this._readToolSearchLiveView(),
+			waitForPending: (servers, timeoutMs, signal) => this._waitForToolSearchPending(servers, timeoutMs, signal),
+			takeDeferredRejection: (toolCallId) => {
+				const rejection = this._deferredToolCallRejections.get(toolCallId);
+				if (rejection === undefined) return undefined;
+				this._deferredToolCallRejections.delete(toolCallId);
+				return rejection;
+			},
+		};
+	}
+
+	private _convertBaseOne(message: AgentMessage): Message[] {
+		const convert = this._baseConvertToLlm ?? convertToLlm;
+		const result = convert([message]);
+		if (result instanceof Promise) {
+			throw new Error("Tool search requires a synchronous base convertToLlm.");
+		}
+		return result;
+	}
+
+	private _toolSearchEntriesFromAgentMessages(messages: readonly AgentMessage[]): ToolSearchEntry[] {
+		const converted = new Map<AgentMessage, Message[]>();
+		for (const message of messages) {
+			if (!converted.has(message)) converted.set(message, this._convertBaseOne(message));
+		}
+		return agentMessagesToToolSearchEntries(messages, (message) => converted.get(message) ?? []);
+	}
+
+	private _toolSearchDefinitionByExposedName(name: string): ToolDefinition | undefined {
+		const direct = this._toolDefinitions.get(name)?.definition;
+		if (direct) return direct;
+		for (const { definition } of this._toolDefinitions.values()) {
+			if (definition.aliases?.includes(name)) return definition;
+		}
+		return undefined;
+	}
+
+	private _toolSearchToolContracts(): ToolSearchToolContract[] {
+		const contracts: ToolSearchToolContract[] = [];
+		for (const tool of this.agent.state.tools) {
+			const definition = this._toolSearchDefinitionByExposedName(tool.name);
+			if (!definition) continue;
+			const providerNative = (definition as { providerNative?: boolean }).providerNative === true;
+			contracts.push({
+				name: definition.name,
+				description: definition.description,
+				inputSchema: definition.parameters,
+				...(definition.aliases?.length ? { aliases: definition.aliases } : {}),
+				...(definition.searchHint !== undefined ? { searchHint: definition.searchHint } : {}),
+				...(definition.mcpPresentation ? { mcpPresentation: definition.mcpPresentation } : {}),
+				...(definition.shouldDefer !== undefined ? { shouldDefer: definition.shouldDefer } : {}),
+				...(definition.alwaysLoad !== undefined ? { alwaysLoad: definition.alwaysLoad } : {}),
+				...(providerNative ? { providerNative: true } : {}),
+			});
+		}
+		return contracts;
+	}
+
+	private _getToolSearchMcpFacts(): {
+		state: ToolSearchMcpState;
+		sources: Record<string, string>;
+		deniedTools?: readonly string[];
+	} {
+		const pending: string[] = [];
+		const needsAuth: string[] = [];
+		const failed: ToolSearchMcpState["failed"][number][] = [];
+		const sources: Record<string, string> = {};
+		let statuses: ReturnType<typeof getStepMcpStatuses> = [];
+		try {
+			statuses = getStepMcpStatuses(this.sessionManager);
+		} catch {
+			statuses = [];
+		}
+		for (const status of statuses) {
+			if (status.status === "disabled") {
+				sources[status.name] = "disabled";
+				continue;
+			}
+			sources[status.name] = "configured";
+			if (status.status === "connecting") pending.push(status.name);
+			else if (status.status === "failed") {
+				if (status.authRequired) needsAuth.push(status.name);
+				else {
+					failed.push({
+						name: status.name,
+						...(status.error ? { error: sanitizeMcpDiagnostic(status.error) } : {}),
+					});
+				}
+			}
+		}
+		return {
+			state: { pending, ...(needsAuth.length ? { needsAuth } : {}), failed },
+			sources,
+		};
+	}
+
+	private _buildToolSearchExposure(
+		entries: readonly ToolSearchEntry[],
+		mcpFacts = this._getToolSearchMcpFacts(),
+	): ToolSearchExposure {
+		const resolution = this._toolSearchResolution();
+		return buildToolExposure({
+			...resolution,
+			mode: this._toolSearchMode,
+			tools: this._toolSearchToolContracts(),
+			entries,
+			mcp: mcpFacts.state,
+			isRegistered: (name) => this._toolDefinitions.has(name) || this._toolRegistry.has(name),
+			mcpSources: mcpFacts.sources,
+			deniedTools: mcpFacts.deniedTools,
+		});
+	}
+
+	private _providerToolsForExposure(exposure: ToolSearchExposure): Tool[] {
+		return exposure.tools.map((contract) => {
+			const definition = this._toolSearchDefinitionByExposedName(contract.name);
+			return {
+				name: contract.name,
+				description: contract.description ?? "",
+				parameters: contract.inputSchema as Tool["parameters"],
+				...(definition?.constrainedSampling !== undefined
+					? { constrainedSampling: definition.constrainedSampling }
+					: {}),
+				...(contract.deferLoading === true ? { deferLoading: true as const } : {}),
+			};
+		});
+	}
+
+	private _projectToolSearchMessages(agentMessages: readonly AgentMessage[]): {
+		exposure: ToolSearchExposure;
+		messages: Message[];
+		tools: Tool[];
+	} {
+		const entries = this._toolSearchEntriesFromAgentMessages(agentMessages);
+		const exposure = this._buildToolSearchExposure(entries);
+		const messages = toolSearchEntriesToMessages(exposure.entries, exposure.loadedToolCallIds);
+		return { exposure, messages, tools: this._providerToolsForExposure(exposure) };
+	}
+
+	private _toolSearchEstimateProjection(
+		agentMessages: readonly AgentMessage[],
+	): { messages: Message[]; tools: Tool[] } | undefined {
+		if (this._toolSearchMode === "off" && !hasToolSearchHistory(agentMessages)) return undefined;
+		try {
+			const projected = this._projectToolSearchMessages(agentMessages);
+			return { messages: projected.messages, tools: projected.tools };
+		} catch {
+			return undefined;
+		}
+	}
+
+	private _currentToolSearchContext(): ToolSearchExecutionContext {
+		const entries = this._toolSearchEntriesFromAgentMessages(this.agent.state.messages);
+		return this._buildToolSearchExposure(entries).context;
+	}
+
+	private _readToolSearchLiveView(): ToolSearchLiveView {
+		const mcpFacts = this._getToolSearchMcpFacts();
+		const entries = this._toolSearchEntriesFromAgentMessages(this.agent.state.messages);
+		const exposure = this._buildToolSearchExposure(entries, mcpFacts);
+		return {
+			catalog: exposure.context.catalog,
+			pending: mcpFacts.state.pending,
+			failed: mcpFacts.state.failed,
+		};
+	}
+
+	private async _waitForToolSearchPending(
+		servers: readonly string[],
+		timeoutMs: number,
+		signal?: AbortSignal,
+	): Promise<void> {
+		const targets = new Set(servers);
+		if (targets.size === 0) return;
+		const deadline = Date.now() + Math.max(0, timeoutMs);
+		while (!signal?.aborted) {
+			let statuses: ReturnType<typeof getStepMcpStatuses> = [];
+			try {
+				statuses = getStepMcpStatuses(this.sessionManager);
+			} catch {
+				statuses = [];
+			}
+			if (!statuses.some((status) => status.status === "connecting" && targets.has(status.name))) return;
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) return;
+			await new Promise<void>((resolve) => {
+				const finish = () => {
+					clearTimeout(timer);
+					signal?.removeEventListener("abort", finish);
+					resolve();
+				};
+				const timer = setTimeout(finish, Math.min(100, remaining));
+				signal?.addEventListener("abort", finish, { once: true });
+			});
+		}
+	}
+
+	private _toolSearchAnnouncementInput(entries: readonly ToolSearchEntry[], mcpFacts = this._getToolSearchMcpFacts()) {
+		return {
+			...this._toolSearchResolution(),
+			mode: this._toolSearchMode,
+			tools: this._toolSearchToolContracts(),
+			entries,
+			mcp: mcpFacts.state,
+			isRegistered: (name: string) => this._toolDefinitions.has(name) || this._toolRegistry.has(name),
+			mcpSources: mcpFacts.sources,
+			deniedTools: mcpFacts.deniedTools,
+		};
+	}
+
+	private _createToolSearchAnnouncementMessage(
+		announcement: NonNullable<ReturnType<typeof buildToolSearchAnnouncement>>,
+	): CustomMessage {
+		return {
+			role: "custom",
+			customType: TOOL_SEARCH_ANNOUNCEMENT_TYPE,
+			content: announcement.content,
+			display: false,
+			details: announcement.details,
+			timestamp: Date.now(),
+		};
+	}
+
+	private _installToolSearchAnnouncement(): void {
+		const previous = this.agent.beforeModelRequest;
+		this.agent.beforeModelRequest = async (request, signal) => {
+			const previousCompaction = getLatestCompactionEntry(this.sessionManager.getBranch())?.id;
+			const update = await previous?.(request, signal);
+			if (this._toolSearchMode === "off") return update;
+			const context = update?.context ?? request.context;
+			// A compaction made by the previous hook already built its boundary announcement.
+			if (getLatestCompactionEntry(this.sessionManager.getBranch())?.id !== previousCompaction) return update;
+			const entries = this._toolSearchEntriesFromAgentMessages(context.messages);
+			const announcement = buildToolSearchAnnouncement(this._toolSearchAnnouncementInput(entries));
+			if (!announcement) return update;
+			const message = this._createToolSearchAnnouncementMessage(announcement);
+			this._appendCustomMessage(message);
+			return {
+				...(update ?? {}),
+				context: { ...context, messages: [...context.messages, message] },
+			};
+		};
+	}
+
+	private _resolveToolSearchDeferredCalls(message: AssistantMessage): void {
+		if (message.stopReason === "error" || message.stopReason === "aborted") return;
+		// Extension replacements (and legacy session files) may carry plain string content.
+		if (!Array.isArray(message.content)) return;
+		const context = this._lastToolSearchRequestContext;
+		let changed = false;
+		const content = message.content.map((block) => {
+			if (block.type !== "toolCall" || block.name !== DEFERRED_TOOL_CALL_NAME) return block;
+			const resolved = resolveDeferredToolCall(block, context, {
+				get: (name) => {
+					const definition = this._toolSearchDefinitionByExposedName(name);
+					if (!definition) return undefined;
+					return (definition as { providerNative?: boolean }).providerNative === true
+						? { providerNative: true }
+						: {};
+				},
+			});
+			if (resolved.error) {
+				this._deferredToolCallRejections.set(block.id, resolved.error.message);
+				return block;
+			}
+			if (resolved.call !== block) changed = true;
+			return resolved.call;
+		});
+		if (changed) this._replaceMessageInPlace(message, { ...message, content });
+	}
+
+	private _commitToolSearchDelivery(message: AssistantMessage): void {
+		const delivery = this._pendingToolSearchDelivery;
+		this._pendingToolSearchDelivery = undefined;
+		if (!delivery) return;
+		if (message.stopReason === "error" || message.stopReason === "aborted") return;
+		if (!message.content || message.content.length === 0) return;
+		(message as AssistantMessage & { toolSearchDelivery?: ToolSearchDelivery }).toolSearchDelivery = delivery;
+	}
+
+	private _buildCompactionToolSearchMetadata(
+		firstKeptEntryId: string | undefined,
+	): CompactionToolSearchMetadata | undefined {
+		if (this._toolSearchMode === "off") return undefined;
+		const activeEntries = this._toolSearchEntriesFromAgentMessages(this.agent.state.messages);
+		const preCompactDiscoveredTools = collectDiscoveredTools(activeEntries);
+		const branchEntries = this.sessionManager.getBranch();
+		const keptIndex = firstKeptEntryId ? branchEntries.findIndex((entry) => entry.id === firstKeptEntryId) : -1;
+		const preservedMessages =
+			keptIndex >= 0 ? branchEntries.slice(keptIndex).flatMap((entry) => sessionEntryToContextMessages(entry)) : [];
+		const preservedEntries = this._toolSearchEntriesFromAgentMessages(preservedMessages);
+		const isAvailable = (name: string) => this._toolDefinitions.has(name) || this._toolRegistry.has(name);
+		const delivery = compactToolSearchDelivery(activeEntries, preservedEntries, isAvailable);
+		return {
+			...compactDiscoveryMetadata({ preCompactDiscoveredTools: [...preCompactDiscoveredTools] }),
+			...(delivery ? { toolSearchDelivery: delivery } : {}),
+		};
+	}
+
+	private _appendCompactionToolSearchAnnouncement(preCompactDiscoveredTools: ReadonlySet<string>): void {
+		if (this._toolSearchMode === "off") return;
+		const entries = this._toolSearchEntriesFromAgentMessages(this.agent.state.messages);
+		const announcement = buildToolSearchAnnouncement(
+			this._toolSearchAnnouncementInput(entries),
+			preCompactDiscoveredTools,
+		);
+		if (!announcement) return;
+		this._appendCustomMessage(this._createToolSearchAnnouncementMessage(announcement));
+	}
+
 	private _usesTriggerPolicyV2(): boolean {
 		return this.settingsManager.getCompactionTriggerSettings().policy === "v2";
 	}
@@ -1392,14 +1807,32 @@ export class AgentSession {
 	 */
 	private _installContextProjection(): void {
 		const baseConvertToLlm = this.agent.convertToLlm;
+		this._baseConvertToLlm = baseConvertToLlm;
 		this.agent.convertToLlm = async (agentMessages: AgentMessage[]): Promise<Message[]> => {
-			const llmMessages = await baseConvertToLlm(agentMessages);
+			let llmMessages: Message[];
+			let toolSearch: { exposure: ToolSearchExposure; tools: Tool[] } | undefined;
+			if (this._toolSearchMode === "off" && !hasToolSearchHistory(agentMessages)) {
+				this._lastToolSearchRequestContext = undefined;
+				llmMessages = await baseConvertToLlm(agentMessages);
+			} else {
+				const converted = new Map<AgentMessage, Message[]>();
+				for (const message of agentMessages) {
+					if (!converted.has(message)) converted.set(message, await baseConvertToLlm([message]));
+				}
+				const entries = agentMessagesToToolSearchEntries(agentMessages, (message) => converted.get(message) ?? []);
+				const exposure = this._buildToolSearchExposure(entries);
+				this._lastToolSearchRequestContext = exposure.context;
+				toolSearch = { exposure, tools: this._providerToolsForExposure(exposure) };
+				llmMessages = toolSearchEntriesToMessages(exposure.entries, exposure.loadedToolCallIds);
+			}
 			// The cap follows the active model: a reply the model could legitimately
 			// have produced is never shortened.
 			const capped = capOversizedAssistantText(llmMessages, {
 				maxChars: assistantTextCapFor(this.model?.maxTokens),
 			});
-			return this._projectLlmContext(agentMessages, capped);
+			const finalMessages = this._projectLlmContext(agentMessages, capped);
+			if (toolSearch) this._toolSearchExposures.set(finalMessages, toolSearch);
+			return finalMessages;
 		};
 	}
 
@@ -1581,10 +2014,12 @@ export class AgentSession {
 	private _workingContextTokens(context: AgentContext): number {
 		const live = this._getLiveContext();
 		if (!live) {
-			const estimate = estimateContextTokens(context.messages);
+			const projected = this._toolSearchEstimateProjection(context.messages);
+			const messages = projected ? (projected.messages as unknown as AgentMessage[]) : context.messages;
+			const estimate = estimateContextTokens(messages);
 			// The legacy trigger policy keeps its original measurement for a faithful rollback.
 			if (!this._usesTriggerPolicyV2()) return estimate.tokens;
-			const usageMessage = estimate.lastUsageIndex === null ? undefined : context.messages[estimate.lastUsageIndex];
+			const usageMessage = estimate.lastUsageIndex === null ? undefined : messages[estimate.lastUsageIndex];
 			const compaction = getLatestCompactionEntry(this.sessionManager.getBranch());
 			// Usage reported before the latest compaction measured the old, larger context;
 			// trusting it would retrigger compaction immediately after one completed.
@@ -1595,12 +2030,19 @@ export class AgentSession {
 			if (estimate.lastUsageIndex !== null && !staleUsage) return estimate.tokens;
 			// Without trustworthy usage, estimate everything the provider will receive: provider usage
 			// includes the system prompt and tool schemas, so a message-only estimate would undercount.
-			return estimateMessagesTokens(context.messages) + estimateRequestOverheadTokens(context);
+			return (
+				estimateMessagesTokens(messages) +
+				estimateRequestOverheadTokens(
+					projected ? { ...context, tools: projected.tools as unknown as AgentTool[] } : context,
+				)
+			);
 		}
+		const liveSource = live.project(context.messages);
+		const projected = this._toolSearchEstimateProjection(liveSource);
 		return live.estimate({
 			systemPrompt: context.systemPrompt + live.guidance(this._liveContextGuidanceOptions()),
-			messages: convertToLlm(live.project(context.messages)),
-			tools: context.tools,
+			messages: projected ? projected.messages : convertToLlm(liveSource),
+			tools: projected ? projected.tools : context.tools,
 		});
 	}
 
@@ -1636,11 +2078,12 @@ export class AgentSession {
 			const messages = transform ? await transform(projected, signal) : projected;
 			const notice = live.takeNotice();
 			const guidanceOptions = this._liveContextGuidanceOptions();
+			const pressureProjection = this._toolSearchEstimateProjection(messages);
 			const pressure = live.budgetNotice(
 				live.estimate({
 					systemPrompt: this.systemPrompt + live.guidance(guidanceOptions),
-					messages: convertToLlm(messages),
-					tools: this.agent.state.tools,
+					messages: pressureProjection ? pressureProjection.messages : convertToLlm(messages),
+					tools: pressureProjection ? pressureProjection.tools : this.agent.state.tools,
 				}),
 				this.model?.contextWindow ?? 0,
 				guidanceOptions,
@@ -1651,7 +2094,10 @@ export class AgentSession {
 		this._liveContextBaseStream = stream;
 		this._liveContextStream = (model, requestContext, options) => {
 			// Every request this agent makes passes here, whatever the projection mode.
-			const context = this._withImageOffload(requestContext);
+			const toolSearch = this._toolSearchExposures.get(requestContext.messages);
+			this._pendingToolSearchDelivery = toolSearch?.exposure.delivery;
+			const withTools = toolSearch ? { ...requestContext, tools: toolSearch.tools } : requestContext;
+			const context = this._withImageOffload(withTools);
 			this._recordLastRequest(model, options);
 			const live = this._getLiveContext();
 			if (!live || this.isCompacting || this._branchSummaryAbortController) return stream(model, context, options);
@@ -1740,10 +2186,15 @@ export class AgentSession {
 				: context.messages;
 			// The same conversion the outgoing request uses, so the replayed prefix matches it byte for
 			// byte: the agent's convertToLlm also caps oversized replies.
-			const projected = this._withImageOffload({ messages: await this.agent.convertToLlm(transformed) });
+			const converted = await this.agent.convertToLlm(transformed);
+			const toolSearch = this._toolSearchExposures.get(converted);
+			const projected = this._withImageOffload({
+				messages: converted,
+				...(toolSearch ? { tools: toolSearch.tools } : {}),
+			});
 			return {
 				systemPrompt: this.systemPrompt,
-				tools: this.agent.state.tools,
+				tools: toolSearch ? toolSearch.tools : this.agent.state.tools,
 				messages: projected.messages,
 				provider: model.provider,
 				model: model.id,
@@ -2056,6 +2507,8 @@ export class AgentSession {
 		await this._emitExtensionEvent(event, signal);
 
 		if (event.type === "message_end" && event.message.role === "assistant") {
+			this._resolveToolSearchDeferredCalls(event.message as AssistantMessage);
+			this._commitToolSearchDelivery(event.message as AssistantMessage);
 			this._classifyAssistantTurn(event.message as AssistantMessage);
 		}
 
@@ -2782,6 +3235,16 @@ export class AgentSession {
 				validToolNames.push(name);
 			}
 		}
+		if (this._toolSearchMode !== "off") {
+			for (const controlName of [TOOL_SEARCH_NAME, DEFERRED_TOOL_CALL_NAME]) {
+				if (validToolNames.includes(controlName) || unavailable.has(controlName)) continue;
+				const control = this._toolRegistry.get(controlName);
+				if (!control) continue;
+				tools.push(control);
+				validToolNames.push(controlName);
+				requestedToolNames.push(controlName);
+			}
+		}
 		this._requestedActiveToolNames = requestedToolNames;
 		this.agent.state.tools = tools;
 
@@ -2878,7 +3341,26 @@ export class AgentSession {
 		const validToolNames = toolNames.filter((name) => this._toolRegistry.has(name));
 		const toolSnippets: Record<string, string> = {};
 		const promptGuidelines: string[] = [];
+		const toolSearchActiveInPrompt = this._toolSearchMode !== "off" && validToolNames.includes(TOOL_SEARCH_NAME);
 		for (const name of validToolNames) {
+			if (toolSearchActiveInPrompt) {
+				const definition = this._toolDefinitions.get(name)?.definition;
+				if (
+					definition &&
+					isDeferredTool({
+						name: definition.name,
+						description: definition.description,
+						inputSchema: definition.parameters,
+						aliases: definition.aliases,
+						searchHint: definition.searchHint,
+						mcpPresentation: definition.mcpPresentation,
+						shouldDefer: definition.shouldDefer,
+						alwaysLoad: definition.alwaysLoad,
+					})
+				) {
+					continue;
+				}
+			}
 			const snippet = this._toolPromptSnippets.get(name);
 			if (snippet) {
 				toolSnippets[name] = snippet;
@@ -4832,6 +5314,7 @@ export class AgentSession {
 				details = { ...(details && typeof details === "object" ? details : {}), liveContext: liveCompaction.tail };
 			}
 			this._liveContext?.invalidate();
+			const toolSearchCompaction = this._buildCompactionToolSearchMetadata(firstKeptEntryId);
 			const compactionEntryId = this.sessionManager.appendCompaction(
 				summary,
 				firstKeptEntryId,
@@ -4839,13 +5322,15 @@ export class AgentSession {
 				details,
 				fromExtension,
 				usage,
+				toolSearchCompaction,
 			);
 			this._trace.recordSummary("compaction", compactionEntryId);
 			this._clearThresholdCompactionFailures();
 			const newEntries = this.sessionManager.getEntries();
 			const sessionContext = this.sessionManager.buildSessionContext();
 			this.agent.state.messages = sessionContext.messages;
-			const estimatedTokensAfter = estimateMessagesTokens(sessionContext.messages);
+			this._appendCompactionToolSearchAnnouncement(new Set(toolSearchCompaction?.preCompactDiscoveredTools ?? []));
+			const estimatedTokensAfter = estimateMessagesTokens(this.agent.state.messages);
 
 			// Get the saved compaction entry for the extension event
 			const savedCompactionEntry = newEntries.find((e) => e.type === "compaction" && e.summary === summary) as
@@ -5307,6 +5792,7 @@ export class AgentSession {
 				details = { ...(details && typeof details === "object" ? details : {}), liveContext: liveCompaction.tail };
 			}
 			this._liveContext?.invalidate();
+			const toolSearchCompaction = this._buildCompactionToolSearchMetadata(firstKeptEntryId);
 			const compactionEntryId = this.sessionManager.appendCompaction(
 				summary,
 				firstKeptEntryId,
@@ -5314,6 +5800,7 @@ export class AgentSession {
 				details,
 				fromExtension,
 				usage,
+				toolSearchCompaction,
 			);
 			this._trace.recordSummary("compaction", compactionEntryId);
 			committed = true;
@@ -5321,7 +5808,8 @@ export class AgentSession {
 			const newEntries = this.sessionManager.getEntries();
 			const sessionContext = this.sessionManager.buildSessionContext();
 			this.agent.state.messages = sessionContext.messages;
-			const estimatedTokensAfter = estimateMessagesTokens(sessionContext.messages);
+			this._appendCompactionToolSearchAnnouncement(new Set(toolSearchCompaction?.preCompactDiscoveredTools ?? []));
+			const estimatedTokensAfter = estimateMessagesTokens(this.agent.state.messages);
 
 			// Get the saved compaction entry for the extension event
 			const savedCompactionEntry = newEntries.find((e) => e.type === "compaction" && e.summary === summary) as
@@ -5769,6 +6257,7 @@ export class AgentSession {
 		flagValues?: Map<string, boolean | string>;
 		includeAllExtensionTools?: boolean;
 	}): void {
+		this._toolSearchMode = readRequestedToolSearchMode(this.settingsManager);
 		const autoResizeImages = this.settingsManager.getImageAutoResize();
 		const shellCommandPrefix = this.settingsManager.getShellCommandPrefix();
 		const shellPath = this.settingsManager.getShellPath();
@@ -5788,6 +6277,11 @@ export class AgentSession {
 		this._baseToolDefinitions = new Map(
 			Object.entries(baseToolDefinitions).map(([name, tool]) => [name, tool as ToolDefinition]),
 		);
+		if (this._toolSearchMode !== "off") {
+			for (const definition of createToolSearchControlDefinitions(this._toolSearchControlHost())) {
+				this._baseToolDefinitions.set(definition.name, definition);
+			}
+		}
 
 		const extensionsResult = this._resourceLoader.getExtensions();
 		if (options.flagValues) {

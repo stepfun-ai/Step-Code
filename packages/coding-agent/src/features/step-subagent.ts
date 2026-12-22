@@ -1346,6 +1346,8 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
 		pi.registerTool<typeof AgentSendSchema>({
 			name: "agent_send",
 			label: "Agent send",
+			shouldDefer: true,
+			searchHint: "send messages to or manage background subagent lanes",
 			description: [
 				"Manage a background lane created by subagent with run_in_background:true.",
 				'action:"reply" delivers prompt into a single-agent lane\'s ongoing transcript (interrupt:false queues it after the current turn, interrupt:true steers immediately); parallel and chain lanes cannot take replies.',

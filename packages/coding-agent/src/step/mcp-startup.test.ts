@@ -88,7 +88,7 @@ afterEach(async () => {
 	config.value = {};
 });
 
-async function slowServer(toolCount = 1) {
+async function slowServer(toolCount = 1, toolList?: Array<Record<string, unknown>>) {
 	let release = () => {};
 	const ready = new Promise<void>((resolve) => {
 		release = resolve;
@@ -119,10 +119,12 @@ async function slowServer(toolCount = 1) {
 			requested = true;
 			await ready;
 			result = {
-				tools: Array.from({ length: toolCount }, (_, index) => ({
-					name: `tool_${index}`,
-					inputSchema: { type: "object", properties: {} },
-				})),
+				tools:
+					toolList ??
+					Array.from({ length: toolCount }, (_, index) => ({
+						name: `tool_${index}`,
+						inputSchema: { type: "object", properties: {} },
+					})),
 			};
 		}
 		res.writeHead(200, { "Content-Type": "application/json" });
@@ -246,6 +248,51 @@ test("headless binding still waits for its initial MCP tools", async () => {
 	server.release();
 	await binding;
 	expect(harness.extension.tools.size).toBe(1);
+});
+
+test("MCP tools publish deferred-search metadata, server and per-tool always_load, and normalized search hints", async () => {
+	const server = await slowServer(0, [
+		{
+			name: "lookup",
+			description: "Look up a record",
+			inputSchema: { type: "object", properties: {} },
+			_meta: { "anthropic/searchHint": "  look\nup  the\tcatalog ", "anthropic/alwaysLoad": true },
+		},
+		{ name: "plain", description: "Plain tool", inputSchema: { type: "object", properties: {} } },
+	]);
+	config.value = {
+		mcp_servers: {
+			catalog: { url: server.url },
+			resident: { url: server.url, always_load: true },
+		},
+	};
+	const harness = await setup("tui");
+	await harness.start();
+	server.release();
+	await vi.waitFor(() => expect(harness.extension.tools.size).toBe(4));
+
+	const lookup = harness.extension.tools.get("catalog__lookup")?.definition;
+	expect(lookup).toMatchObject({
+		shouldDefer: true,
+		alwaysLoad: true,
+		searchHint: "look up the catalog",
+		mcpPresentation: { serverName: "catalog", toolName: "lookup" },
+	});
+	const plain = harness.extension.tools.get("catalog__plain")?.definition;
+	expect(plain).toMatchObject({
+		shouldDefer: true,
+		mcpPresentation: { serverName: "catalog", toolName: "plain" },
+	});
+	expect(plain && "alwaysLoad" in plain).toBe(false);
+	expect(plain && "searchHint" in plain).toBe(false);
+
+	// `always_load` on the server declaration keeps every tool from that server resident.
+	const resident = harness.extension.tools.get("resident__plain")?.definition;
+	expect(resident).toMatchObject({
+		shouldDefer: true,
+		alwaysLoad: true,
+		mcpPresentation: { serverName: "resident", toolName: "plain" },
+	});
 });
 
 test("a declared allow list narrows the catalog and a deny entry wins over it", async () => {

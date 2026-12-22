@@ -384,6 +384,13 @@ export interface ToolCall {
 	id: string;
 	name: string;
 	arguments: Record<string, any>;
+	/**
+	 * Wrapper tool the model actually called when this block records a deferred
+	 * tool invocation (for example `DeferredToolCall`). Internal history keeps
+	 * the real target tool's name and arguments; provider requests replay the
+	 * wrapper call instead.
+	 */
+	modelCallWrapper?: string;
 	thoughtSignature?: string; // Google-specific: opaque signature for reusing thought context
 	/** OpenAI Responses namespace for calls to dynamically loaded or namespaced tools. */
 	namespace?: string;
@@ -522,6 +529,18 @@ export interface ToolResultMessage<TDetails = any> {
 	 * other providers ignore it and use `Context.tools` normally.
 	 */
 	addedToolNames?: string[];
+	/**
+	 * Deferred tools whose full definitions this result loaded (tool search
+	 * results). Local projection expands them into `<functions>` text; native
+	 * providers emit `tool_reference` blocks for them.
+	 */
+	toolReferences?: string[];
+	/**
+	 * Wrapper tool the model called when this result belongs to a resolved
+	 * deferred tool invocation. Internal history keeps the target tool name and
+	 * provider requests replay the wrapper name.
+	 */
+	modelCallWrapper?: string;
 	isError: boolean;
 	timestamp: number; // Unix timestamp in milliseconds
 }
@@ -557,6 +576,8 @@ export interface Tool<TParameters extends TSchema = TSchema> {
 	description: string;
 	parameters: TParameters;
 	constrainedSampling?: false | ConstrainedSamplingConfig;
+	/** Provider-native deferred loading: send this definition with `deferLoading`. */
+	deferLoading?: boolean;
 }
 
 export interface Context {

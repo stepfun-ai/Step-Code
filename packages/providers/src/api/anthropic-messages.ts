@@ -129,6 +129,17 @@ type MessageCreateParamsStreamingWithFallbacks = MessageCreateParamsStreaming & 
 const FINE_GRAINED_TOOL_STREAMING_BETA = "fine-grained-tool-streaming-2025-05-14";
 const INTERLEAVED_THINKING_BETA = "interleaved-thinking-2025-05-14";
 const SERVER_SIDE_FALLBACK_BETA = "server-side-fallback-2026-07-01";
+const TOOL_SEARCH_BETA = "advanced-tool-use-2025-11-20";
+
+function shouldUseToolSearchBeta(model: Model<"anthropic-messages">, context: Context): boolean {
+	if (!anthropicSupportsToolReferences(model)) return false;
+	if ((context.tools ?? []).some((tool) => tool.deferLoading === true)) return true;
+	return context.messages.some(
+		(message) =>
+			message.role === "toolResult" &&
+			((message.toolReferences?.length ?? 0) > 0 || (message.addedToolNames?.length ?? 0) > 0),
+	);
+}
 
 function shouldUseServerSideFallbackBeta(model: Model<"anthropic-messages">): boolean {
 	return (model.compat?.allowedFallbackModels?.length ?? 0) > 0;
@@ -145,7 +156,7 @@ function getAnthropicCompat(
 		supportsTemperature: model.compat?.supportsTemperature ?? true,
 		allowEmptySignature: model.compat?.allowEmptySignature ?? false,
 		supportsStrictTools: model.compat?.supportsStrictTools ?? false,
-		supportsToolReferences: model.compat?.supportsToolReferences ?? defaultSupportsToolReferences(model),
+		supportsToolReferences: anthropicSupportsToolReferences(model),
 	};
 }
 
@@ -161,6 +172,11 @@ function defaultSupportsToolReferences(model: Model<"anthropic-messages">): bool
 	const major = Number(version[1]);
 	const minor = version[2] && version[2].length < 8 ? Number(version[2]) : 0;
 	return major > 4 || (major === 4 && minor >= 5);
+}
+
+/** Whether this Anthropic model accepts deferred tools and `tool_reference` blocks. */
+export function anthropicSupportsToolReferences(model: Model<"anthropic-messages">): boolean {
+	return model.compat?.supportsToolReferences ?? defaultSupportsToolReferences(model);
 }
 
 export interface AnthropicOptions extends StreamOptions {
@@ -520,6 +536,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					copilotDynamicHeaders,
 					cacheSessionId,
 					options?.userAgent,
+					shouldUseToolSearchBeta(model, context),
 				);
 			}
 			let params = buildParams(model, context, options);
@@ -874,6 +891,7 @@ function createClient(
 	dynamicHeaders?: Record<string, string>,
 	sessionId?: string,
 	userAgent?: UserAgentClient,
+	useToolSearchBeta = false,
 ): Anthropic {
 	// Adaptive thinking models have interleaved thinking built in, so skip the beta header.
 	const needsInterleavedBeta = interleavedThinking && model.compat?.forceAdaptiveThinking !== true;
@@ -886,6 +904,9 @@ function createClient(
 	}
 	if (useServerSideFallbackBeta) {
 		betaFeatures.push(SERVER_SIDE_FALLBACK_BETA);
+	}
+	if (useToolSearchBeta) {
+		betaFeatures.push(TOOL_SEARCH_BETA);
 	}
 
 	// Copilot: Bearer auth, selective betas.
@@ -988,6 +1009,7 @@ function buildParams(
 		deferredTools = [];
 	}
 	const deferredToolNames = new Set(deferredTools.map((tool) => normalizeToolName(tool.name)));
+	const availableToolNames = new Set((context.tools ?? []).map((tool) => normalizeToolName(tool.name)));
 	const params: MessageCreateParamsStreamingWithFallbacks = {
 		model: model.id,
 		messages: convertMessages(
@@ -997,6 +1019,7 @@ function buildParams(
 			deferredToolNames,
 			normalizeToolName,
 			options?.skipFinalCacheWrite === true,
+			availableToolNames,
 		),
 		max_tokens: options?.maxTokens ?? model.maxTokens,
 		stream: true,
@@ -1101,8 +1124,19 @@ function convertToolResult(
 	deferredToolNames: ReadonlySet<string>,
 	loadedToolNames: Set<string>,
 	normalizeToolName: (name: string) => string,
+	availableToolNames: ReadonlySet<string>,
 ): { toolResult: ContentBlockParam; siblingContent: ContentBlockParam[] } {
 	const references: Array<{ type: "tool_reference"; tool_name: string }> = [];
+	// Tool-search references name the tools of this request (deferred or resident)
+	// and are replayed every time, like any other tool-result content.
+	for (const name of msg.toolReferences ?? []) {
+		if (!availableToolNames.has(normalizeToolName(name))) continue;
+		references.push({
+			type: "tool_reference",
+			tool_name: name,
+		});
+	}
+	// Dynamic tool activation markers load a deferred tool once per transcript.
 	for (const name of msg.addedToolNames ?? []) {
 		const normalizedName = normalizeToolName(name);
 		if (!deferredToolNames.has(normalizedName) || loadedToolNames.has(normalizedName)) continue;
@@ -1114,6 +1148,7 @@ function convertToolResult(
 	}
 	const convertedContent = convertContentBlocks(msg.content);
 	// Anthropic rejects tool references mixed with ordinary tool-result content.
+	const hasContent = typeof convertedContent === "string" ? convertedContent.length > 0 : convertedContent.length > 0;
 	return {
 		toolResult: {
 			type: "tool_result",
@@ -1122,7 +1157,7 @@ function convertToolResult(
 			is_error: msg.isError,
 		},
 		siblingContent:
-			references.length === 0
+			references.length === 0 || !hasContent
 				? []
 				: typeof convertedContent === "string"
 					? [{ type: "text", text: convertedContent }]
@@ -1174,6 +1209,7 @@ function convertMessages(
 	deferredToolNames: ReadonlySet<string> = new Set(),
 	normalizeToolName: (name: string) => string = (name) => name,
 	skipFinalCacheWrite = false,
+	availableToolNames: ReadonlySet<string> = new Set(),
 ): MessageParam[] {
 	const params: MessageParam[] = [];
 	const loadedToolNames = new Set<string>();
@@ -1289,6 +1325,7 @@ function convertMessages(
 					deferredToolNames,
 					loadedToolNames,
 					normalizeToolName,
+					availableToolNames,
 				);
 				toolResults.push(converted.toolResult);
 				siblingContent.push(...converted.siblingContent);

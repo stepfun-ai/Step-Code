@@ -2866,6 +2866,8 @@ function createBashListDefinition(
 	return {
 		name: "bash_list",
 		label: "bash_list",
+		shouldDefer: true,
+		searchHint: "list this session's background commands",
 		description:
 			"List the background commands this session started, with pid, status, and log path. A completion message already reports each exit, so read this only when you need the current set — do not poll it. Background commands keep running across a session switch and stop when the session is deleted or the app exits.",
 		promptSnippet: "List this session's background commands",
@@ -2917,6 +2919,8 @@ function createBashKillDefinition(
 	return {
 		name: "bash_kill",
 		label: "bash_kill",
+		shouldDefer: true,
+		searchHint: "stop a background command started by this session",
 		description:
 			"Stop background commands this session started. Accepts one pid or `all`. Sends SIGTERM, then SIGKILL after a short grace period. Only the caller's own session's commands can be stopped.",
 		promptSnippet: "Stop a background command started by this session",

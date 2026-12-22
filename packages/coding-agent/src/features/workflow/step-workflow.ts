@@ -151,6 +151,8 @@ export function createStepWorkflowExtension(options: StepWorkflowExtensionOption
 		pi.registerTool<typeof WorkflowParams, WorkflowProgress | WorkflowRunResult, WorkflowRenderState>({
 			name: "workflow",
 			label: "Workflow",
+			shouldDefer: true,
+			searchHint: "orchestrate many subagents with a sandboxed workflow script",
 			renderShell: "self",
 			renderCall: renderWorkflowCall,
 			renderResult: renderWorkflowResult,

@@ -433,6 +433,8 @@ export function createStepTasksExtension(): ExtensionFactory {
 		pi.registerTool({
 			name: "task_get",
 			label: "Get task",
+			shouldDefer: true,
+			searchHint: "read one todo item's full details and dependencies",
 			description:
 				"Read one todo item in full: complete description, metadata, and every recorded dependency including completed ones. task_list already carries each task's description, so use this for metadata, blocks, or a description the list truncated.",
 			promptSnippet: "Read a todo item's full details and recorded dependencies",
@@ -447,6 +449,8 @@ export function createStepTasksExtension(): ExtensionFactory {
 		pi.registerTool({
 			name: "task_list",
 			label: "List tasks",
+			shouldDefer: true,
+			searchHint: "list session tasks and progress",
 			description:
 				"List the active plan's todo items with id, subject, description, status, owner, and unfinished prerequisites (blockedBy). One call is enough to choose or resume work: the description is already here, so do not follow it with task_get unless a task needs metadata, blocks, or a truncated description. Set includeHistory:true to inspect plan IDs and counts without switching; only an explicit task_update(resumePlanId) reactivates an archived plan.",
 			promptSnippet: "List todo progress, descriptions, and unfinished prerequisites",

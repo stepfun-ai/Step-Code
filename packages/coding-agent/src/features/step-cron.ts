@@ -2023,6 +2023,8 @@ export function createStepCronExtension(options: StepCronExtensionOptions = {}):
 		pi.registerTool({
 			name: "cron_create",
 			label: "Create cron job",
+			shouldDefer: true,
+			searchHint: "create a scheduled cron job",
 			description: `Schedule a five-field local-time cron job (up to 50 jobs). Jobs fire only while StepCode is running and idle, after pending user input. Durable jobs (durable:true) persist under .stepcode/cron and belong to the conversation that created them: they keep firing after a restart of that same conversation (--resume / --continue) and stay invisible to other conversations in the same folder. Session jobs die with the process. Recurring jobs (recurring:true, default) expire after seven days as a runaway guard. Invalid expressions are rejected before the tool records anything.
 
 When NOT to use: cron_create is for calendar or expression-based triggers that repeat or must survive a restart. For fanning work out to many subagents on schedule, cron_create only injects a follow-up prompt on trigger; the subsequent turn is where you would call workflow (with its own opt-in). For a multi-turn objective that should persist without a fixed calendar, use create_goal instead.
@@ -2061,6 +2063,8 @@ Scheduling: recurring jobs get a stable task-ID offset of up to 30 minutes late,
 		pi.registerTool({
 			name: "cron_list",
 			label: "List cron jobs",
+			shouldDefer: true,
+			searchHint: "list active cron jobs",
 			description: "List scheduled cron jobs and their next fire times.",
 			promptSnippet: "List scheduled cron jobs",
 			parameters: Type.Object({}),
@@ -2073,6 +2077,8 @@ Scheduling: recurring jobs get a stable task-ID offset of up to 30 minutes late,
 		pi.registerTool({
 			name: "cron_delete",
 			label: "Delete cron job",
+			shouldDefer: true,
+			searchHint: "cancel a scheduled cron job",
 			description: "Delete a scheduled cron job by id.",
 			promptSnippet: "Delete a scheduled cron job",
 			parameters: CronDeleteParams,
@@ -2089,6 +2095,8 @@ Scheduling: recurring jobs get a stable task-ID offset of up to 30 minutes late,
 			pi.registerTool({
 				name: "cron_update",
 				label: "Update cron job",
+				shouldDefer: true,
+				searchHint: "update a scheduled cron job",
 				description: "Update a scheduled cron job: title, expression, prompt, skills, enabled/paused, or expiry.",
 				promptSnippet: "Update a scheduled cron job",
 				parameters: CronUpdateParams,

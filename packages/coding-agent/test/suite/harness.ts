@@ -82,6 +82,12 @@ export interface HarnessOptions {
 	sessionPersistence?: boolean;
 	/** Recreate a pre-runtime-date session header for cache-compatibility regressions. */
 	legacyDateContext?: boolean;
+	/** Step product tool-search mode, injected through the Step settings facade. */
+	toolSearchMode?: string;
+	/** Provider API id for the faux stream, e.g. `anthropic-messages` to exercise native capabilities. */
+	providerApi?: string;
+	/** Extra model fields merged into the first faux model (for example `compat`). */
+	modelCompat?: Record<string, unknown>;
 	/**
 	 * Reopen a session another runtime already wrote. The second runtime must see
 	 * the same workspace and the same session file to stand in for a restart.
@@ -118,9 +124,13 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 	if (!options.reopen) options.setupWorkspace?.(tempDir);
 	const fauxProvider: FauxProviderRegistration = registerFauxProvider({
 		models: options.models,
+		...(options.providerApi ? { api: options.providerApi } : {}),
 	});
 	fauxProvider.setResponses([]);
 	const model = fauxProvider.getModel();
+	if (options.modelCompat) {
+		Object.assign(model as unknown as Record<string, unknown>, { compat: options.modelCompat });
+	}
 	const toolMap = options.tools ? Object.fromEntries(options.tools.map((tool) => [tool.name, tool])) : undefined;
 	const withConfiguredAuth = options.withConfiguredAuth ?? true;
 	const extensionRunnerRef: { current?: ExtensionRunner } = {};
@@ -135,6 +145,12 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 			: SessionManager.inMemory();
 	if (options.legacyDateContext) delete sessionManager.getHeader()!.dateContext;
 	const settingsManager = SettingsManager.inMemory(options.settings);
+	if (options.toolSearchMode !== undefined) {
+		const mode = options.toolSearchMode;
+		(settingsManager as unknown as { getStepSettings: () => { toolSearchMode: string } }).getStepSettings = () => ({
+			toolSearchMode: mode,
+		});
+	}
 
 	const authStorage = AuthStorage.inMemory();
 	if (withConfiguredAuth) {

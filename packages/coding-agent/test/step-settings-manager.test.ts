@@ -417,6 +417,24 @@ describe("Step settings manager decorator", () => {
 		);
 	});
 
+	it("reads toolSearchMode from the root and the [tools] table and writes it canonically", () => {
+		const fixture = makeRoot();
+		writeFileSync(fixture.paths.global, JSON.stringify({ tools: { tool_search_mode: "local" } }));
+		const { manager } = makeManager(fixture);
+		expect(manager.getStepSettings()).toEqual({ toolSearchMode: "local" });
+		manager.setStepSettings({ toolSearchMode: "auto" });
+		expect(JSON.parse(readFileSync(fixture.paths.global, "utf8"))).toEqual({ toolSearchMode: "auto" });
+		expect(manager.getStepSettings()).toEqual({ toolSearchMode: "auto" });
+		expect(() => manager.setStepSettings({ toolSearchMode: "sometimes" as never })).toThrow(/toolSearchMode/u);
+	});
+
+	it("ignores an invalid toolSearchMode value on disk", () => {
+		const fixture = makeRoot();
+		writeFileSync(fixture.paths.global, JSON.stringify({ toolSearchMode: "sometimes" }));
+		const { manager } = makeManager(fixture);
+		expect(manager.getStepSettings()).toEqual({});
+	});
+
 	it("reads the flat subagentMaxConcurrency key", () => {
 		const fixture = makeRoot();
 		writeFileSync(fixture.paths.global, JSON.stringify({ subagentMaxConcurrency: 16 }));

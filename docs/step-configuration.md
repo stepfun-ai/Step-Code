@@ -252,6 +252,32 @@ retrying or compacting the model request, and automatic Goal, cron, or
 model-error continuation do not clear it. Only a real user message or
 `/goal resume` resumes a stopped task. Internal continuation messages do not.
 
+### Tool search
+
+`[tools] tool_search_mode` (setting `toolSearchMode` or CLI `--toolsearch-mode`)
+chooses how deferred tool schemas reach the
+model. `off` (the default) sends the complete active catalog unchanged. `local`
+exposes `LocalToolSearch` and `DeferredToolCall` and expands matched definitions
+into `<functions>` text at the search result, leaving the provider tool list and
+system prompt stable across turns so the prompt cache stays valid. `auto`
+resolves to `native` for an Anthropic Messages model that supports tool
+references and to `local` otherwise. `native` requires such a provider and fails
+before sending a request when the provider does not declare it. The mode applies
+to a new session (or a reloaded session); the first request in a search mode is
+preceded by a hidden `step-tool-search-announcement` message describing deferred
+tools and MCP server state. Compact promotes tools discovered before the
+checkpoint to resident tools in `local` mode.
+
+```toml
+[tools]
+tool_search_mode = "off" # off | auto | local | native
+```
+
+MCP tools are deferred in these modes. Set `always_load = true` on an
+`mcp_servers` entry to keep that server's tools resident, or annotate an
+individual tool on the server side with `_meta["anthropic/alwaysLoad"]` (and
+`_meta["anthropic/searchHint"]` to improve its search ranking).
+
 ### Subagents
 
 The `[subagent]` table controls subagent concurrency and background lanes:
@@ -424,6 +450,10 @@ Set `shared = false` on a server that keeps per-session state (for example a bro
 command = "node_repl"
 shared = false
 ```
+
+Set `always_load = true` on an `mcp_servers` entry to keep every tool from that
+server resident when tool search is enabled (`_meta["anthropic/alwaysLoad"]` on a
+single tool does the same for that tool).
 
 Subagents run as separate processes and still start their own MCP connections.
 

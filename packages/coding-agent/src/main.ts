@@ -1245,6 +1245,11 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
 		if (parsed.contextProjection !== undefined) {
 			settingsManager.applyOverrides({ compaction: { contextProjection: parsed.contextProjection } });
 		}
+		if (parsed.toolSearchMode !== undefined) {
+			(
+				settingsManager as SettingsManager & { applyStepOverrides?: (patch: { toolSearchMode?: string }) => void }
+			).applyStepOverrides?.({ toolSearchMode: parsed.toolSearchMode });
+		}
 
 		// The Step catalog is discovered from `{base}/v1/models` and has no built-in
 		// baseline. When a Step credential is configured, refresh it from the network

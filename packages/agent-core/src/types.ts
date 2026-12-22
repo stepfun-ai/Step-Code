@@ -473,6 +473,8 @@ export interface AgentToolResult<T> {
 	usage?: Usage;
 	/** Names of tools introduced by this result and available from this transcript point onward. */
 	addedToolNames?: string[];
+	/** Deferred tools whose definitions this result loaded (tool search results). */
+	toolReferences?: string[];
 	/**
 	 * End this turn regardless of sibling results. In a sequential batch, later
 	 * calls receive skipped results instead of executing; parallel calls already
@@ -506,6 +508,20 @@ export type AgentToolUpdateCallback<T = any> = (partialResult: AgentToolResult<T
 export interface AgentTool<TParameters extends TSchema = TSchema, TDetails = any> extends Tool<TParameters> {
 	/** Human-readable label for UI display. */
 	label: string;
+	/** Alternate names the loop resolves to this tool (for example a mode-specific alias). */
+	aliases?: readonly string[];
+	/** Tool search: keep this tool's definition out of the resident prompt unless `alwaysLoad`. */
+	shouldDefer?: boolean;
+	/** Tool search: keep the full definition resident even when `shouldDefer` is set. */
+	alwaysLoad?: boolean;
+	/** Tool search: extra keyword hint for search ranking. */
+	searchHint?: string;
+	/** Tool search: MCP server identity for deferred MCP tools. */
+	mcpPresentation?: {
+		readonly serverName: string;
+		readonly toolName: string;
+		readonly pluginId?: string;
+	};
 	/**
 	 * Optional compatibility shim for raw tool-call arguments before schema validation.
 	 * Must return an object that matches `TParameters`.

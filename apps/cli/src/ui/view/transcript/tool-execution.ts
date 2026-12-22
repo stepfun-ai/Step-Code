@@ -4,6 +4,7 @@ import {
 	getTextOutput as getRenderedTextOutput,
 	imageDataSync,
 	isAttachedImage,
+	isToolSearchName,
 	keyHint,
 	patchHeaderPaths,
 	readToolCommandNotice,
@@ -225,6 +226,21 @@ function readNumberArg(args: unknown, ...keys: string[]): number | undefined {
 
 function readNumberDetail(details: unknown, ...keys: string[]): number | undefined {
 	return readNumberArg(details, ...keys);
+}
+
+/** The query a ToolSearch card shows: `select:a, b` loses its prefix and keeps the names. */
+function formatToolSearchLabel(args: unknown): string {
+	const query =
+		args !== null && typeof args === "object" && typeof (args as { query?: unknown }).query === "string"
+			? (args as { query: string }).query.trim()
+			: "";
+	const selection = /^select:(.+)$/i.exec(query);
+	if (!selection) return query;
+	return selection[1]!
+		.split(",")
+		.map((name) => name.trim())
+		.filter(Boolean)
+		.join(", ");
 }
 
 /** Keep command details out of the compact title; expanded rows retain the original command. */
@@ -461,6 +477,8 @@ export class ToolExecutionComponent extends Container {
 	private convertedImages: Map<number, { data: string; mimeType: string }> = new Map();
 	private hideComponent = false;
 	private readonly presentation: "native" | "step";
+	/** ToolSearch/LocalToolSearch share one non-expandable search card. */
+	private readonly toolSearchCard: boolean;
 	private readonly cache = new RenderLineCache();
 	/** Bumped by every state change so the Step card is only rebuilt when it must be. */
 	private contentVersion = 0;
@@ -479,6 +497,7 @@ export class ToolExecutionComponent extends Container {
 		this.presentation = options.presentation ?? "native";
 		this.spinner = options.spinner;
 		this.toolName = toolName;
+		this.toolSearchCard = isToolSearchName(toolName);
 		this.toolCallId = toolCallId;
 		this.args = args;
 		this.toolDefinition = toolDefinition;
@@ -667,6 +686,9 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	override render(width: number): string[] {
+		if (this.toolSearchCard) {
+			return this.renderToolSearchCard(width);
+		}
 		if (this.hideComponent) {
 			return [];
 		}
@@ -691,6 +713,20 @@ export class ToolExecutionComponent extends Container {
 			return this.renderStepSelfLines(width);
 		}
 		return this.renderStepDefaultLines(width);
+	}
+
+	/**
+	 * The shared ToolSearch card: a single line naming what was searched for,
+	 * never expandable (the definitions return to the model, not to the reader).
+	 */
+	private renderToolSearchCard(width: number): string[] {
+		const label = formatToolSearchLabel(this.args);
+		const subject = label.length > 0 ? `Search tools: ${label}` : "Search tools";
+		const title = theme.fg("toolTitle", theme.bold("ToolSearch"));
+		const body = this.showsFailure() ? theme.fg("error", subject) : theme.fg("muted", subject);
+		const line = `${this.presentationGlyph()} ${title} ${body}${this.stepElapsedSuffix()}`;
+		const clamped = clampStepLine(line, Math.max(1, Math.floor(width)));
+		return this.presentation === "step" ? [clamped, ""] : ["", clamped, ""];
 	}
 
 	private appendImages(lines: string[], width: number): void {

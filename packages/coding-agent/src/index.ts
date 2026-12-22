@@ -519,6 +519,15 @@ export {
 	type ThinkingTiming,
 	type ThinkingTimings,
 } from "./core/thinking-timing.ts";
+export {
+	DEFERRED_TOOL_CALL_NAME,
+	isToolSearchName,
+	LOCAL_TOOL_SEARCH_NAME,
+	TOOL_SEARCH_ANNOUNCEMENT_TYPE,
+	TOOL_SEARCH_NAME,
+	type ToolSearchMode,
+	toolSearchNameForMode,
+} from "./core/tool-search/contracts.ts";
 export { writeFileAtomic } from "./core/tools/atomic-write.ts";
 export {
 	detectLineEnding,
@@ -1054,6 +1063,8 @@ export {
 export {
 	createStepSettingsManager,
 	decorateStepSettingsManager,
+	normalizeStepToolSearchMode,
+	STEP_TOOL_SEARCH_MODES,
 	type StepSettings,
 	type StepSettingsDecoratorOptions,
 	type StepSettingsManager,
