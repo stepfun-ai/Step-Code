@@ -66,6 +66,19 @@ export interface BackgroundAgentLane {
 	completionError?: string;
 	completedResponsesOmitted?: number;
 	fullDiagnosticPath?: string;
+	/**
+	 * The session goal that was active when the lane started its current turn.
+	 * When that goal stops (pause, budget, usage limit, blocker, clear), the lane
+	 * is stopped with it.
+	 */
+	goalId?: string;
+	/**
+	 * Why the host, not the model or the user's lane control, stopped the current
+	 * turn. Its terminal notification then names the reason and lands as context
+	 * instead of waking the parent: a goal that was paused must not restart the
+	 * parent through its lane's stop notice.
+	 */
+	quietStopReason?: string;
 }
 
 /** Lane-scoped runtime wiring passed by background lanes into the child runner. */
@@ -141,6 +154,13 @@ function mergeResults(
 	return merged;
 }
 
+/**
+ * The outcome of a lane turn that settled on its own. A whole-lane stop never
+ * reaches here: `stopLane` sets `aborted` itself and bumps the generation. An
+ * aborted record here is one task the user stopped alone, so the lane reads as
+ * aborted only when nothing else in it finished; otherwise it finished, and its
+ * counts report the stopped task.
+ */
 function laneStatusFromDetails(details: StepSubagentDetails): BackgroundAgentLane["status"] {
 	if (details.results.some((record) => record.status === "running" || record.status === "queued")) {
 		return "running";
@@ -148,7 +168,10 @@ function laneStatusFromDetails(details: StepSubagentDetails): BackgroundAgentLan
 	if (details.results.some((record) => record.status === "failed")) {
 		return "failed";
 	}
-	if (details.results.some((record) => record.status === "aborted")) {
+	if (
+		details.results.some((record) => record.status === "aborted") &&
+		details.results.every((record) => record.status === "aborted" || record.status === "skipped")
+	) {
 		return "aborted";
 	}
 	return "completed";
@@ -195,6 +218,16 @@ export interface LaneLifecycleHost {
 	outputDirectory: (ctx: ExtensionContext) => string;
 	updateLaneWidget: (lane: BackgroundAgentLane) => void;
 	clearLaneWidget: () => void;
+	/** Id of the session goal active right now in `ctx`, if any; recorded on each lane turn. */
+	activeGoalId?: (ctx: ExtensionContext) => string | undefined;
+}
+
+export interface StopLaneOptions {
+	/**
+	 * Stop on the host's behalf: the terminal notification names this reason and
+	 * does not wake the parent.
+	 */
+	quietReason?: string;
 }
 
 export interface LaneLifecycle {
@@ -208,7 +241,7 @@ export interface LaneLifecycle {
 		prepared: PreparedSubagentRun,
 		turnTimeoutMs: number,
 	) => BackgroundAgentLane | string;
-	stopLane: (lane: BackgroundAgentLane) => string;
+	stopLane: (lane: BackgroundAgentLane, options?: StopLaneOptions) => string;
 	replyToLane: (lane: BackgroundAgentLane, prompt: string, interrupt: boolean) => string;
 	laneStatus: (lane: BackgroundAgentLane) => string;
 	/**
@@ -235,6 +268,15 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
 	const retentionOwners = new WeakMap<BackgroundAgentLane, object>();
 	const isCurrent = (lane: BackgroundAgentLane, generation: number): boolean =>
 		laneEpochs.get(lane) === epoch && lane.runGeneration === generation;
+	// A lane's context can belong to a replaced session whose getters throw; such
+	// a turn simply has no goal to follow.
+	const readActiveGoalId = (ctx: ExtensionContext): string | undefined => {
+		try {
+			return host.activeGoalId?.(ctx);
+		} catch {
+			return undefined;
+		}
+	};
 
 	const clearIdleTimer = (lane: BackgroundAgentLane): void => {
 		if (lane.idleTimer) clearTimeout(lane.idleTimer);
@@ -314,6 +356,8 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
 		lane.updatedAt = Date.now();
 		lane.lastProgressNotifyAt = Date.now();
 		lane.completionError = undefined;
+		lane.quietStopReason = undefined;
+		lane.goalId = readActiveGoalId(lane.ctx);
 		const retentionOwner = {};
 		retentionOwners.set(lane, retentionOwner);
 		lane.details = { ...lane.details, status: "running", updatedAt: lane.updatedAt };
@@ -327,6 +371,7 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
 				stderr: "",
 				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
 				activeText: undefined,
+				activeThinking: undefined,
 				activeTool: undefined,
 				activeToolArgs: undefined,
 				activeToolOutput: undefined,
@@ -531,7 +576,7 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
 	/** Shared "stop" verb: interrupt a lane's run and end its rpc children. A
 	 * parallel lane owns one keep-alive child per task (session ids with `-N`
 	 * suffixes), so every live child is stopped, not only task 0's. */
-	const stopLane = (lane: BackgroundAgentLane): string => {
+	const stopLane = (lane: BackgroundAgentLane, options: StopLaneOptions = {}): string => {
 		const live = getLaneSessions(lane.sessionId);
 		if (lane.status !== "running") {
 			clearIdleTimer(lane);
@@ -541,6 +586,7 @@ export function createLaneLifecycle(host: LaneLifecycleHost): LaneLifecycle {
 			return `Lane ${lane.id} is ${lane.status}; shut down ${processes}`;
 		}
 		lane.queuedPrompts.length = 0;
+		lane.quietStopReason = options.quietReason;
 		const generation = lane.runGeneration + 1;
 		lane.runGeneration = generation;
 		const interrupted = lane.promise;

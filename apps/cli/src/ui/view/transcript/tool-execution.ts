@@ -1,14 +1,19 @@
-import type { ToolDefinition, ToolRenderContext } from "@step-harness/coding-agent";
 import {
 	convertToPng,
 	createAllToolDefinitions,
 	getTextOutput as getRenderedTextOutput,
+	imageDataSync,
+	isAttachedImage,
+	isToolSearchName,
 	keyHint,
+	patchHeaderPaths,
 	readToolCommandNotice,
 	renderDiff,
 	renderToolPath,
 	replaceTabs,
+	type ToolDefinition,
 	type ToolName,
+	type ToolRenderContext,
 	theme,
 } from "@step-harness/coding-agent";
 import {
@@ -42,6 +47,7 @@ const STEP_TOOL_NAMES = new Set([
 	"read_file",
 	"write_file",
 	"edit_file",
+	"apply_patch",
 	"run_command",
 ]);
 
@@ -222,6 +228,21 @@ function readNumberDetail(details: unknown, ...keys: string[]): number | undefin
 	return readNumberArg(details, ...keys);
 }
 
+/** The query a ToolSearch card shows: `select:a, b` loses its prefix and keeps the names. */
+function formatToolSearchLabel(args: unknown): string {
+	const query =
+		args !== null && typeof args === "object" && typeof (args as { query?: unknown }).query === "string"
+			? (args as { query: string }).query.trim()
+			: "";
+	const selection = /^select:(.+)$/i.exec(query);
+	if (!selection) return query;
+	return selection[1]!
+		.split(",")
+		.map((name) => name.trim())
+		.filter(Boolean)
+		.join(", ");
+}
+
 /** Keep command details out of the compact title; expanded rows retain the original command. */
 function formatStepCommandPreview(command: string, width: number): string {
 	const lines = command.split(/\r\n|[\r\n]/u);
@@ -282,6 +303,15 @@ function formatStepCallTitle(toolName: string, args: unknown, cwd: string, width
 			argument = path;
 			pathArgument = path;
 			break;
+		case "apply_patch": {
+			// A patch names its files in its own text; the title lists the first and counts the rest.
+			const patched = patchHeaderPaths(readStringArg(args, "input"));
+			const [first, ...rest] = patched;
+			argument = first;
+			pathArgument = first;
+			if (rest.length > 0) argumentSuffix = ` +${rest.length} more`;
+			break;
+		}
 		default:
 			break;
 	}
@@ -390,6 +420,25 @@ export interface ToolExecutionOptions {
 	spinner?: StepToolSpinnerState;
 }
 
+/**
+ * A result whose attachment images carry their bytes, for a terminal that can
+ * draw images. History holds a reference; this component keeps the one copy it
+ * draws. An unreadable attachment stays a reference and is skipped when drawn.
+ */
+function withImageBytes<T extends { content: Array<{ type: string; data?: string; mimeType?: string }> }>(
+	result: T,
+): T {
+	if (!result.content.some((block) => isAttachedImage(block))) return result;
+	return {
+		...result,
+		content: result.content.map((block) => {
+			if (!isAttachedImage(block)) return block;
+			const data = imageDataSync(block);
+			return data === undefined ? block : { type: "image", data, mimeType: block.mimeType };
+		}),
+	};
+}
+
 export class ToolExecutionComponent extends Container {
 	private contentBox: Box;
 	private contentText: Text;
@@ -428,6 +477,8 @@ export class ToolExecutionComponent extends Container {
 	private convertedImages: Map<number, { data: string; mimeType: string }> = new Map();
 	private hideComponent = false;
 	private readonly presentation: "native" | "step";
+	/** ToolSearch/LocalToolSearch share one non-expandable search card. */
+	private readonly toolSearchCard: boolean;
 	private readonly cache = new RenderLineCache();
 	/** Bumped by every state change so the Step card is only rebuilt when it must be. */
 	private contentVersion = 0;
@@ -446,6 +497,7 @@ export class ToolExecutionComponent extends Container {
 		this.presentation = options.presentation ?? "native";
 		this.spinner = options.spinner;
 		this.toolName = toolName;
+		this.toolSearchCard = isToolSearchName(toolName);
 		this.toolCallId = toolCallId;
 		this.args = args;
 		this.toolDefinition = toolDefinition;
@@ -583,7 +635,7 @@ export class ToolExecutionComponent extends Container {
 		},
 		isPartial = false,
 	): void {
-		this.result = result;
+		this.result = getCapabilities().images ? withImageBytes(result) : result;
 		this.isPartial = isPartial;
 		this.updateDisplay();
 		this.maybeConvertImagesForKitty();
@@ -634,6 +686,9 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	override render(width: number): string[] {
+		if (this.toolSearchCard) {
+			return this.renderToolSearchCard(width);
+		}
 		if (this.hideComponent) {
 			return [];
 		}
@@ -658,6 +713,20 @@ export class ToolExecutionComponent extends Container {
 			return this.renderStepSelfLines(width);
 		}
 		return this.renderStepDefaultLines(width);
+	}
+
+	/**
+	 * The shared ToolSearch card: a single line naming what was searched for,
+	 * never expandable (the definitions return to the model, not to the reader).
+	 */
+	private renderToolSearchCard(width: number): string[] {
+		const label = formatToolSearchLabel(this.args);
+		const subject = label.length > 0 ? `Search tools: ${label}` : "Search tools";
+		const title = theme.fg("toolTitle", theme.bold("ToolSearch"));
+		const body = this.showsFailure() ? theme.fg("error", subject) : theme.fg("muted", subject);
+		const line = `${this.presentationGlyph()} ${title} ${body}${this.stepElapsedSuffix()}`;
+		const clamped = clampStepLine(line, Math.max(1, Math.floor(width)));
+		return this.presentation === "step" ? [clamped, ""] : ["", clamped, ""];
 	}
 
 	private appendImages(lines: string[], width: number): void {

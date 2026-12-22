@@ -117,11 +117,19 @@ interface AgentSession {
   sessionFile: string | undefined;
   sessionId: string;
 
+  // Export without writing a file
+  renderToHtml(options?: { themeName?: string }): Promise<string>;
+  serializeToJsonl(): string;
+  exportToHtml(outputPath?: string, options?: { themeName?: string }): Promise<string>;
+  exportToJsonl(outputPath?: string): string;
+
   // Suppress the generic incomplete-turn recovery when the host owns completion.
   setIncompleteTurnRecoveryEnabled(enabled: boolean): void;
 
   // Model control
   setModel(model: Model): Promise<void>;
+  // Replace same-id model metadata without changing selection, thinking or journal records.
+  rebindModel(model: Model): void;
   setThinkingLevel(level: ThinkingLevel): void;
   cycleModel(): Promise<ModelCycleResult | undefined>;
   cycleThinkingLevel(): ThinkingLevel | undefined;
@@ -132,6 +140,7 @@ interface AgentSession {
   thinkingLevel: ThinkingLevel;
   messages: AgentMessage[];
   isStreaming: boolean;
+  readonly hasPendingUserDecision: boolean;
 
   // In-place tree navigation within the current session file
   navigateTree(targetId: string, options?: { summarize?: boolean; customInstructions?: string; replaceInstructions?: boolean; label?: string }): Promise<{ editorText?: string; cancelled: boolean }>;
@@ -143,10 +152,20 @@ interface AgentSession {
   // Abort current operation
   abort(): Promise<void>;
 
+  // Runtime guard stop state
+  stopTask(reason: GuardStopReason): void;
+  resumeTask(): void;
+  isTaskStopped(): boolean;
+  readonly taskStopReason: GuardStopReason | undefined;
+
   // Cleanup
   dispose(): void;
 }
 ```
+
+`renderToHtml()` returns the standalone HTML string and `serializeToJsonl()` returns the current branch as JSONL; neither writes a file. HTML includes the full entry tree and inlines attachment images, while JSONL rebuilds the header, linearizes `parentId` for the current branch, and preserves usage lineage. The `exportToHtml()` / `exportToJsonl()` wrappers keep the CLI's file-writing behavior and refuse to overwrite the source session file.
+
+The pure `serializeSessionToMarkdown(snapshot)` API renders the current branch as a readable Markdown transcript without writing a file. It preserves user/assistant text, thinking, tool calls, tool results, command outcomes, and image references, and applies the same entry/output bounds as the other app export serializers.
 
 `setIncompleteTurnRecoveryEnabled()` defaults to `true`. Setting it to `false` suppresses the generic recovery and the run-level `failure` it would report; the `incomplete` classification is still recorded on every assistant message, so the host that owns completion decides the outcome itself. Print mode sets it to `false` when either completion feature (`--completion-check` or `--completion-review`) owns the bounded follow-up for missing output, so the two paths do not each make a model call. For the whole invocation, not just its end: a mid-run empty turn also waits for the checker. Reapply the setting after a runtime replaces the active session.
 
@@ -156,11 +175,28 @@ A run that ends without a usable answer reports it on `agent_settled`, not by re
 session.subscribe((event) => {
   if (event.type !== "agent_settled") return;
   // { kind: "incomplete_turn", reason: "no_visible_output", message: "…" }
+  // or { kind: "guard_stop", reason: "single_turn_loop", message: "…" }
   if (event.failure) reportRunFailure(event.failure);
 });
 ```
 
-Provider errors and cancellations are still visible on the assistant message's `stopReason`. For an incomplete turn the stop reason stays the provider's own value, so a host must not infer success from it: read `event.failure`, or `assistantTerminalFailure(message)` from `@step-harness/providers` for a message that has not settled yet.
+`AgentRunFailure` is a union of `incomplete_turn` and `guard_stop`. Guard-stop reasons are `single_turn_loop`, `repeated_reasoning_no_progress`, and `repeated_tool_calls`.
+
+Provider errors and cancellations are still visible on the assistant message's `stopReason`. For an incomplete turn or guard stop the stop reason stays the provider's own value, so a host must not infer success from it: read `event.failure`, or `assistantTerminalFailure(message)` from `@step-harness/providers` for a message that has not settled yet.
+
+#### Task stops and Repeat Guard v2
+
+`stopTask(reason)` latches a stop without aborting the active task stream or tools; independent CLM/compaction maintenance requests are cancelled. Already-running task work settles; later tools, turns, provider retries, length recovery, automatic compaction recovery, incomplete-turn recovery, Goal continuation, cron delivery, background wake-ups, and model-error auto-resume are blocked. `hasPendingUserDecision` is true while stopped. `resumeTask()` clears the latch only after its `step-task-resume` marker is persisted; a persistence failure leaves the latch closed and throws.
+
+The latch is restored from the latest valid `step-task-stop` or `step-task-resume` marker on the active session branch. It therefore survives reopen, reload, retry, compaction, and tree navigation. A real user message resumes before its next model work; `/goal resume` also calls `resumeTask()` before reactivating a resumable goal. Internal continuation messages do not resume it. See [task stop markers](session-format.md#task-stop-markers).
+
+Step product sessions install three independent repeat detectors. Cross-turn tool calls and single-response detection are enabled by default; cross-turn exposed thinking is disabled by default (`[tools] repeat_reasoning_guard = true` or `tools.repeatReasoningGuard = true` enables it):
+
+- **Cross-turn tool calls:** the same tool-call batch keeps returning byte-identical output across assistant turns. Interactive mode offers Stop or Continue; Continue exempts the current batch only. Without a UI, the first repeated batch is refused without execution, and issuing it unchanged again stops the run.
+- **Cross-turn exposed thinking:** the exact exposed-thinking fingerprint repeats without new tool evidence. Only the fingerprint, counts, and output identities are retained, not raw thinking. Interactive mode offers Stop or Continue. Without a UI, repetition stops the run only when the preceding turn is explicitly classified `no_progress`; new evidence or an unknown progress classification does not stop it.
+- **Single response:** one physical assistant response repeats reasoning or text units, produces run-on output, or repeats an identical tool call. Interactive mode offers Stop or Continue; Continue exempts only that response. Without a UI, a match stops the run directly before further tools or turns.
+
+Disabling one detector does not disable the others. See [Repeat guards](../../../docs/step-configuration.md#repeat-guards) for settings. A Stop or cancelled clarification latches the task stop and reports `{ kind: "guard_stop", reason, message }` on `agent_settled`.
 
 Session replacement APIs such as new-session, resume, fork, and import live on `AgentSessionRuntime`, not on `AgentSession`.
 
@@ -376,6 +412,10 @@ session.subscribe((event) => {
       // Fully settled: no retry, compaction retry, or queued continuation left.
       // `failure` is set when the run produced no usable answer.
       if (event.failure) reportRunFailure(event.failure);
+      break;
+    case "task_stop":
+      // New task work is stopped; the active stream/tools are not aborted.
+      // event.reason is a GuardStopReason; persistenceError is optional.
       break;
     
     // Turn lifecycle (one LLM response + tool calls)
@@ -658,6 +698,8 @@ Specify which built-in tools to enable:
 - `excludeTools` disables specific built-in, extension, or custom tool names after any `tools` allowlist is applied
 
 The `edit` tool returns `details.diff` for Step's TUI display and `details.patch` as a standard unified patch for SDK consumers.
+
+The `write` tool returns `WriteToolDetails`: `details.patch` is a unified patch from the replaced text to the written text (both LF, without BOM), recorded inside the file mutation queue, so it reflects earlier calls of the same batch. `created` marks a file that did not exist; `previous` holds the overwritten file's line ending and BOM. Files over 1 MB or binary files get no patch, and `untracked` (`too_large`, `binary`, `unreadable`) says why. Step's `write_file` records the same fields through the exported `writeChangeDetails`.
 
 ```typescript
 import { createAgentSession } from "@step-harness/coding-agent";
@@ -1240,6 +1282,8 @@ await runPrintMode(runtime, {
 });
 ```
 
+`runPrintMode()` resolves to the process exit code. A settled `agent_settled.failure`, including a guard stop, produces exit code 1 and writes the failure message to stderr. In text mode the final assistant text is not printed after a settled failure, so degenerate output is not presented as the answer. JSON mode keeps its event stream on stdout. The failure is reset when a later explicit prompt starts; it does not leak into that prompt's result.
+
 ### runRpcMode
 
 JSON-RPC mode for subprocess integration:
@@ -1337,6 +1381,9 @@ createReadTool, createBashTool, createPowerShellTool, createEditTool, createWrit
 createGrepTool, createFindTool, createLsTool
 
 // Types
+type AgentRunFailure
+type GuardStopReason
+type TaskStopEvent
 type CreateAgentSessionOptions
 type CreateAgentSessionResult
 type ExtensionFactory

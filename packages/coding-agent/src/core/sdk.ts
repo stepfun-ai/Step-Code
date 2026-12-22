@@ -13,15 +13,18 @@ import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefi
 import { convertToLlm } from "./messages.ts";
 import { type ModelFetchFactory, ModelQueueChannel } from "./model-fetch.ts";
 import {
+	createModelRequestTraceCapture,
 	type ModelRequestObserver,
 	observeModelRequestFailure,
 	observeModelRequestStream,
+	readResponseTraceId,
 } from "./model-request-observer.ts";
 import { findInitialModel } from "./model-resolver.ts";
 import { ModelRuntime } from "./model-runtime.ts";
 import { mergeProviderAttributionHeaders } from "./provider-attribution.ts";
 import { RequestLedger, type RequestUsageProvenance, rememberRequestUsage } from "./request-provenance.ts";
 import { RequestTeardowns } from "./request-teardowns.ts";
+import { createRequestWarningHandler } from "./request-warnings.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import { DefaultResourceLoader } from "./resource-loader.ts";
 import { getDefaultSessionDir, SessionManager } from "./session-manager.ts";
@@ -43,6 +46,9 @@ import {
 } from "./tools/index.ts";
 
 /** The furthest kind of block the attempt produced, for reporting a user stop. */
+/** Trace ids kept per request; a provider retries a handful of times at most. */
+const MAX_RECORDED_TRACE_IDS = 8;
+
 function reachedOf(message: { content?: readonly { type?: string }[] }): "thinking" | "text" | "toolCall" | undefined {
 	let reached: "thinking" | "text" | "toolCall" | undefined;
 	for (const block of message.content ?? []) {
@@ -341,6 +347,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	};
 
 	const extensionRunnerRef: { current?: ExtensionRunner } = {};
+	const requestWarnings = createRequestWarningHandler(() => extensionRunnerRef.current);
 	const modelRequestObserver = options.modelRequestObserver;
 	const modelFetch = options.modelFetch;
 	const modelQueue = new ModelQueueChannel();
@@ -376,6 +383,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const purpose = requestLedger.purpose;
 			// Responses the provider received, its own retries included.
 			let responses = 0;
+			// Gateway trace ids (`x-trace-id`) of those responses, in order, so a
+			// feedback report can name the requests the gateway logged.
+			const traceIds: string[] = [];
+			const noteTraceId = (headers: Readonly<Record<string, string>> | undefined): void => {
+				const traceId = readResponseTraceId(headers);
+				if (traceId && traceIds.length < MAX_RECORDED_TRACE_IDS && !traceIds.includes(traceId))
+					traceIds.push(traceId);
+			};
 			// ModelRuntime can replace the model's base URL after resolving auth
 			// (for example an OAuth provider or a configured proxy). Keep the value
 			// returned by the provider callback so telemetry classifies the endpoint
@@ -390,6 +405,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const websocketConnectTimeoutMs =
 				options?.websocketConnectTimeoutMs ?? settingsManager.getWebSocketConnectTimeoutMs();
 			const headerRunner = extensionRunnerRef.current;
+			// Trace ids belong to the session this agent serves. `options.sessionId`
+			// is a routing id and may be a throwaway (one-off summaries mint one).
+			const traceCapture = createModelRequestTraceCapture(modelRequestObserver, sessionManager.getSessionId());
 			// The stream watchdog cancels a stalled request through this controller; a caller
 			// abort still wins and reaches the provider unchanged.
 			const watchdogAbort = new AbortController();
@@ -420,8 +438,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				onResponse: async (response, resolvedModel: Model<Api>) => {
 					statusCode = response.status;
 					responses++;
+					noteTraceId(response?.headers);
 					responseModel = resolvedModel;
+					traceCapture?.onResponse(response, resolvedModel);
 					await options?.onResponse?.(response, resolvedModel);
+				},
+				onErrorResponse: async (response, resolvedModel: Model<Api>) => {
+					responses++;
+					noteTraceId(response?.headers);
+					traceCapture?.onErrorResponse(response, resolvedModel);
+					await options?.onErrorResponse?.(response, resolvedModel);
 				},
 				transformHeaders: async (requestHeaders) => {
 					const headers = mergeProviderAttributionHeaders(model, options?.sessionId, requestHeaders);
@@ -470,6 +496,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						outcome: "transport_error",
 						...(statusCode > 0 ? { statusCode } : {}),
 						...(responses > 0 ? { transportAttempts: responses } : {}),
+						...(traceIds.length > 0 ? { traceIds: [...traceIds] } : {}),
 					},
 					purpose,
 				);
@@ -483,6 +510,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						...usageProvenance,
 						durationMs: completion.durationMs,
 						ttftMs: completion.ttftMs,
+						firstTokenMs: completion.firstTokenMs ?? null,
 						outcome: completion.outcome,
 						reached: reachedOf(message),
 						...(completion.statusCode > 0 ? { statusCode: completion.statusCode } : {}),
@@ -490,6 +518,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						...(completion.provider !== model.provider ? { responseProvider: completion.provider } : {}),
 						...(completion.model !== model.id ? { responseModel: completion.model } : {}),
 						...(responses > 0 ? { transportAttempts: responses } : {}),
+						...(traceIds.length > 0 ? { traceIds: [...traceIds] } : {}),
 					};
 					rememberRequestUsage(message, settled);
 					requestLedger.record(settled, purpose);
@@ -500,6 +529,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				getModel: () => responseModel,
 			});
 		},
+		onRequestDiagnostics: requestWarnings,
 		onPayload: async (payload, _model) => {
 			const runner = extensionRunnerRef.current;
 			if (!runner?.hasHandlers("before_provider_request")) {

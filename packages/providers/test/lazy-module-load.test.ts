@@ -121,4 +121,26 @@ describe("lazy provider module loading", () => {
 
 		expect(result.loadedSpecifiers).toEqual(["@anthropic-ai/sdk"]);
 	});
+
+	it("loads only the Google GenAI SDK when dispatching through streamSimple", () => {
+		const result = runProbe(`
+			const compat = await import(${JSON.stringify(compatEntryUrl)});
+			const model = {
+				id: "gemini-2.5-flash",
+				name: "Gemini 2.5 Flash",
+				api: "google-generative-ai",
+				provider: "google",
+				baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+				reasoning: true,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 1048576,
+				maxTokens: 65536,
+			};
+			const context = { messages: [{ role: "user", content: "hi" }] };
+			await compat.streamSimple(model, context).result();
+		`);
+
+		expect(result.loadedSpecifiers).toEqual(["@google/genai"]);
+	});
 });

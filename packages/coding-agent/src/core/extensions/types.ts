@@ -55,7 +55,7 @@ import type { KeybindingsManager } from "../keybindings.ts";
 import type { CustomMessage } from "../messages.ts";
 import type { ModelRegistry } from "../model-registry.ts";
 import type { ScopedModel } from "../model-resolver.ts";
-import type { AgentRunFailure } from "../run-failure.ts";
+import type { AgentRunFailure, GuardStopReason } from "../run-failure.ts";
 import type {
 	BranchSummaryEntry,
 	CompactionEntry,
@@ -85,9 +85,11 @@ import type {
 	ReadToolInput,
 	WriteToolInput,
 } from "../tools/index.ts";
+import type { ClarificationQuestion, ClarificationResult } from "./clarification.ts";
 import type { UIDecisionRequest } from "./ui-decisions.ts";
 
 export type { ExecOptions, ExecResult } from "../exec.ts";
+export type { AgentRunFailure, GuardStopReason } from "../run-failure.ts";
 export type { BuildSystemPromptOptions } from "../system-prompt.ts";
 export type { AgentToolResult, AgentToolUpdateCallback, ToolExecutionMode };
 export type { AppKeybinding, KeybindingsManager } from "../keybindings.ts";
@@ -104,6 +106,14 @@ export interface ExtensionUIDialogOptions {
 	signal?: AbortSignal;
 	/** Timeout in milliseconds. Dialog auto-dismisses with live countdown display. */
 	timeout?: number;
+	/**
+	 * Tool call this dialog asks about, when the dialog is a tool approval.
+	 *
+	 * ACP hosts forward it as `session/request_permission`'s `toolCall.toolCallId`
+	 * so the permission prompt correlates with the tool call already streamed to
+	 * the client.
+	 */
+	toolCallId?: string;
 	/**
 	 * Render the dialog over the transcript instead of inside it. Interactive mode only.
 	 *
@@ -165,6 +175,12 @@ export interface ExtensionNotifyOptions {
 	 */
 	echoesInput?: boolean;
 	/**
+	 * The message is Markdown and may be long (e.g. a `/btw` answer). Hosts with
+	 * a transcript render it as a notice block; a terminal notification renders
+	 * it verbatim.
+	 */
+	markdown?: boolean;
+	/**
 	 * The message only restates state the host already renders from the session
 	 * (plan mode on/off, the permission tier). A host with a transcript shows it
 	 * briefly and keeps it out of the conversation: it is an announcement, not an
@@ -193,6 +209,9 @@ export type EditorFactory = (tui: TUI, theme: EditorTheme, keybindings: Keybindi
  * Each mode (interactive, RPC, print) provides its own implementation.
  */
 export interface ExtensionUIContext {
+	/** Collect a complete question set using a host-native UI, with cancellation support. */
+	clarify?(questions: ClarificationQuestion[], signal?: AbortSignal): Promise<ClarificationResult>;
+
 	/** Observe explicitly mirrorable decisions; unsubscribe does not dismiss the local dialog. */
 	onDecision?(listener: (request: UIDecisionRequest) => void): () => void;
 	/** Show a selector and return the user's choice. */
@@ -206,6 +225,14 @@ export interface ExtensionUIContext {
 
 	/** Show a notification to the user. */
 	notify(message: string, type?: "info" | "warning" | "error", options?: ExtensionNotifyOptions): void;
+
+	/**
+	 * Present a side answer (`/btw`) in a surface of its own, such as a rail tab.
+	 *
+	 * Omitted by hosts without one, which fall back to `notify` with Markdown. The
+	 * answer never joins the conversation either way.
+	 */
+	sideAnswer?(answer: SideAnswer): void;
 
 	/** Listen to raw terminal input (interactive mode only). Returns an unsubscribe function. */
 	onTerminalInput(handler: TerminalInputHandler): () => void;
@@ -382,6 +409,22 @@ export interface CompactOptions {
 }
 
 /**
+ * One side answer (`/btw`), for hosts that give it a surface of its own.
+ *
+ * A side question is a separate thread: it does not join the conversation and
+ * the model never sees it. A host with a rail or panel renders these as a list
+ * instead of spilling them into the transcript.
+ */
+export interface SideAnswer {
+	readonly question: string;
+	/** The answer as Markdown, or an explanation when there is none. */
+	readonly text: string;
+	readonly model?: string;
+	/** The request was cancelled or answered with nothing usable. */
+	readonly unavailable?: boolean;
+}
+
+/**
  * Context passed to extension event handlers.
  */
 export type ExtensionMode = "tui" | "rpc" | "json" | "print";
@@ -419,12 +462,21 @@ export interface ExtensionContext {
 	 * dialog bridge at all: an rpc child has the bridge but no user to answer.
 	 * A host that cannot ask leaves this false, and the tool hands the proposal
 	 * to its caller as before.
+	 *
+	 * Required, so a host that forgets to declare it is a type error rather than a
+	 * silent fallback to the handoff behaviour.
 	 */
 	planReviewSurface: boolean;
 	/** The current abort signal, or undefined when the agent is not streaming. */
 	signal: AbortSignal | undefined;
 	/** Abort the current agent operation */
 	abort(): void;
+	/** Stop new task work without aborting the active stream or tools. */
+	stopTask(reason: GuardStopReason): void;
+	/** Resume a task stopped by a runtime guard. */
+	resumeTask(): void;
+	/** Whether a runtime guard currently stops new task work. */
+	isTaskStopped(): boolean;
 	/** Whether there are queued messages waiting */
 	hasPendingMessages(): boolean;
 	/**
@@ -596,6 +648,20 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 	constrainedSampling?: false | ConstrainedSamplingConfig;
 	/** Controls whether ToolExecutionComponent renders the standard colored shell or the tool renders its own framing. */
 	renderShell?: "default" | "self";
+	/** Alternate names the runtime resolves to this tool (for example `LocalToolSearch`). */
+	aliases?: readonly string[];
+	/** Tool search: keep this tool's definition out of the resident prompt unless `alwaysLoad`. */
+	shouldDefer?: boolean;
+	/** Tool search: keep the full definition resident even when `shouldDefer` is set. */
+	alwaysLoad?: boolean;
+	/** Tool search: extra keyword hint for search ranking. */
+	searchHint?: string;
+	/** Tool search: MCP server identity for deferred MCP tools. */
+	mcpPresentation?: {
+		readonly serverName: string;
+		readonly toolName: string;
+		readonly pluginId?: string;
+	};
 
 	/** Optional compatibility shim to prepare raw tool call arguments before schema validation. Must return an object conforming to TParams. */
 	prepareArguments?: (args: unknown) => Static<TParams>;
@@ -700,6 +766,14 @@ export interface SessionStartEvent {
 	previousSessionFile?: string;
 }
 
+/** Fired when a runtime guard stops the current task. */
+export interface TaskStopEvent {
+	type: "task_stop";
+	reason: GuardStopReason;
+	/** Present when the stopped state could not be persisted to the session branch. */
+	persistenceError?: string;
+}
+
 /** Fired when the current session metadata changes. */
 export interface SessionInfoChangedEvent {
 	type: "session_info_changed";
@@ -763,7 +837,18 @@ export interface SessionCompactFailedEvent {
 /** Fired before an extension runtime is torn down due to quit, reload, or session replacement. */
 export interface SessionShutdownEvent {
 	type: "session_shutdown";
-	reason: "quit" | "reload" | "new" | "resume" | "fork";
+	/**
+	 * Why the runtime is being torn down. Only `quit` ends the conversation: the
+	 * host is exiting, or the session is being deleted.
+	 *
+	 * `new`/`resume`/`fork` replace it while the conversation stays on disk, and
+	 * `reload` keeps the same session object. `reclaim` is the host dropping a
+	 * live session object without ending anything — an idle sweep, or a rebuild
+	 * after a credential changed. A reopened session comes back with the same id,
+	 * so anything that belongs to the conversation (a background command, a
+	 * leased connection) must survive every reason except `quit`.
+	 */
+	reason: "quit" | "reload" | "new" | "resume" | "fork" | "reclaim";
 	/** Destination session file when shutting down due to session replacement. */
 	targetSessionFile?: string;
 }
@@ -797,6 +882,13 @@ export interface SessionTreeEvent {
 	oldLeafId: string | null;
 	summaryEntry?: BranchSummaryEntry;
 	fromExtension?: boolean;
+	/**
+	 * Why the active path moved, when it was not the user navigating. A prompt
+	 * rewrite replaces the turn that was running, and an undo removes the turn
+	 * itself; an active goal has to notice either: it pauses instead of driving
+	 * the replacement or immediately re-running the work that was undone.
+	 */
+	cause?: "prompt-rewrite" | "prompt-undo";
 }
 
 export type SessionEvent =
@@ -879,6 +971,8 @@ export interface AgentEndEvent {
 export interface AgentSettledEvent {
 	type: "agent_settled";
 	failure?: AgentRunFailure;
+	/** The person stopped the run; nothing more will follow from it. */
+	aborted?: boolean;
 }
 
 export type UIPromptKind = "select" | "confirm" | "input" | "editor" | "custom";
@@ -1258,6 +1352,7 @@ export type ExtensionEvent =
 	| AgentStartEvent
 	| AgentEndEvent
 	| AgentSettledEvent
+	| TaskStopEvent
 	| UIPromptStartEvent
 	| UIPromptEndEvent
 	| TurnStartEvent
@@ -1296,10 +1391,17 @@ export interface ToolCallEventResult {
 	 */
 	terminate?: boolean;
 	/**
+	 * End the turn when this blocked call settles, regardless of sibling results.
+	 * Use this for an explicit user stop; `terminate` remains the all-or-nothing hint.
+	 */
+	stopTurn?: boolean;
+	/**
 	 * Why the call was blocked, recorded in the session's execution trace
 	 * (`step.tool_execution`). Built-in policies use `user` (an approval prompt was
 	 * refused), `permission_rule`, `no_approver`, `plan_mode`,
-	 * `then_run_unavailable`, `sdk_hook`, `workflow_acl` and `repeat_call_guard`. A block without a code
+	 * `then_run_unavailable`, `sdk_hook`, `workflow_acl`, `repeat_call_guard`,
+	 * `repeat_reasoning_guard`, `repeat_single_turn_guard`, `task_stop_pending` and
+	 * `repeat_guard_stale`. A block without a code
 	 * is recorded as `extension`. Ignored unless `block` is true.
 	 */
 	blockedBy?: string;
@@ -1455,6 +1557,7 @@ export interface ExtensionAPI {
 	on(event: "agent_start", handler: ExtensionHandler<AgentStartEvent>): void;
 	on(event: "agent_end", handler: ExtensionHandler<AgentEndEvent>): void;
 	on(event: "agent_settled", handler: ExtensionHandler<AgentSettledEvent>): void;
+	on(event: "task_stop", handler: ExtensionHandler<TaskStopEvent>): void;
 	on(event: "ui_prompt_start", handler: ExtensionHandler<UIPromptStartEvent>): void;
 	on(event: "ui_prompt_end", handler: ExtensionHandler<UIPromptEndEvent>): void;
 	on(event: "turn_start", handler: ExtensionHandler<TurnStartEvent>): void;
@@ -1745,6 +1848,8 @@ export interface ProviderConfig {
 	mergeModelsJson?: boolean;
 	/** Normalize the fully composed model list before it is exposed to callers. */
 	normalizeModels?: (models: Model<Api>[]) => Model<Api>[];
+	/** Final host policy applied after models.json overrides. */
+	finalizeModels?: (models: Model<Api>[]) => Model<Api>[];
 	/**
 	 * Refresh this provider's model list. The returned list replaces extension-provided models.
 	 * Use context.publish({ persist: entry }) when the catalog should persist across sessions.
@@ -1858,6 +1963,12 @@ export type SendUserMessageHandler = (
 
 export type AppendEntryHandler = <T = unknown>(customType: string, data?: T) => void;
 
+export type StopTaskHandler = (reason: GuardStopReason) => void;
+
+export type ResumeTaskHandler = () => void;
+
+export type IsTaskStoppedHandler = () => boolean;
+
 export type SetSessionNameHandler = (name: string) => void;
 
 export type GetSessionNameHandler = () => string | undefined;
@@ -1946,6 +2057,9 @@ export interface ExtensionContextActions {
 	hasPlanReviewSurface?: () => boolean;
 	getSignal: () => AbortSignal | undefined;
 	abort: () => void;
+	stopTask: StopTaskHandler;
+	resumeTask: ResumeTaskHandler;
+	isTaskStopped: IsTaskStoppedHandler;
 	hasPendingMessages: () => boolean;
 	/** Whether a decision the user has not answered blocks automatic turn starts. */
 	hasPendingUserDecision?: () => boolean;

@@ -819,6 +819,7 @@ function isStrictRequest(value: unknown): boolean {
 		"durationMs",
 		"ttftMs",
 		"outcome",
+		"traceId",
 	];
 	if (Object.keys(request).some((key) => !allowed.includes(key))) return false;
 	if (!isSafeContextString(request.requestId, MAX_CONTEXT_VALUE_LENGTH)) return false;
@@ -830,6 +831,7 @@ function isStrictRequest(value: unknown): boolean {
 		"sourceLeafId",
 		"responseProvider",
 		"responseModel",
+		"traceId",
 	] as const) {
 		if (request[key] !== undefined && !isSafeContextString(request[key], MAX_CONTEXT_VALUE_LENGTH)) return false;
 	}

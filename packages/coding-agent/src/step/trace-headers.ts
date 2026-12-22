@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import process from "node:process";
 import { resolveStepClientIdentity } from "./client-identity.ts";
+import { STEPCODE_VERSION } from "./version.ts";
 
 /** Values copied from the request context into Step's attribution headers. */
 export interface StepTraceContext {
@@ -69,6 +70,24 @@ export function isStepFirstPartyTraceUrl(requestUrl: string | undefined): boolea
 }
 
 /**
+ * Write the host marker `x-step-client` from `STEP_CLIENT`, and with it the
+ * client's release version in `x-step-client-version` (the Step product
+ * version, or an embedding host's own). The server reads the pair to decide which
+ * client releases may use Step-specific capacity. `ModelRuntime` applies them
+ * to every model request and StepFun search adds them to its own calls; a host
+ * that never sets `STEP_CLIENT` (plain pi) sends neither.
+ */
+export function applyStepClientHeader(
+	headers: Record<string, string | null>,
+	client: string | undefined = process.env.STEP_CLIENT,
+	version: string = STEPCODE_VERSION.value,
+): void {
+	if (!client?.trim()) return;
+	setHeader(headers, "x-step-client", client);
+	setHeader(headers, "x-step-client-version", version);
+}
+
+/**
  * Add Step attribution headers in place.
  *
  * `x-step-client` and `x-step-client-version` are sent on every request
@@ -95,8 +114,8 @@ export function applyStepTraceHeaders(
 	options: StepTraceHeaderOptions = {},
 ): void {
 	const identity = resolveStepClientIdentity();
-	setHeader(headers, "x-step-client", options.clientType ?? identity.name);
-	setHeader(headers, "x-step-client-version", options.clientVersion ?? identity.version);
+	setHeader(headers, "x-step-client", options.clientType?.trim() || identity.name);
+	setHeader(headers, "x-step-client-version", options.clientVersion?.trim() || identity.version);
 
 	// Step's first-party host always receives the session id, independent of the
 	// host trace policy. Other fields (and the session id elsewhere) stay gated.

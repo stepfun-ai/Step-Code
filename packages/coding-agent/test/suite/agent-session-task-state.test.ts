@@ -225,7 +225,7 @@ describe("task state in ordinary model requests", () => {
 		async (mode) => {
 			const h = await createHarness({
 				models: [{ id: "task-state", contextWindow: 64000, maxTokens: 8192 }],
-				settings: { compaction: { contextProjection: mode, reserveTokens: 8192, keepRecentTokens: 1000 } },
+				settings: { compaction: { contextProjection: mode, reserveTokens: 8192 } },
 				extensionFactories: [{ name: "step-tasks", factory: createStepTasksExtension() }],
 			});
 			all.push(h);

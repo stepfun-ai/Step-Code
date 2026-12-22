@@ -5,15 +5,18 @@ import { buildSubagentToolDescription } from "../src/features/subagent/tool-desc
 
 const options = { userAgentsDir: "/home/user/.stepcode/agent/agents", configDirName: ".stepcode" };
 
-test("the description gates spawning on an explicit request before any method", () => {
+test("the description allows matching custom subagents and gates built-in agents before any method", () => {
 	const description = buildSubagentToolDescription(options);
 	const gate =
-		"Do not spawn subagents unless the user or applicable AGENTS.md or skill instructions explicitly ask for subagents, delegation, or parallel agent work.";
+		"For built-in agents, do not spawn subagents unless the user or applicable AGENTS.md or skill instructions explicitly ask for subagents, delegation, or parallel agent work.";
 	expect(description).toContain(gate);
 	expect(description).toContain(
-		"Requests for depth, thoroughness, research, investigation, or detailed codebase analysis do not count as permission to spawn.",
+		"A task that clearly matches the description of a configured custom subagent listed in the conversation's subagent listing authorizes delegating that task to it, even without an explicit request for delegation.",
 	);
-	expect(description).toContain("they never authorize it by themselves");
+	expect(description).toContain(
+		"Requests for depth, thoroughness, research, investigation, or detailed codebase analysis do not count as permission to spawn a built-in agent.",
+	);
+	expect(description).toContain("they never authorize a built-in agent by themselves");
 	expect(description.indexOf(gate)).toBeLessThan(description.indexOf("### When to delegate"));
 });
 
@@ -33,6 +36,7 @@ test("the description carries the four delegation sections in order", () => {
 test("the description states Step's lane facts and never names Codex-only tools", () => {
 	const description = buildSubagentToolDescription(options);
 	expect(description).toContain("Built-in agents, by exact name:");
+	expect(description).toContain("Configured custom subagents are listed in a <system-reminder> in the conversation");
 	expect(description).toContain(`Default agent scope is "user" (from ${options.userAgentsDir}).`);
 	expect(description).toContain('To enable project-local agents in .stepcode/agents, set agentScope: "both"');
 	expect(description).toContain("<agent-notification>");
@@ -56,4 +60,5 @@ test("the registered subagent tool uses the shared description", () => {
 	expect(tools.get("subagent")?.description).toBe(
 		buildSubagentToolDescription({ userAgentsDir: "/tmp/step-agent-test/agents", configDirName: ".stepcode" }),
 	);
+	expect(tools.get("agent_send")?.shouldDefer).toBeUndefined();
 });

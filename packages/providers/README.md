@@ -62,6 +62,7 @@ Wire protocols (implemented in `src/api/`):
 - **`openai-completions`** — OpenAI Chat Completions API
 - **`openai-responses`** — OpenAI Responses API
 - **`anthropic-messages`** — Anthropic Messages API
+- **`google-generative-ai`** — Google Generative AI (Gemini) API
 
 Request dialects layered over `openai-completions` for vendor-specific quirks:
 DeepSeek, ZAI, Qwen, Kimi, OpenRouter, Ant Ling, and OpenCode.
@@ -669,7 +670,7 @@ Streaming events for different content blocks are not guaranteed to be contiguou
 
 ## Image Input
 
-Models with vision capabilities can process images. You can check if a model supports images via the `input` property. If you pass images to a non-vision model, they are silently ignored.
+Models with vision capabilities can process images. You can check if a model supports images via the `input` property. If you pass images to a non-vision model, the request copy replaces them with text placeholders; the original messages are not modified. Adapters report these omissions through `StreamOptions.onRequestDiagnostics` before dispatch so hosts can notify the user without failing the request.
 
 ```typescript
 import { readFileSync } from 'fs';
@@ -702,6 +703,18 @@ for (const block of response.content) {
   }
 }
 ```
+
+### Attachment images
+
+A host that keeps image bytes out of its history stores them itself and passes image blocks with an `attachment`
+reference instead of `data`: `{ type: 'image', mimeType, attachment: { id: 'sha256:<hex>', bytes, occurrence } }`.
+It registers one reader with `setImageAttachmentResolver(image => base64)`. Built-in APIs read attachment bytes
+through it before building a request when the active model accepts images (`resolveContextImages`, which returns a
+request-local copy and leaves the caller's messages untouched). Text-only requests keep the references until the
+adapter projects the image blocks out, so missing bytes cannot fail a request that will not send images anyway. A
+custom stream function can call `resolveContextImages` itself. Serializers read bytes through `requireImageData`, so
+an attachment that was never resolved fails the request (`UnresolvedImageError`) instead of reaching the wire. Inline
+`data` keeps working unchanged.
 
 ## Thinking/Reasoning
 
@@ -763,7 +776,21 @@ if (hasApi(anthropicModel, 'anthropic-messages')) {
     thinkingBudgetTokens: 8192  // Optional token limit
   });
 }
+
+// Google Thinking: `thinkingLevel` on Gemini 3+/Gemma 4, `thinkingBudget` on Gemini 2.5.
+const geminiModel = models.getModel('google', 'gemini-3.1-pro-preview')!;
+if (hasApi(geminiModel, 'google-generative-ai')) {
+  await models.complete(geminiModel, context, {
+    thinking: { enabled: true, level: 'MEDIUM' }  // THINKING_LEVEL_UNSPECIFIED | MINIMAL | LOW | MEDIUM | HIGH
+  });
+}
 ```
+
+A `google-generative-ai` model uses whichever of `thinking.level` and `thinking.budgetTokens` is set; the
+level wins when both are. `level` is only honored by models that take Gemini's discrete levels
+(`gemini-3*`, Gemini 4 and later, Gemma 4); everything else uses the token budget, and a budget is
+clamped to leave room for the answer under `maxTokens`. Thought signatures are replayed only when the
+previous reply came from the same provider and model.
 
 ### Streaming Thinking Content
 
@@ -903,6 +930,8 @@ const response = await models.complete(model, context, {
 
 The callback is supported by `stream`, `complete`, `streamSimple`, and `completeSimple`.
 
+Use `onRequestDiagnostics` when a host needs to explain request-local compatibility omissions to the user. It receives structured facts such as the message role and number of omitted image blocks, contains no message content or image bytes, and is invoked before dispatch. Callback failures are isolated from the provider request.
+
 ## Custom Providers
 
 ### createProvider()
@@ -1017,7 +1046,7 @@ Custom models can carry `headers` (e.g. proxies behind bot detection) and `compa
 
 Some OpenAI-compatible servers do not understand the `developer` role used for reasoning-capable models. For those providers, set `compat.supportsDeveloperRole` to `false` so the system prompt is sent as a `system` message instead. If the server also does not support `reasoning_effort`, set `compat.supportsReasoningEffort` to `false` too. This commonly applies to Ollama, vLLM, SGLang, and similar OpenAI-compatible servers.
 
-Use model-level `thinkingLevelMap` to describe model-specific thinking controls. Keys are agent thinking levels (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Missing standard levels through `high` use provider defaults; `xhigh` and `max` are opt-in and require a non-null map entry. String values are sent to the provider, `null` marks a level unsupported, and maps may skip levels.
+Use model-level `thinkingLevelMap` to describe model-specific thinking controls. Keys are agent thinking levels (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Missing `off`, `low`, `medium`, and `high` entries use provider defaults; `minimal`, `xhigh`, and `max` are opt-in and require a non-null map entry. String values are sent to the provider, `null` marks a level unsupported, and maps may skip levels.
 
 ```typescript
 const ollamaReasoningModel: Model<'openai-completions'> = {
@@ -1064,6 +1093,7 @@ Built-in API implementations live under `./api/<api-id>`:
 | API id | Options type |
 |--------|--------------|
 | `anthropic-messages` | `AnthropicOptions` |
+| `google-generative-ai` | `GoogleOptions` |
 | `openai-completions` | `OpenAICompletionsOptions` |
 | `openai-responses` | `OpenAIResponsesOptions` |
 

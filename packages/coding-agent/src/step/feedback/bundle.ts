@@ -201,13 +201,15 @@ async function readSessionEntry(filePath: string, maxBytes: number): Promise<Ses
 	try {
 		const { size } = await handle.stat();
 		if (size === 0) return { status: "missing" };
-		// The archived excerpt is read first and becomes the redaction target: the
-		// collector rewrites exactly this text, so a target smaller than the file
-		// would silently drop the rest of the conversation.
 		const excerpt =
 			size <= maxBytes ? await readBytes(handle, 0, size) : await readHeadTailBytes(handle, size, maxBytes);
 		if (excerpt.byteLength === 0) return { status: "missing" };
-		const collector = createSecretRedactionCollector(excerpt.toString("utf8"));
+		// The collector is asked only for the candidates it finds while streaming the
+		// whole file; the excerpt itself is rewritten below. Handing the excerpt in as
+		// the collector's target would scan the same text up front in the constructor
+		// and then scan the whole file again while streaming — one extra candidate pass
+		// over up to 24 MiB — whereas the excerpt is always inside the file scanned here.
+		const collector = createSecretRedactionCollector("");
 		// The whole file is still scanned, so a credential written once early and
 		// echoed later in the excerpt is recognised in both places.
 		const decoder = new StringDecoder("utf8");
@@ -220,9 +222,10 @@ async function readSessionEntry(filePath: string, maxBytes: number): Promise<Ses
 			collector.write(decoder.write(chunk.subarray(0, bytesRead)));
 		}
 		collector.write(decoder.end());
-		const result = collector.finish();
-		if (result.status === "unsafe") return { status: "unsafe" };
-		const text = collapseHomePaths(result.value);
+		const prepared = collector.prepare();
+		if (prepared.status === "unsafe") return { status: "unsafe" };
+		// Redaction happens exactly here, once, with the candidates discovered above.
+		const text = collapseHomePaths(prepared.redact(excerpt.toString("utf8")));
 		const redacted = Buffer.from(text, "utf8");
 		const bounded =
 			redacted.byteLength <= maxBytes ? redacted : headAndTailAtLineBoundary(redacted, maxBytes).content;

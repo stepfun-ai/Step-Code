@@ -87,7 +87,7 @@ async function runBatch(
 	tools: AgentTool<any>[],
 	config: Partial<AgentLoopConfig> = {},
 	options: { stopReason?: AssistantMessage["stopReason"]; signal?: AbortSignal } = {},
-): Promise<{ events: AgentEvent[]; started: ToolExecutionStartedContext[] }> {
+): Promise<{ events: AgentEvent[]; started: ToolExecutionStartedContext[]; requests: number }> {
 	const started: ToolExecutionStartedContext[] = [];
 	let requests = 0;
 	const stream = agentLoop(
@@ -117,7 +117,7 @@ async function runBatch(
 	);
 	const events: AgentEvent[] = [];
 	for await (const event of stream) events.push(event);
-	return { events, started };
+	return { events, started, requests };
 }
 
 function ends(events: AgentEvent[]): Extract<AgentEvent, { type: "tool_execution_end" }>[] {
@@ -177,6 +177,45 @@ describe("tool execution lifecycle", () => {
 			executed: false,
 			isError: true,
 			notExecuted: { kind: "blocked", by: "plan_mode" },
+		});
+	});
+
+	it("honors a blocked stopTurn even when a sibling never reaches the policy hook", async () => {
+		const { events, requests } = await runBatch([call("m", "missing"), call("w", "write")], [tool("write")], {
+			beforeToolCall: async ({ toolCall }) =>
+				toolCall.id === "w"
+					? { block: true, terminate: true, stopTurn: true, reason: "user stop", blockedBy: "user" }
+					: undefined,
+		});
+		expect(requests).toBe(1);
+		expect(ends(events).find((event) => event.toolCallId === "m")?.notExecuted).toEqual({
+			kind: "not_run",
+			reason: "tool_not_found",
+		});
+	});
+
+	it("skips parallel siblings prepared before a policy stopTurn", async () => {
+		let ran = false;
+		const { events, requests } = await runBatch(
+			[call("w", "write"), call("s", "stop")],
+			[
+				tool("write", async () => {
+					ran = true;
+				}),
+				tool("stop"),
+			],
+			{
+				beforeToolCall: async ({ toolCall }) =>
+					toolCall.id === "s"
+						? { block: true, terminate: true, stopTurn: true, reason: "user stop", blockedBy: "user" }
+						: undefined,
+			},
+		);
+		expect(ran).toBe(false);
+		expect(requests).toBe(1);
+		expect(ends(events).find((event) => event.toolCallId === "w")?.notExecuted).toEqual({
+			kind: "not_run",
+			reason: "skipped_after_stop",
 		});
 	});
 

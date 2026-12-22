@@ -519,7 +519,11 @@ Fired before a started session runtime is torn down. Use this to clean up resour
 
 ```typescript
 pi.on("session_shutdown", async (event, ctx) => {
-  // event.reason - "quit" | "reload" | "new" | "resume" | "fork"
+  // event.reason - "quit" | "reclaim" | "reload" | "new" | "resume" | "fork"
+  //   Only "quit" ends the conversation (the session is deleted or the host is
+  //   exiting); it is the only reason that may release resources the session
+  //   owns. "reclaim" is a host dropping a live object it reopens under the same
+  //   id — an idle sweep, a rebuild after a credential change.
   // event.targetSessionFile - destination session for session replacement flows
   // Cleanup, save state, etc.
 });
@@ -575,10 +579,29 @@ pi.on("agent_end", async (event, ctx) => {
   // event.messages - messages from this low-level run
 });
 
-pi.on("agent_settled", async (_event, ctx) => {
+pi.on("agent_settled", async (event, ctx) => {
   // ctx.isIdle() is true here unless another extension started a new run.
+  // event.failure is present when the settled run produced no usable answer.
 });
 ```
+
+`event.failure` is either `{ kind: "incomplete_turn", reason, message }` or `{ kind: "guard_stop", reason, message }`. Guard-stop reasons are `single_turn_loop`, `repeated_reasoning_no_progress`, and `repeated_tool_calls`. The assistant message keeps the provider's own `stopReason`; the run-level verdict is carried here instead of rewriting that message.
+
+#### task_stop
+
+Fired when a runtime guard stops new task work. The event carries the same `GuardStopReason` used by `ctx.stopTask()` and, if the session marker could not be written, an optional `persistenceError`.
+
+```typescript
+pi.on("task_stop", async (event, ctx) => {
+  // event.reason - "single_turn_loop" | "repeated_reasoning_no_progress" | "repeated_tool_calls"
+  // event.persistenceError - present when the stop latch could not be persisted
+  // ctx.isTaskStopped() is true.
+});
+```
+
+Stop does not abort the active task stream or tools, but it cancels independent CLM/compaction maintenance requests. It blocks later tools, turns, retries, length/compaction/incomplete recovery, and automatic continuations. The stopped state is restored from the active session branch; see [task stop markers](session-format.md#task-stop-markers). A real user message or `/goal resume` clears it. Extension-generated messages do not.
+
+Step's built-in Repeat Guard v2 uses this path. Its cross-turn tool-call, cross-turn exposed-thinking, and single-response detectors are independently enabled; see [Repeat guards](../../../docs/step-configuration.md#repeat-guards) for detection and headless behavior.
 
 #### ui_prompt_start / ui_prompt_end
 
@@ -1056,6 +1079,26 @@ pi.on("tool_result", async (event, ctx) => {
 
 Control flow helpers. `ctx.isIdle()` is false while Step is processing an agent run, automatic retry, auto-compaction retry, or queued continuation. `ctx.hasPendingMessages()` includes messages held behind a pending decision.
 
+### ctx.stopTask(reason) / ctx.resumeTask() / ctx.isTaskStopped()
+
+`ctx.stopTask(reason)` latches a task stop for `single_turn_loop`, `repeated_reasoning_no_progress`, or `repeated_tool_calls`. It is idempotent while stopped. Unlike `ctx.abort()`, it does not cancel the active task model stream or tools: task work already in flight settles, but independent CLM/compaction maintenance requests are cancelled and no later tool, model turn, retry, compaction retry, length recovery, incomplete-turn recovery, or automatic continuation starts. `ctx.hasPendingUserDecision()` is true while the latch is set.
+
+`ctx.isTaskStopped()` reads the latch. `ctx.resumeTask()` clears it only after persisting a `step-task-resume` marker; if that write fails, the task remains stopped and the call throws so an explicit `/goal resume` can report the failure. A real user message also resumes the task before its next model work; that automatic path reports the persistence error and keeps the latch closed. These methods belong to the current extension generation and throw from a stale context after session replacement or reload.
+
+```typescript
+pi.on("message_end", (event, ctx) => {
+  if (event.message.role !== "assistant") return;
+  if (shouldStopTask(event.message)) ctx.stopTask("single_turn_loop");
+});
+
+pi.registerCommand("resume-task", {
+  description: "Resume a task stopped by a runtime guard",
+  handler: async (_args, ctx) => {
+    ctx.resumeTask();
+  },
+});
+```
+
 ### ctx.registerAutomaticTurnGuard()
 
 Register a predicate that blocks turns started on the user's behalf until it
@@ -1074,7 +1117,9 @@ Guards read current session state and need no clearing by the extension that
 registered them: reload drops them with the runner generation that owned their
 context, and `session_start` registers the new one. A guard that throws counts as
 pending, so a failing check cannot authorize a turn the user has not approved,
-and the error is reported through the extension error listener.
+and the error is reported through the extension error listener. A task stopped
+through `ctx.stopTask()` also counts as pending, so these gates hold Goal, cron,
+background-lane wake-ups, and other automatic turns until the task resumes.
 
 Features that can defer their own trigger ask `ctx.hasPendingUserDecision()` and
 retry later instead of sending a message that would replay work after the
@@ -1484,6 +1529,8 @@ starts a turn. A host bridge forwarding a real person's input passes `source`.
 
 The call is fire-and-forget: it returns before the turn finishes. Inside a command handler, a turn started this way is still awaited before `prompt()` resolves, so a host that disposes right after a prompt (print and JSON mode) does not tear the session down mid-turn. Await the call yourself when you need its result before continuing. The same applies to `sendMessage(..., { triggerTurn: true })`.
 
+Images the user attached to the command line belong to the task the handler forwards. The first forwarded message takes them: `sendUserMessage(text)` without images of its own carries them, and an idle `sendMessage(..., { triggerTurn: true })` turn receives them as a user message with the command's arguments, ahead of the custom message. A message that passes its own images, and any later forwarded message, does not repeat them. Prompt edits and normal sends follow the same rule.
+
 ```typescript
 // Simple text message
 pi.sendUserMessage("What is 2+2?");
@@ -1510,6 +1557,8 @@ pi.sendUserMessage("/review src/index.ts", { expandPromptTemplates: true });
 - `source` - Who authored the text: `"interactive"` for text a person typed, `"rpc"` for a remote user's input, `"extension"` (the default) for text this extension generated. Only `"extension"` waits behind a pending decision.
 
 When not streaming, the message is sent immediately and triggers a new turn. When streaming without `deliverAs`, throws an error.
+
+A message carrying a real user's source (`"interactive"` or `"rpc"`) clears a runtime task stop before model work starts. Extension-generated text does not clear it and remains held behind the stopped task.
 
 See [send-user-message.ts](../examples/extensions/send-user-message.ts) for a complete example.
 
@@ -1810,6 +1859,12 @@ or accumulated completed answers. They are live-only and do not enter session
 messages. Keep the latest value per lane and clear host caches at session shutdown.
 Completed answers are separate `SUBAGENT_RESPONSE_ENTRY` journal facts; see the
 [background lane lifecycle](../../../docs/orchestration-lifecycle.md#background-subagent-lanes).
+
+The built-in cron extension emits `STEP_CRON_JOBS_CHANNEL` (`step:cron-jobs`,
+exported from `@step-harness/coding-agent`) with `{ jobs: number }`, the jobs its
+scheduler holds, whenever that count changes (including back to 0 when the last
+one fires, is deleted, or the session shuts down). Jobs fire only while their
+session runs, so a host that closes idle sessions keeps one with jobs open.
 
 ### pi.registerProvider(name, config)
 
@@ -2181,14 +2236,14 @@ See [examples/extensions/tool-override.ts](../examples/extensions/tool-override.
 **Your implementation must match the exact result shape**, including the `details` type. The UI and session logic depend on these shapes for rendering and state tracking.
 
 Built-in tool implementations:
-- [read.ts](https://github.com/stepfun-ai/step-harness/blob/main/packages/coding-agent/src/core/tools/read.ts) - `ReadToolDetails`
-- [bash.ts](https://github.com/stepfun-ai/step-harness/blob/main/packages/coding-agent/src/core/tools/bash.ts) - `BashToolDetails`
-- [powershell.ts](https://github.com/stepfun-ai/step-harness/blob/main/packages/coding-agent/src/core/tools/powershell.ts) - `PowerShellToolDetails`
-- [edit.ts](https://github.com/stepfun-ai/step-harness/blob/main/packages/coding-agent/src/core/tools/edit.ts)
-- [write.ts](https://github.com/stepfun-ai/step-harness/blob/main/packages/coding-agent/src/core/tools/write.ts)
-- [grep.ts](https://github.com/stepfun-ai/step-harness/blob/main/packages/coding-agent/src/core/tools/grep.ts) - `GrepToolDetails`
-- [find.ts](https://github.com/stepfun-ai/step-harness/blob/main/packages/coding-agent/src/core/tools/find.ts) - `FindToolDetails`
-- [ls.ts](https://github.com/stepfun-ai/step-harness/blob/main/packages/coding-agent/src/core/tools/ls.ts) - `LsToolDetails`
+- [read.ts](https://github.com/stepfun-ai/Step-Code/blob/main/packages/coding-agent/src/core/tools/read.ts) - `ReadToolDetails`
+- [bash.ts](https://github.com/stepfun-ai/Step-Code/blob/main/packages/coding-agent/src/core/tools/bash.ts) - `BashToolDetails`
+- [powershell.ts](https://github.com/stepfun-ai/Step-Code/blob/main/packages/coding-agent/src/core/tools/powershell.ts) - `PowerShellToolDetails`
+- [edit.ts](https://github.com/stepfun-ai/Step-Code/blob/main/packages/coding-agent/src/core/tools/edit.ts)
+- [write.ts](https://github.com/stepfun-ai/Step-Code/blob/main/packages/coding-agent/src/core/tools/write.ts)
+- [grep.ts](https://github.com/stepfun-ai/Step-Code/blob/main/packages/coding-agent/src/core/tools/grep.ts) - `GrepToolDetails`
+- [find.ts](https://github.com/stepfun-ai/Step-Code/blob/main/packages/coding-agent/src/core/tools/find.ts) - `FindToolDetails`
+- [ls.ts](https://github.com/stepfun-ai/Step-Code/blob/main/packages/coding-agent/src/core/tools/ls.ts) - `LsToolDetails`
 
 ### Remote Execution
 
@@ -2325,7 +2380,7 @@ export default function (pi: ExtensionAPI) {
 
 ### Custom Rendering
 
-Tools can provide `renderCall` and `renderResult` for custom TUI display. See [tui.md](tui.md) for the full component API and [tool-execution.ts](https://github.com/stepfun-ai/step-harness/blob/main/packages/coding-agent/src/modes/interactive/components/tool-execution.ts) for how tool rows are composed.
+Tools can provide `renderCall` and `renderResult` for custom TUI display. See [tui.md](tui.md) for the full component API and [tool-execution.ts](https://github.com/stepfun-ai/Step-Code/blob/main/packages/coding-agent/src/modes/interactive/components/tool-execution.ts) for how tool rows are composed.
 
 By default, tool output is wrapped in a `Box` that handles padding and background. A defined `renderCall` or `renderResult` must return a `Component`. If a slot renderer is not defined, `tool-execution.ts` uses fallback rendering for that slot.
 
@@ -2449,6 +2504,8 @@ If a slot renderer is not defined or throws:
 - `renderResult`: Shows raw text from `content`
 
 ### Dynamic Tool Loading
+
+Step also has a built-in tool search mode (`toolSearchMode` / `--toolsearch-mode`), independent of this extension API: a tool definition marked `shouldDefer: true` stays registered but leaves the provider's resident tool list; `alwaysLoad: true` keeps it resident; and `searchHint` adds keywords to its search rank. The session exposes `LocalToolSearch` + `DeferredToolCall` (or native `ToolSearch`) and resolves a deferred call into the real target before hooks, validation and execution run. Extension tools can opt into that catalog by setting those fields instead of managing `pi.setActiveTools()` themselves.
 
 Extensions can register many tools while keeping only a small initial set active. A tool can then add more tools with `pi.setActiveTools()` during execution. Step detects purely additive changes, records the newly available tool names on that tool result, and applies the updated active set before the next model request.
 

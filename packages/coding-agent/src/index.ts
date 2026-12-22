@@ -12,7 +12,14 @@ export {
 // The user-facing wording for an empty turn, and its reason type. A host that
 // renders a run needs both; re-exporting keeps it from depending on the provider
 // package directly.
-export { INCOMPLETE_TURN_MESSAGES, type IncompleteTurnReason } from "@step-harness/providers";
+export {
+	clampThinkingLevel,
+	getSupportedThinkingLevels,
+	INCOMPLETE_TURN_MESSAGES,
+	type IncompleteTurnReason,
+	isAnthropicAdaptiveThinkingModel,
+	normalizeModelInput,
+} from "@step-harness/providers";
 export { type Args, type Mode, parseArgs } from "./cli/args.ts";
 // -----------------------------------------------------------------------------
 // S4-0 barrel widening: symbols consumed by the interactive UI that moved to the
@@ -48,18 +55,42 @@ export {
 	type AgentSessionConfig,
 	type AgentSessionEvent,
 	type AgentSessionEventListener,
+	type GuardStopReason,
+	MAX_SKILL_COMMANDS,
 	type MessageSkillInvocations,
 	type ModelCycleResult,
 	messageSkillInvocations,
 	type ParsedSkillBlock,
 	type PromptOptions,
+	type PromptUndoBlocked,
+	PromptUndoError,
+	type PromptUndoErrorCode,
+	type PromptUndoFile,
+	type PromptUndoPreview,
+	type PromptUndoResult,
+	type PromptUndoScope,
 	parseSkillBlock,
 	type SessionStats,
 	type SkillInstructionView,
 	type SubmitOptions,
 } from "./core/agent-session.ts";
+export type { SessionShutdownReason } from "./core/agent-session-runtime.ts";
 export { SessionImportFileNotFoundError } from "./core/agent-session-runtime.ts";
-export { readStoredCredential } from "./core/auth-storage.ts";
+export {
+	type AttachedImageContent,
+	ImageAttachmentStore,
+	imageAttachmentPath,
+	imageAttachmentStore,
+	imageAttachmentStoreForAgentDir,
+	imageData,
+	imageDataSync,
+	isAttachedImage,
+	isInlineImage,
+	newImageOccurrence,
+	readImageAttachment,
+	readImageAttachmentSync,
+} from "./core/attachments/image-store.ts";
+export { AuthStorage, readStoredCredential } from "./core/auth-storage.ts";
 export {
 	CACHE_TTL_MS,
 	type CacheMiss,
@@ -80,20 +111,19 @@ export {
 	type BranchSummaryResult,
 	type CollectEntriesResult,
 	type CompactionResult,
-	type CutPointResult,
 	calculateContextTokens,
 	collectEntriesForBranchSummary,
 	compact,
 	DEFAULT_COMPACTION_SETTINGS,
 	estimateTokens,
 	type FileOperations,
-	findCutPoint,
-	findTurnStartIndex,
 	type GenerateBranchSummaryOptions,
 	generateBranchSummary,
 	generateSummary,
 	generateSummaryWithUsage,
 	getLastAssistantUsage,
+	MAX_COMPACTION_TRIGGER_RATIO,
+	MIN_COMPACTION_TRIGGER_RATIO,
 	prepareBranchEntries,
 	serializeConversation,
 	shouldCompact,
@@ -110,6 +140,12 @@ export {
 	type ToolExecutionOutcome,
 	type ToolExecutionStartData,
 } from "./core/execution-trace.ts";
+export {
+	type ExportOptions,
+	exportSessionToHtml,
+	renderSessionToHtml,
+	type ToolHtmlRenderer,
+} from "./core/export-html/index.ts";
 // Extension system
 export type {
 	AgentEndEvent,
@@ -160,6 +196,7 @@ export type {
 	InputEvent,
 	InputEventResult,
 	InputSource,
+	IsTaskStoppedHandler,
 	LoadExtensionsResult,
 	LsToolCallEvent,
 	MarkdownTransformContext,
@@ -181,6 +218,7 @@ export type {
 	RegisteredCommand,
 	RegisteredTool,
 	ResolvedCommand,
+	ResumeTaskHandler,
 	SessionBeforeCompactEvent,
 	SessionBeforeForkEvent,
 	SessionBeforeSwitchEvent,
@@ -190,9 +228,13 @@ export type {
 	SessionShutdownEvent,
 	SessionStartEvent,
 	SessionTreeEvent,
+	// Side answers (`/btw`) with a host surface of their own
+	SideAnswer,
 	SlashCommandInfo,
 	SlashCommandSource,
 	SourceInfo,
+	StopTaskHandler,
+	TaskStopEvent,
 	TerminalInputHandler,
 	ToolCallEvent,
 	ToolCallEventResult,
@@ -278,19 +320,26 @@ export {
 } from "./core/model-fetch.ts";
 export { ModelRegistry } from "./core/model-registry.ts";
 export {
+	createModelRequestTraceCapture,
 	type ModelRequestCompleted,
 	type ModelRequestObserver,
 	type ModelRequestOutcome,
+	type ModelRequestResponse,
 	type ModelRequestStarted,
+	type ModelRequestTrace,
+	type ModelRequestTraceCapture,
 	type ModelRequestUsage,
 	type ObserveModelRequestFailureOptions,
 	type ObserveModelRequestStreamOptions,
 	observeModelRequestFailure,
 	observeModelRequestStream,
+	readResponseTraceId,
 } from "./core/model-request-observer.ts";
 export {
 	defaultModelPerProvider,
 	findExactModelReferenceMatch,
+	findInitialModel,
+	type InitialModelResult,
 	type ModelScopeDiagnostic,
 	type ResolveCliModelResult,
 	type ResolveModelScopeResult,
@@ -306,6 +355,7 @@ export {
 	ModelRuntime,
 	type ModelRuntimeAuthOverrides,
 } from "./core/model-runtime.ts";
+// Models
 export { restoreStdout } from "./core/output-guard.ts";
 export type {
 	PackageManager,
@@ -332,6 +382,11 @@ export {
 	subscribeToProcessRegistry,
 } from "./core/process-registry.ts";
 export type { AppMode } from "./core/project-trust.ts";
+/** How `AgentSession.prompt` turns `/<template> args` into a prompt; hosts use it to recognise what was sent. */
+export { expandPromptTemplate } from "./core/prompt-templates.ts";
+// Read-only view of the request timing the session recorded for a reply. The record
+// is attached to the same assistant message before its terminal event is forwarded.
+export { readRequestUsage } from "./core/request-provenance.ts";
 export type {
 	ResourceCollision,
 	ResourceDiagnostic,
@@ -377,7 +432,16 @@ export {
 	type SessionEventDurability,
 	sessionEventDurability,
 } from "./core/session-event-durability.ts";
-export { exportSessionToJsonl } from "./core/session-export.ts";
+export {
+	exportSessionToJsonl,
+	findSessionFileForExport,
+	readSessionExportSnapshot,
+	SESSION_EXPORT_LIMITS,
+	SessionExportInvalidError,
+	type SessionExportSnapshot,
+	SessionExportTooLargeError,
+	serializeSessionToJsonl,
+} from "./core/session-export.ts";
 export * from "./core/session-index/index.ts";
 export type {
 	SessionFilePersistedEvent,
@@ -398,12 +462,17 @@ export {
 	migrateSessionEntries,
 	type NewSessionOptions,
 	parseSessionEntries,
+	type ReadSessionSnapshot,
+	readSessionBranch,
+	readSessionSnapshot,
 	type SessionContext,
 	type SessionEntry,
 	type SessionEntryBase,
+	SessionFileTooLargeError,
 	type SessionHeader,
 	type SessionInfo,
 	type SessionInfoEntry,
+	type SessionListInfo,
 	SessionManager,
 	type SessionMessageEntry,
 	type SessionTreeNode,
@@ -425,6 +494,7 @@ export {
 	SettingsManager,
 	type SettingsManagerCreateOptions,
 	type TuiMode,
+	type TurnCompleteNotificationMode,
 } from "./core/settings-manager.ts";
 // Skills
 export {
@@ -450,9 +520,22 @@ export {
 	type ThinkingTimings,
 } from "./core/thinking-timing.ts";
 export {
+	DEFERRED_TOOL_CALL_NAME,
+	isToolSearchName,
+	LOCAL_TOOL_SEARCH_NAME,
+	TOOL_SEARCH_ANNOUNCEMENT_TYPE,
+	TOOL_SEARCH_NAME,
+	type ToolSearchMode,
+	toolSearchNameForMode,
+} from "./core/tool-search/contracts.ts";
+export { writeFileAtomic } from "./core/tools/atomic-write.ts";
+export {
+	detectLineEnding,
 	type EditDiffResult,
 	generateDiffString,
 	generateUnifiedPatch,
+	normalizeToLF,
+	restoreLineEndings,
 } from "./core/tools/edit-diff.ts";
 // Tools
 export {
@@ -519,11 +602,14 @@ export {
 	truncateLine,
 	truncateTail,
 	type WriteOperations,
+	type WriteToolDetails,
 	type WriteToolInput,
 	type WriteToolOptions,
 	withFileMutationQueue,
 } from "./core/tools/index.ts";
+export { resolveToCwd } from "./core/tools/path-utils.ts";
 export { getTextOutput, renderToolPath, replaceTabs } from "./core/tools/render-utils.ts";
+export { removeSessionToolArtifacts } from "./core/tools/spool-files.ts";
 export {
 	getProjectTrustOptions,
 	hasTrustRequiringProjectResources,
@@ -534,9 +620,34 @@ export {
 	type ProjectTrustUpdate,
 } from "./core/trust-manager.ts";
 export {
+	applyPatch,
+	applyPatchChanges,
+	type Hunk,
+	type OpaqueWrite,
+	opaqueWrites,
+	type PatchFileChange,
+	parseHunks,
+	planTurnRevert,
+	type ReadText,
+	type RevertFile,
+	readTextFile,
+	reversePatch,
+	revertedText,
+	revertTurnChanges,
+	type SkippedChange,
+	type TurnChange,
+	type TurnChangeSet,
+	type TurnRevertCode,
+	TurnRevertError,
+	turnChanges,
+	turnFileKey,
+	writeRevertedFiles,
+} from "./core/turn-changes.ts";
+export {
 	addUsageToTotals,
 	collectSessionUsage,
 	createUsageTotals,
+	entryUsage,
 	getUsageCostBreakdown,
 } from "./core/usage-totals.ts";
 export { CronExecutionScope, renderCronExecution } from "./features/cron-execution.ts";
@@ -556,20 +667,42 @@ export {
 	type CronDelivery,
 	CronFileStore,
 	type CronFileStoreOptions,
+	type CronFiredEvent,
 	type CronJob,
 	type CronJobStatus,
 	type CronRunStatus,
 	type CronRuntimeLike,
 	type CronStatusReason,
+	type CronTaskChange,
+	type CronTaskChangedEvent,
 	type CronUpdatePatch,
 	createStepCronExtension,
 	SimpleCronExpression,
+	STEP_CRON_FIRED_CHANNEL,
+	STEP_CRON_JOBS_CHANNEL,
+	STEP_CRON_TASK_CHANGED_CHANNEL,
 	type StepCronExtensionOptions,
 	StepCronRuntime,
 	type StepCronRuntimeOptions,
 	stepCronExtensionInline,
 } from "./features/step-cron.ts";
-export { createStepProviderConfig, isStepProvider, STEP_PROVIDER_ID } from "./features/step-provider/index.ts";
+// Plan mode and the Ultracode/Ultraloop opt-in are product capabilities the Web
+// host has to install alongside the others, so they need the same public entry.
+export {
+	createStepPlanExtension,
+	getStepPlanState,
+	type StepPlanState,
+	stepPlanExtension,
+} from "./features/step-plan.ts";
+export {
+	createStepProviderConfig,
+	isStepProvider,
+	isStepProviderId,
+	loadStepCatalog,
+	STEP_API_PROVIDER_ID,
+	STEP_PROVIDER_ID,
+	type StepModelConfig,
+} from "./features/step-provider/index.ts";
 export {
 	createStepRuntimeContextExtension,
 	type StepRuntimeContextExtensionOptions,
@@ -580,8 +713,12 @@ export {
 	createStepGoalExtension,
 	createStepScheduleExtension,
 	GetGoalParams,
+	type GoalChangeSource,
 	type GoalContinuation,
+	type GoalLifecycleChange,
+	getStepGoal,
 	getStepGoalStatus,
+	STEP_GOAL_LIFECYCLE_CHANNEL,
 	type StepGoalClearSnapshot,
 	type StepGoalExtensionOptions,
 	type StepGoalRecord,
@@ -595,18 +732,44 @@ export {
 	UpdateGoalParams,
 } from "./features/step-schedule.ts";
 export {
+	builtinStepAgents,
+	discoverStepAgents,
+	formatBuiltinAgentGuidance,
+	formatStepAgentCatalog,
+	resolveStepAgent,
+	type StepAgentConfig,
+	type StepAgentDiscoveryOptions,
+	type StepAgentDiscoveryResult,
+	type StepAgentFileFields,
+	type StepAgentScope,
+	type StepAgentSource,
+	serializeStepAgentMarkdown,
+} from "./features/step-subagent-agents.ts";
+export {
+	readStepSubagentState,
+	STEP_SUBAGENT_STATE_FILE,
+	type StepSubagentState,
+	setStepSubagentEnabled,
+	stepSubagentStateId,
+} from "./features/step-subagent-state.ts";
+export {
 	type CompletedSubagentResponse,
+	readLaneControl,
 	readSubagentLaneSnapshot,
 	SUBAGENT_LANE_CHANNEL,
+	SUBAGENT_LANE_CONTROL_CHANNEL,
 	SUBAGENT_RESPONSE_ENTRY,
+	type SubagentLaneControl,
 	type SubagentLaneSnapshot,
 } from "./features/subagent/lane-events.ts";
 // Optional Step Workflow capability. The extension remains feature-gated at
 // registration time, while the pure runtime contracts are useful to embedders
 // and tests.
 export * from "./features/workflow/index.ts";
+export { createUltraloopOptInExtension } from "./features/workflow/ultraloop-opt-in.ts";
 // Main entry point
 export {
+	type AcpModeFactoryOptions,
 	type MainOptions,
 	type MainPreparation,
 	main,
@@ -627,6 +790,8 @@ export {
 	type RpcExtensionUIResponse,
 	type RpcResponse,
 	type RpcSessionState,
+	type RunAcpModeOptions,
+	runAcpMode,
 	runPrintMode,
 	runRpcMode,
 } from "./modes/index.ts";
@@ -660,12 +825,15 @@ export {
 	SessionSearchRequestError,
 	type SessionSearchService,
 } from "./server/session-search-service.ts";
+export { applyPatchHunks, parsePatch, patchHeaderPaths, patchTargetPaths } from "./step/apply-patch.ts";
 export {
 	getLegacyStepAuthPath,
 	getStepAuthPath,
 	logoutStepCredentials,
 	migrateLegacyStepCredential,
 } from "./step/auth.ts";
+export { readStepBuildIdentity, type StepBuildIdentity } from "./step/build-identity.ts";
+export { resolveStepBusinessUrl, STEP_BUSINESS_ENVIRONMENTS } from "./step/business-environments.ts";
 export {
 	resolveStepClientIdentity,
 	resolveStepClientName,
@@ -687,6 +855,7 @@ export {
 	resolveStepConfigPath,
 	STEP_CONFIG_FILE_NAME,
 	type StepConfigDocument,
+	StepConfigTomlError,
 	type StepGlobalDefaults,
 	type StepMcpServerConfig,
 	updateGlobalMcpConfig,
@@ -718,8 +887,29 @@ export {
 	STEPCODE_CONFIG_DIR,
 	type StepEnvironmentOptions,
 } from "./step/environment.ts";
-export { runFeedbackCommand } from "./step/feedback/command.ts";
+export { describeFeedbackBundle, type FeedbackBundleResult } from "./step/feedback/bundle.ts";
+export {
+	type FeedbackSubmitInput,
+	type FeedbackSubmitResult,
+	formatFeedbackBundleFailureDetails,
+	formatFeedbackBundleSkipMessage,
+	formatFeedbackPendingDetails,
+	formatFeedbackSubmittedMessage,
+	runFeedbackCommand,
+	submitFeedback,
+} from "./step/feedback/command.ts";
 export { readFeedbackUsername } from "./step/feedback/context.ts";
+export type { FeedbackDiagnosticsSelection } from "./step/feedback/diagnostics.ts";
+export { resolveFeedbackEndpoint } from "./step/feedback/endpoints.ts";
+export { type FeedbackEvidence, prepareFeedbackEvidence } from "./step/feedback/evidence.ts";
+export type {
+	FeedbackRequestProvenance,
+	FeedbackRuntimeFacts,
+	FeedbackSessionSummary,
+} from "./step/feedback/session-summary.ts";
+export { resolveFeedbackSettings } from "./step/feedback/settings.ts";
+export { FEEDBACK_CATEGORIES, type FeedbackCategory } from "./step/feedback/types.ts";
+export { normalizeFeedbackCategory } from "./step/feedback/validate.ts";
 export { STEP_INIT_PROMPT } from "./step/init-prompt.ts";
 export { prepareStepInstallation } from "./step/installation.ts";
 export { maybeUpdateStep, runStepUpdateCommand } from "./step/local-update.ts";
@@ -739,6 +929,7 @@ export {
 	clearStepLoginState,
 	getStepLoginStatePath,
 	getStepLoginToken,
+	hasLiveStepLoginSession,
 	readStepLoginState,
 	type StepLoginState,
 	type StepLoginTokenOptions,
@@ -747,27 +938,56 @@ export {
 } from "./step/login-state.ts";
 export {
 	getStepLoginStatus,
+	type StepApiKeyValidation,
 	type StepCredentialValidity,
 	type StepLoginMethod,
+	type StepLoginSessionStatus,
 	type StepLoginStatus,
+	validateStepApiKey,
 } from "./step/login-status.ts";
-export { ambiguousPluginServerNames, resolveStepMcpServer } from "./step/mcp.ts";
+export {
+	ambiguousPluginServerNames,
+	callStepMcpServerTool,
+	closeStepMcpPool,
+	configureStepMcpPool,
+	createStepMcpHostWarmup,
+	getStepMcpPoolSnapshot,
+	getStepMcpStatuses,
+	listStepPluginMcpServers,
+	resolveStepMcpServer,
+	type StepMcpHostWarmup,
+	type StepMcpPoolPolicy,
+	StepMcpServerUnavailableError,
+	type StepMcpStatus,
+	type StepMcpToolCallResult,
+	type StepPluginMcpServerEntry,
+	verifyStepMcpServer,
+} from "./step/mcp.ts";
 export { describeStepMcpImportOutcome, runStepMcpImportPrompt } from "./step/mcp-import-prompt.ts";
-export { hasStoredMcpOAuthCredential, loginMcpServer, logoutMcpServer } from "./step/mcp-oauth.ts";
+export {
+	getMcpOAuthSupport,
+	hasStoredMcpOAuthCredential,
+	loginMcpServer,
+	logoutMcpServer,
+	type McpOAuthInteraction,
+	mcpOAuthCredentialRevision,
+} from "./step/mcp-oauth.ts";
 export {
 	createStepModelQueueFactory,
 	type StepLimitScope,
 	type StepQueueClosedReason,
 	stepModelQueueStatusText,
 } from "./step/model-queue.ts";
-export { resolveStepLoginProfiles } from "./step/onboarding.ts";
+export { resolveStepLoginProfiles, type StepLoginProfile, type StepLoginProfileId } from "./step/onboarding.ts";
 export {
 	AUTO_RESUME_PROMPT,
 	decideStepToolCall,
+	FULL_ACCESS_RISK_OPTIONS,
 	getStepPermissionPreset,
 	isDangerousCommand,
 	normalizeAutoResume,
 	normalizeStepPermissionMode,
+	OUTSIDE_WORKSPACE_REASON_PREFIX,
 	publishStepPermissionStatus,
 	resolveInitialStepPermissionPreset,
 	resolveInitialStepPermissionState,
@@ -783,8 +1003,32 @@ export {
 	type StepPermissionState,
 	type StepToolDecision,
 	type StepToolPermissionMode,
+	type StepWorkspaceBoundaryContext,
 	stepPermissionStateForPreset,
 } from "./step/permissions.ts";
+export { MAX_PLUGIN_ARCHIVE_BYTES, type PluginFile, PluginInstallError, readPluginZip } from "./step/plugin-archive.ts";
+export {
+	addMarketplaceSource,
+	defaultMarketplaceRoots,
+	defaultStepMarketplacesDir,
+	defaultStepPluginsDir,
+	discoverStepPluginResourcePaths,
+	ensureBuiltinMarketplace,
+	filterEnabledStepPluginResources,
+	type InstalledStepPlugin,
+	installMarketplacePlugin,
+	listInstalledStepPlugins,
+	listMarketplacePlugins,
+	listMarketplaceSources,
+	type MarketplaceOperationResult,
+	type MarketplacePluginEntry,
+	type MarketplaceSource,
+	refreshInstalledBuiltinPlugins,
+	removeMarketplaceSource,
+	uninstallPlugin,
+	updateMarketplaceSource,
+} from "./step/plugins.ts";
+export { removePath } from "./step/resource-install.ts";
 export {
 	type CreateStepAgentSessionOptions,
 	type CreateStepAgentSessionServicesOptions,
@@ -792,8 +1036,10 @@ export {
 	createStepAgentSessionServices,
 	type StepAgentSessionServices,
 } from "./step/sdk.ts";
+export { type StepRouteMode, type StepRouteRegion, stepSearchWebUrl } from "./step/search-web-tool.ts";
 export {
 	continueStepSession,
+	createStepSessionListCache,
 	createStepSessionManager,
 	createStepSessionManagerFactory,
 	forkStepSession,
@@ -802,7 +1048,10 @@ export {
 	listAllStepSessions,
 	listStepSessions,
 	openStepSession,
+	readSessionIndexListSeed,
 	type StepOpenSessionOptions,
+	type StepSessionListCache,
+	type StepSessionListSeed,
 	StepSessionManager,
 	type StepSessionManagerFacade,
 	type StepSessionManagerOptions,
@@ -814,6 +1063,8 @@ export {
 export {
 	createStepSettingsManager,
 	decorateStepSettingsManager,
+	normalizeStepToolSearchMode,
+	STEP_TOOL_SEARCH_MODES,
 	type StepSettings,
 	type StepSettingsDecoratorOptions,
 	type StepSettingsManager,
@@ -872,10 +1123,29 @@ export {
 	loadStepCodeConfig,
 	type StepCodeConfig,
 } from "./step/stepcode-config.ts";
-export { buildStepSystemPromptAppendix } from "./step/system-prompt.ts";
+export {
+	childRouteEnv,
+	readSubagentRoute,
+	type StepChildRoute,
+	type StepChildRouteChoice,
+	SUBAGENT_NO_STEP_ROUTE_ENV,
+	SUBAGENT_SEARCH_URL_ENV,
+	SUBAGENT_STEP_API_KEY_ENV,
+	SUBAGENT_STEP_API_URL_ENV,
+} from "./step/subagent-route.ts";
+export {
+	buildStepSystemPromptAppendix,
+	STEP_APP_SYSTEM_PROMPT_PRODUCT,
+} from "./step/system-prompt.ts";
 export {
 	classifyStepEndpoint,
+	createStepLifecycleTelemetry,
+	createStepModelRequestObserver,
+	type StepLifecycleTelemetry,
+	type StepLifecycleTelemetryHandlers,
+	type StepLifecycleTelemetryOptions,
 	type StepModelRequestEventName,
+	type StepModelRequestObserverOptions,
 	type StepPermissionApprovalTelemetry,
 	type StepPermissionDecisionTelemetry,
 	type StepTelemetryContextPatch,
@@ -898,8 +1168,27 @@ export {
 	type StepTelemetryEventPayloads,
 	type StepTelemetryKnownEventName,
 } from "./step/telemetry-events.ts";
+export {
+	createStepSystemMetricsCollector,
+	createStepTelemetryRuntime,
+	installStepTelemetryCrashHandlers,
+	readTelemetryEndpoint,
+	redactTelemetryString,
+	resolveStepTelemetrySettings,
+	type StepResolvedTelemetrySettings,
+	type StepSystemMetricsCollector,
+	type StepSystemMetricsCollectorOptions,
+	type StepTelemetryContext,
+	type StepTelemetryCrashHandlers,
+	type StepTelemetryDisabledReason,
+	type StepTelemetryRecord,
+	type StepTelemetryRuntime,
+	type StepTelemetryRuntimeOptions,
+	trackStepTelemetryCrash,
+	trackStepTelemetryError,
+} from "./step/telemetry-runtime.ts";
 export { buildStepThemeOptions, runStepThemePrompt, type StepThemeOption } from "./step/theme-prompt.ts";
-export { createStepToolProfile } from "./step/tool-profile.ts";
+export { createStepToolProfile, type StepToolName, stepToolNames } from "./step/tool-profile.ts";
 export { resolveStepTraceHeaderBaseUrls } from "./step/trace-headers.ts";
 export { decodePlanUsage, PlanUsageController, resolvePlanUsageAccount } from "./step/usage/account.ts";
 export { overviewDates, scanUsageOverview } from "./step/usage/activity.ts";
@@ -911,6 +1200,20 @@ export type {
 	UsagePresentation,
 	UsageStatus,
 } from "./step/usage/types.ts";
+export {
+	classifyStepUsageEndpoint,
+	createStepUsageObservabilityProvider,
+	processStartAt,
+	readInternalProviderHosts,
+	resolveStepUsageClient,
+	STEP_USAGE_TELEMETRY_EVENTS,
+	type StepUsageClient,
+	type StepUsageEndpointClassification,
+	type StepUsageObservabilityOptions,
+	type StepUsageObservabilityProvider,
+	type StepUsageUserType,
+	stepUsageLocalDay,
+} from "./step/usage-telemetry.ts";
 export {
 	resolveStepCodeVersion,
 	STEPCODE_BUILD_VERSION_ENV,
@@ -940,7 +1243,9 @@ export {
 	initTheme,
 	loadThemeFromPath,
 	onThemeChange,
+	PlainTheme,
 	parseAutoThemeSetting,
+	plainTheme,
 	resolveThemeSetting,
 	setRegisteredThemes,
 	setTheme,
@@ -966,8 +1271,10 @@ export {
 	readClipboardImagePath,
 	wslPathToPosix,
 } from "./utils/clipboard-image.ts";
+// Shell utilities
 export { parseFrontmatter, stripFrontmatter } from "./utils/frontmatter.ts";
 export { parseGitUrl } from "./utils/git.ts";
+export { gitRunEnv } from "./utils/git-env.ts";
 export { convertToPng } from "./utils/image-convert.ts";
 export { imageFileToContent } from "./utils/image-process.ts";
 export {
@@ -977,9 +1284,13 @@ export {
 } from "./utils/image-resize.ts";
 export { detectSupportedImageMimeTypeFromFile } from "./utils/mime.ts";
 export { openBrowser } from "./utils/open-browser.ts";
-export { armParentDeathGuard, type ParentDeathGuard } from "./utils/parent-death-guard.ts";
+export {
+	armParentDeathGuard,
+	type ParentDeathGuard,
+	type ParentDeathGuardShutdown,
+	shutdownParentDeathGuard,
+} from "./utils/parent-death-guard.ts";
 export { canonicalizePath, getCwdRelativePath, isLocalPath, resolvePath } from "./utils/paths.ts";
-// Shell utilities
 export { getPowerShellConfig, getShellConfig, killTrackedDetachedChildren } from "./utils/shell.ts";
 export { loadAllHighlightLanguages } from "./utils/syntax-highlight.ts";
 export { stripBom } from "./utils/text.ts";

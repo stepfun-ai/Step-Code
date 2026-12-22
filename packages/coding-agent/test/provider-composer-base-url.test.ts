@@ -1,6 +1,8 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { AssistantMessage, AssistantMessageEvent, Context, ImageContent } from "@step-harness/providers";
+import { EventStream, fauxAssistantMessage, setImageAttachmentResolver } from "@step-harness/providers";
 import { afterAll, describe, expect, it } from "vitest";
 import { ModelConfig } from "../src/core/model-config.ts";
 import { composeModelProvider } from "../src/core/provider-composer.ts";
@@ -54,5 +56,56 @@ describe("composeModelProvider base URL normalization", () => {
 		});
 		const models = composeModelProvider("proxy", undefined, config, undefined).getModels();
 		expect(models.map((model) => model.baseUrl)).toEqual(["https://other.example.com"]);
+	});
+
+	it("keeps byte resolution for custom streams even when the model is text-only", async () => {
+		const config = await loadConfig({
+			proxy: {
+				api: "openai-completions",
+				baseUrl: "https://proxy.example.com/v1",
+				apiKey: "test-key",
+				models: [{ id: "text-model", input: ["text"] }],
+			},
+		});
+		let seen: Context | undefined;
+		const provider = composeModelProvider("proxy", undefined, config, {
+			api: "openai-completions",
+			streamSimple: (_model, context) => {
+				seen = context;
+				const stream = new EventStream<AssistantMessageEvent, AssistantMessage>(
+					(event) => event.type === "done" || event.type === "error",
+					(event) => {
+						if (event.type === "done") return event.message;
+						if (event.type === "error") return event.error;
+						throw new Error("unexpected non-terminal event");
+					},
+				);
+				const message = fauxAssistantMessage("ok");
+				queueMicrotask(() => {
+					stream.push({ type: "done", reason: "stop", message });
+					stream.end(message);
+				});
+				return stream;
+			},
+		});
+		const attached: ImageContent = {
+			type: "image",
+			mimeType: "image/png",
+			attachment: { id: "sha256:aa", bytes: 3, occurrence: "one" },
+		};
+		const restore = setImageAttachmentResolver(() => "Ynl0ZXM=");
+		try {
+			await provider
+				.streamSimple(
+					provider.getModels()[0]!,
+					{ messages: [{ role: "user", content: [attached], timestamp: 1 }] },
+					{ apiKey: "test-key" },
+				)
+				.result();
+			const sent = seen?.messages[0]?.content;
+			expect(Array.isArray(sent) && sent[0]?.type === "image" && sent[0].data).toBe("Ynl0ZXM=");
+		} finally {
+			restore();
+		}
 	});
 });

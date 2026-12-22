@@ -202,6 +202,11 @@ function stepSideRequestOptions(signal: AbortSignal): { headers: Record<string, 
  * credentials, no agent and no session, so there is nothing to append and
  * nothing to rewind. A main turn in flight is untouched, because this never
  * enters the agent loop at all.
+ *
+ * Presentation is the only host difference: a terminal host answers in place in
+ * a panel that can be re-read and cleared, every other host gets the answer as
+ * a notice. Both keep the same guarantee — the answer never joins the
+ * transcript the model sees.
  */
 async function handleStepBtwCommand(args: string, ctx: ExtensionCommandContext): Promise<void> {
 	const question = args.trim();
@@ -209,7 +214,7 @@ async function handleStepBtwCommand(args: string, ctx: ExtensionCommandContext):
 		ctx.ui.notify("Usage: /btw <question>", "warning");
 		return;
 	}
-	if (!ctx.hasUI || ctx.mode !== "tui") {
+	if (!ctx.hasUI) {
 		ctx.ui.notify("/btw requires an interactive UI.", "warning");
 		return;
 	}
@@ -219,8 +224,6 @@ async function handleStepBtwCommand(args: string, ctx: ExtensionCommandContext):
 		return;
 	}
 
-	// Aborted when the panel closes, so esc does not leave a request in flight.
-	const controller = new AbortController();
 	const context = {
 		systemPrompt: ctx.getSystemPrompt(),
 		messages: [
@@ -233,6 +236,50 @@ async function handleStepBtwCommand(args: string, ctx: ExtensionCommandContext):
 			},
 		],
 	};
+
+	if (ctx.mode !== "tui") {
+		// A non-terminal host has no panel to close, so the request runs to
+		// completion; cancelling the turn (Esc) aborts it, and it must not
+		// outlive the command either, so the signal is combined with one the
+		// handler owns.
+		const controller = new AbortController();
+		const signal = ctx.signal ? AbortSignal.any([ctx.signal, controller.signal]) : controller.signal;
+		// A host with a surface of its own (a rail tab) gets the answer there; a
+		// text-only host gets it as a notice. Either way it stays out of the
+		// conversation the model sees.
+		const present = (text: string, unavailable = false): void => {
+			if (ctx.ui.sideAnswer) {
+				ctx.ui.sideAnswer({
+					question,
+					text,
+					model: `${model.provider}/${model.id}`,
+					...(unavailable ? { unavailable: true } : {}),
+				});
+				return;
+			}
+			ctx.ui.notify(text, unavailable ? "warning" : "info", { markdown: !unavailable });
+		};
+		try {
+			if (signal.aborted) {
+				present(BTW_CANCELLED, true);
+				return;
+			}
+			const message = await ctx.modelRegistry.complete(model, context, { signal, maxTokens: 2048 });
+			btwHistory.append(question, message);
+			present(assistantText(message) || BTW_NO_ANSWER, !assistantText(message));
+		} catch (error) {
+			// A cancelled request is not a failure. Anything else — a missing key,
+			// a provider refusal — is worth showing instead of a generic line.
+			const cancelled = signal.aborted;
+			present(cancelled ? BTW_CANCELLED : (error instanceof Error && error.message) || BTW_NO_ANSWER, true);
+		} finally {
+			controller.abort();
+		}
+		return;
+	}
+
+	// Aborted when the panel closes, so esc does not leave a request in flight.
+	const controller = new AbortController();
 
 	let panel: BtwPanel | undefined;
 	const answer = ctx.modelRegistry
@@ -321,7 +368,8 @@ export function recordStepSlashCommand(
 	const token = commandLine.trim().split(/\s+/u)[0] ?? "";
 	const command = token.startsWith("/") ? token : `/${token}`;
 	trackStepTelemetry(telemetry, "slash_command_used", {
-		command: command.slice(0, 128),
+		// An unrecognized token is user text (`/Users/me/notes.md …`), not a command name.
+		command: recognized ? command.slice(0, 128) : "unrecognized",
 		recognized,
 	});
 }

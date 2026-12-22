@@ -9,7 +9,6 @@ import {
 	compact,
 	DEFAULT_COMPACTION_SETTINGS,
 	estimateContextTokens,
-	findCutPoint,
 	getLastAssistantUsage,
 	getSummarizationFailure,
 	prepareCompaction,
@@ -18,7 +17,6 @@ import {
 import {
 	buildSessionContext,
 	type CompactionEntry,
-	type CustomMessageEntry,
 	type ModelChangeEntry,
 	migrateSessionEntries,
 	parseSessionEntries,
@@ -94,7 +92,7 @@ function createMessageEntry(message: AgentMessage): SessionMessageEntry {
 	return entry;
 }
 
-function createCompactionEntry(summary: string, firstKeptEntryId: string): CompactionEntry {
+function createCompactionEntry(summary: string, firstKeptEntryId: string | undefined): CompactionEntry {
 	const id = `test-id-${entryCounter++}`;
 	const entry: CompactionEntry = {
 		type: "compaction",
@@ -131,21 +129,6 @@ function createThinkingLevelEntry(thinkingLevel: string): ThinkingLevelChangeEnt
 		parentId: lastId,
 		timestamp: new Date().toISOString(),
 		thinkingLevel,
-	};
-	lastId = id;
-	return entry;
-}
-
-function createCustomMessageEntry(content: string): CustomMessageEntry {
-	const id = `test-id-${entryCounter++}`;
-	const entry: CustomMessageEntry = {
-		type: "custom_message",
-		id,
-		parentId: lastId,
-		timestamp: new Date().toISOString(),
-		customType: "test",
-		content,
-		display: true,
 	};
 	lastId = id;
 	return entry;
@@ -277,7 +260,6 @@ describe("shouldCompact", () => {
 		const settings: CompactionSettings = {
 			enabled: true,
 			reserveTokens: 10000,
-			keepRecentTokens: 20000,
 		};
 
 		expect(shouldCompact(95000, 100000, settings)).toBe(true);
@@ -288,7 +270,6 @@ describe("shouldCompact", () => {
 		const settings: CompactionSettings = {
 			enabled: false,
 			reserveTokens: 10000,
-			keepRecentTokens: 20000,
 		};
 
 		expect(shouldCompact(95000, 100000, settings)).toBe(false);
@@ -339,151 +320,6 @@ describe("getSummarizationFailure length-stop diagnostics", () => {
 	});
 });
 
-describe("findCutPoint", () => {
-	it("should find cut point based on actual token differences", () => {
-		// Create entries with cumulative token counts
-		const entries: SessionEntry[] = [];
-		for (let i = 0; i < 10; i++) {
-			entries.push(createMessageEntry(createUserMessage(`User ${i}`)));
-			entries.push(
-				createMessageEntry(createAssistantMessage(`Assistant ${i}`, createMockUsage(0, 100, (i + 1) * 1000, 0))),
-			);
-		}
-
-		// 20 entries, last assistant has 10000 tokens
-		// keepRecentTokens = 2500: keep entries where diff < 2500
-		const result = findCutPoint(entries, 0, entries.length, 2500);
-
-		// Should cut at a valid cut point (user or assistant message)
-		expect(entries[result.firstKeptEntryIndex].type).toBe("message");
-		const role = (entries[result.firstKeptEntryIndex] as SessionMessageEntry).message.role;
-		expect(role === "user" || role === "assistant").toBe(true);
-	});
-
-	it("summarizes older history when the newest tool result alone exceeds the budget", () => {
-		const call: AssistantMessage = {
-			...createAssistantMessage(""),
-			content: [{ type: "toolCall", id: "call-big", name: "read", arguments: { path: "说明.md" } }],
-			stopReason: "toolUse",
-		};
-		const entries: SessionEntry[] = [
-			createMessageEntry(createUserMessage("older request")),
-			createMessageEntry(createAssistantMessage("older answer ".repeat(200))),
-			createMessageEntry(createUserMessage("read the big file")),
-			createMessageEntry(call),
-			createMessageEntry({
-				role: "toolResult",
-				toolCallId: "call-big",
-				toolName: "read",
-				content: [{ type: "text", text: "构建失败".repeat(20_000) }],
-				isError: false,
-				timestamp: Date.now(),
-			}),
-			// Trailing metadata entries carry no context; they must not hide the cut point.
-			{
-				type: "custom",
-				customType: "step.activity",
-				data: {},
-				id: "meta-1",
-				parentId: lastId,
-				timestamp: new Date().toISOString(),
-			},
-		];
-
-		const result = findCutPoint(entries, 0, entries.length, 20_000);
-
-		// Keep the oversized tool batch from its call, and summarize everything older.
-		expect(result.firstKeptEntryIndex).toBe(3);
-		expect(result.isSplitTurn).toBe(true);
-		expect(result.turnStartIndex).toBe(2);
-	});
-
-	it("does not treat trace records before a user message as a split turn", () => {
-		const meta = (id: string, customType: string): SessionEntry => ({
-			type: "custom",
-			customType,
-			data: {},
-			id,
-			parentId: null,
-			timestamp: new Date().toISOString(),
-		});
-		const entries: SessionEntry[] = [
-			createMessageEntry(createUserMessage("older request")),
-			createMessageEntry(createAssistantMessage("older answer ".repeat(400))),
-			// Written after a reply; they carry no context.
-			meta("prov", "step.usage_provenance"),
-			meta("turn-end", "step.turn"),
-			createMessageEntry(createUserMessage("new request ".repeat(400))),
-		];
-
-		const result = findCutPoint(entries, 0, entries.length, 100);
-
-		// The kept range starts at the metadata, but the first message kept starts a turn.
-		expect(result.firstKeptEntryIndex).toBe(2);
-		expect(result.isSplitTurn).toBe(false);
-		expect(result.turnStartIndex).toBe(-1);
-	});
-
-	it("should return startIndex if no valid cut points in range", () => {
-		const entries: SessionEntry[] = [createMessageEntry(createAssistantMessage("a"))];
-		const result = findCutPoint(entries, 0, entries.length, 1000);
-		expect(result.firstKeptEntryIndex).toBe(0);
-	});
-
-	it("should keep everything if all messages fit within budget", () => {
-		const entries: SessionEntry[] = [
-			createMessageEntry(createUserMessage("1")),
-			createMessageEntry(createAssistantMessage("a", createMockUsage(0, 50, 500, 0))),
-			createMessageEntry(createUserMessage("2")),
-			createMessageEntry(createAssistantMessage("b", createMockUsage(0, 50, 1000, 0))),
-		];
-
-		const result = findCutPoint(entries, 0, entries.length, 50000);
-		expect(result.firstKeptEntryIndex).toBe(0);
-	});
-
-	it("should indicate split turn when cutting at assistant message", () => {
-		// Create a scenario where we cut at an assistant message mid-turn
-		const entries: SessionEntry[] = [
-			createMessageEntry(createUserMessage("Turn 1")),
-			createMessageEntry(createAssistantMessage("A1", createMockUsage(0, 100, 1000, 0))),
-			createMessageEntry(createUserMessage("Turn 2")), // index 2
-			createMessageEntry(createAssistantMessage("A2-1", createMockUsage(0, 100, 5000, 0))), // index 3
-			createMessageEntry(createAssistantMessage("A2-2", createMockUsage(0, 100, 8000, 0))), // index 4
-			createMessageEntry(createAssistantMessage("A2-3", createMockUsage(0, 100, 10000, 0))), // index 5
-		];
-
-		// With keepRecentTokens = 3000, should cut somewhere in Turn 2
-		const result = findCutPoint(entries, 0, entries.length, 3000);
-
-		// If cut at assistant message (not user), should indicate split turn
-		const cutEntry = entries[result.firstKeptEntryIndex] as SessionMessageEntry;
-		if (cutEntry.message.role === "assistant") {
-			expect(result.isSplitTurn).toBe(true);
-			expect(result.turnStartIndex).toBe(2); // Turn 2 starts at index 2
-		}
-	});
-
-	it("should budget context-visible custom message entries", () => {
-		const entries: SessionEntry[] = [
-			createMessageEntry(createUserMessage("hi")),
-			createMessageEntry(createAssistantMessage("hello")),
-			createCustomMessageEntry("x".repeat(4000)),
-			createMessageEntry(createAssistantMessage("ok")),
-		];
-
-		const tinyBudget = findCutPoint(entries, 0, entries.length, 1);
-		expect(tinyBudget.firstKeptEntryIndex).toBe(3);
-		expect(tinyBudget.isSplitTurn).toBe(true);
-		expect(tinyBudget.turnStartIndex).toBe(2);
-
-		const customFitsBudget = findCutPoint(entries, 0, entries.length, 2);
-		expect(customFitsBudget.firstKeptEntryIndex).toBe(2);
-		expect(customFitsBudget.isSplitTurn).toBe(false);
-		expect(customFitsBudget.turnStartIndex).toBe(-1);
-	});
-});
-
 describe("buildSessionContext", () => {
 	it("should load all messages when no compaction", () => {
 		const entries: SessionEntry[] = [
@@ -497,6 +333,20 @@ describe("buildSessionContext", () => {
 		expect(loaded.messages.length).toBe(4);
 		expect(loaded.thinkingLevel).toBe("off");
 		expect(loaded.model).toEqual({ provider: "anthropic", modelId: "claude-sonnet-4-5" });
+	});
+
+	it("should keep nothing when the checkpoint recorded no first kept entry", () => {
+		const u1 = createMessageEntry(createUserMessage("summarized"));
+		const a1 = createMessageEntry(createAssistantMessage("summarized too"));
+		const compaction = createCompactionEntry("Summary of both", undefined);
+		const u2 = createMessageEntry(createUserMessage("after the checkpoint"));
+
+		const context = buildSessionContext([u1, a1, compaction, u2]);
+
+		expect(context.messages).toHaveLength(2);
+		expect(context.messages[0]).toMatchObject({ role: "compactionSummary", summary: "Summary of both" });
+		expect(JSON.stringify(context.messages[1])).toContain("after the checkpoint");
+		expect(JSON.stringify(context.messages)).not.toContain("summarized too");
 	});
 
 	it("should handle single compaction", () => {
@@ -571,24 +421,7 @@ describe("buildSessionContext", () => {
 });
 
 describe("prepareCompaction with previous compaction", () => {
-	it("should skip repeated compactions when kept messages still fit", () => {
-		const u1 = createMessageEntry(createUserMessage("user msg 1 (summarized by compaction1)"));
-		const a1 = createMessageEntry(createAssistantMessage("assistant msg 1"));
-		const u2 = createMessageEntry(createUserMessage("user msg 2 - kept by compaction1"));
-		const a2 = createMessageEntry(createAssistantMessage("assistant msg 2"));
-		const u3 = createMessageEntry(createUserMessage("user msg 3 - kept by compaction1"));
-		const a3 = createMessageEntry(createAssistantMessage("assistant msg 3", createMockUsage(5000, 1000)));
-		const compaction1 = createCompactionEntry("First summary", u2.id);
-		const u4 = createMessageEntry(createUserMessage("user msg 4 (new after compaction1)"));
-		const a4 = createMessageEntry(createAssistantMessage("assistant msg 4", createMockUsage(8000, 2000)));
-
-		const pathEntries = [u1, a1, u2, a2, u3, a3, compaction1, u4, a4];
-		const preparation = prepareCompaction(pathEntries, DEFAULT_COMPACTION_SETTINGS);
-
-		expect(preparation).toBeUndefined();
-	});
-
-	it("should re-summarize previously kept messages when the recent window moves past them", () => {
+	it("re-summarizes the span a previous checkpoint kept, and keeps nothing itself", () => {
 		const u1 = createMessageEntry(createUserMessage("user msg 1 (summarized by compaction1)".repeat(4)));
 		const a1 = createMessageEntry(createAssistantMessage("assistant msg 1".repeat(4)));
 		const u2 = createMessageEntry(createUserMessage("user msg 2 - kept by compaction1 ".repeat(12)));
@@ -601,7 +434,6 @@ describe("prepareCompaction with previous compaction", () => {
 
 		const settings: CompactionSettings = {
 			...DEFAULT_COMPACTION_SETTINGS,
-			keepRecentTokens: 100,
 		};
 		const preparation = prepareCompaction([u1, a1, u2, a2, u3, a3, compaction1, u4, a4], settings);
 
@@ -609,7 +441,21 @@ describe("prepareCompaction with previous compaction", () => {
 		const summarizedText = extractText(preparation!.messagesToSummarize);
 		expect(summarizedText).toContain("user msg 2 - kept by compaction1");
 		expect(summarizedText).toContain("user msg 3 - kept by compaction1");
+		expect(summarizedText).not.toContain("user msg 1");
 		expect(summarizedText).not.toContain("First summary");
+		expect(preparation!.previousSummary).toBe("First summary");
+		// Claude Code semantics: the summary is the whole context afterwards.
+		expect(preparation!.firstKeptEntryId).toBeUndefined();
+	});
+
+	it("starts after the previous checkpoint when that checkpoint kept nothing", () => {
+		const u1 = createMessageEntry(createUserMessage("already summarized"));
+		const compaction1 = createCompactionEntry("First summary", undefined);
+		const u2 = createMessageEntry(createUserMessage("only this survives"));
+
+		const preparation = prepareCompaction([u1, compaction1, u2], DEFAULT_COMPACTION_SETTINGS);
+
+		expect(extractText(preparation!.messagesToSummarize)).toBe("only this survives");
 		expect(preparation!.previousSummary).toBe("First summary");
 	});
 });
@@ -627,14 +473,13 @@ describe("Large session fixture", () => {
 		expect(messageCount).toBeGreaterThan(100);
 	});
 
-	it("should find cut point in large session", () => {
+	it("should summarize the whole large session and keep nothing", () => {
 		const entries = loadLargeSessionEntries();
-		const result = findCutPoint(entries, 0, entries.length, DEFAULT_COMPACTION_SETTINGS.keepRecentTokens);
+		const preparation = prepareCompaction(entries, DEFAULT_COMPACTION_SETTINGS);
 
-		// Cut point should be at a message entry (user or assistant)
-		expect(entries[result.firstKeptEntryIndex].type).toBe("message");
-		const role = (entries[result.firstKeptEntryIndex] as SessionMessageEntry).message.role;
-		expect(role === "user" || role === "assistant").toBe(true);
+		expect(preparation).toBeDefined();
+		expect(preparation!.messagesToSummarize.length).toBeGreaterThan(100);
+		expect(preparation!.firstKeptEntryId).toBeUndefined();
 	});
 
 	it("should load session correctly", () => {
@@ -661,7 +506,7 @@ describe.skipIf(!process.env.ANTHROPIC_OAUTH_TOKEN)("LLM summarization", () => {
 		const compactionResult = await compact(preparation!, model, process.env.ANTHROPIC_OAUTH_TOKEN!);
 
 		expect(compactionResult.summary.length).toBeGreaterThan(100);
-		expect(compactionResult.firstKeptEntryId).toBeTruthy();
+		expect(compactionResult.firstKeptEntryId).toBeUndefined();
 		expect(compactionResult.tokensBefore).toBeGreaterThan(0);
 
 		console.log("Summary length:", compactionResult.summary.length);
@@ -694,7 +539,7 @@ describe.skipIf(!process.env.ANTHROPIC_OAUTH_TOKEN)("LLM summarization", () => {
 		const newEntries = [...entries, compactionEntry];
 		const reloaded = buildSessionContext(newEntries);
 
-		// Should have summary + kept messages
+		// Should have the summary and nothing else: no messages are kept.
 		expect(reloaded.messages.length).toBeLessThan(loaded.messages.length);
 		expect(reloaded.messages[0].role).toBe("compactionSummary");
 		expect((reloaded.messages[0] as any).summary).toContain(compactionResult.summary);

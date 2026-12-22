@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { tmpdir, homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -20,7 +20,7 @@ const PLACEHOLDER = "__STEP_RELEASE" + "_BASE_URL__";
 
 function commandAvailable(command, ...args) {
 	const result = spawnSync(command, args, { stdio: "ignore" });
-	return !result.error;
+	return !result.error && result.status === 0;
 }
 
 // The execution tests below run the *shipped, unrendered* templates to prove the
@@ -85,6 +85,14 @@ test("rendering does not clobber the not-configured guard (sh)", async () => {
 	);
 });
 
+test("install.sh ends with the CLI launch command", async () => {
+	const source = await readFile(shPath, "utf8");
+	const pathSetupIndex = source.lastIndexOf("\tconfigure_shell_path");
+	const launchHintIndex = source.lastIndexOf("\tprintf '\\nDone. Run: step\\n'");
+	assert.ok(pathSetupIndex >= 0, "main must configure PATH before printing the launch command");
+	assert.ok(launchHintIndex > pathSetupIndex, "the final install guidance must tell users to run step");
+});
+
 test(
 	"unrendered install.sh fails fast with the not-configured error",
 	{ skip: commandAvailable("bash", "--version") ? false : "bash unavailable" },
@@ -119,10 +127,9 @@ test(
 // installUpdate, so the real installer never runs there — the persistence logic
 // added to install.ps1 / install.sh has no other coverage.
 //
-// CI runs on Linux and cannot execute PowerShell, so the install.ps1 checks are
-// STATIC assertions on the rendered script's structure (addendum 7). Anything
-// that actually executes a shell is gated behind commandAvailable(), mirroring
-// the base-URL execution tests above.
+// PowerShell can run on Linux without Windows registry or filesystem semantics.
+// Static and pure string checks stay portable; native Windows checks require
+// both Windows and an available PowerShell executable.
 // ---------------------------------------------------------------------------
 
 // Drop whole-line PowerShell comments so "does not call X" assertions cannot be
@@ -138,16 +145,20 @@ function stripPowerShellLineComments(source) {
 test("install.ps1 persists PATH via HKCU\\Environment with DoNotExpandEnvironmentNames + ExpandString (static)", async () => {
 	const rendered = renderInstallTemplate(await readFile(ps1Path, "utf8"), BASE_URL);
 	assert.ok(
-		rendered.includes("[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)"),
+		rendered.includes("[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($EnvironmentKey, $true)"),
 		"must open HKCU\\Environment writable",
 	);
 	assert.ok(
-		rendered.includes("CreateSubKey('Environment')"),
+		rendered.includes("CreateSubKey($EnvironmentKey)"),
 		"must create the Environment subkey when a pristine profile lacks it",
 	);
 	assert.ok(
-		rendered.includes("GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)"),
-		"must read Path un-expanded (DoNotExpandEnvironmentNames)",
+		rendered.includes("[string]$EnvironmentKey = 'Environment'"),
+		"the default key must be Environment",
+	);
+	assert.ok(
+		rendered.includes("GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)"),
+		"must read Path un-expanded (DoNotExpandEnvironmentNames) with a null default to detect absence",
 	);
 	assert.ok(
 		rendered.includes("[Microsoft.Win32.RegistryValueKind]::ExpandString"),
@@ -175,6 +186,113 @@ test("install.ps1 updates the session PATH and broadcasts WM_SETTINGCHANGE (stat
 	assert.ok(rendered.includes("SendMessageTimeout"), "broadcast must use SendMessageTimeout P/Invoke");
 	assert.ok(rendered.includes("WM_SETTINGCHANGE") && rendered.includes("0x001A"), "broadcast must send WM_SETTINGCHANGE");
 	assert.ok(rendered.includes("HWND_BROADCAST"), "broadcast must target HWND_BROADCAST");
+});
+
+test("install.ps1 honors STEP_NO_MODIFY_PATH before opening the registry (static)", async () => {
+	const rendered = renderInstallTemplate(await readFile(ps1Path, "utf8"), BASE_URL);
+	// Scope to Write-Result: Remove-PathRegistration also opens the same key, and a
+	// file-wide indexOf would compare against the wrong occurrence.
+	const writeResult = rendered.slice(rendered.indexOf("function Write-Result {"));
+	const optOut = writeResult.indexOf("if ($env:STEP_NO_MODIFY_PATH)");
+	const openKey = writeResult.indexOf("OpenSubKey($EnvironmentKey, $true)");
+	assert.ok(optOut >= 0, "Write-Result must honor STEP_NO_MODIFY_PATH like install.sh does");
+	assert.ok(openKey >= 0, "the registry write must still exist");
+	assert.ok(
+		optOut < openKey,
+		"the opt-out check must precede the registry open so an opted-out run cannot mutate PATH partially",
+	);
+	// The opt-out path returns instead of falling through to the write.
+	const optOutBlock = writeResult.slice(optOut, writeResult.indexOf("return", optOut));
+	assert.ok(
+		optOutBlock.includes("Write-PathAdvisory"),
+		"an opted-out run must still print the manual PATH instruction",
+	);
+});
+
+test("install.ps1 refuses temp, repository and test-shaped PATH candidates (static)", async () => {
+	const rendered = renderInstallTemplate(await readFile(ps1Path, "utf8"), BASE_URL);
+	assert.ok(rendered.includes("function Get-RefusedPathEntries"), "must define the refusal helper");
+	assert.ok(
+		rendered.includes("$refused = @(Get-RefusedPathEntries -Candidates $requested)"),
+		"Write-Result must filter its candidates through the refusal helper before persisting",
+	);
+	// The filtered list, never the raw one, reaches the registry write.
+	assert.ok(
+		rendered.includes("Get-MissingPathEntries -PathValue $currentPath -Candidates $candidates"),
+		"the registry write must use the filtered candidate list",
+	);
+	assert.ok(
+		rendered.includes("$testSegments = @('test', 'tests', '__tests__', 'test-workspace', 'tmp')"),
+		"refusal must key on test-shaped path segments",
+	);
+	assert.ok(rendered.includes("[IO.Path]::GetTempPath()"), "refusal must cover the process temp directory");
+	assert.ok(rendered.includes("Join-Path $current '.git'"), "refusal must cover repository working trees");
+});
+
+test("install.ps1 records PATH ownership and offers -Unregister (static)", async () => {
+	const rendered = renderInstallTemplate(await readFile(ps1Path, "utf8"), BASE_URL);
+	// Ownership: the exact appended strings plus whether the value was absent, so a
+	// later removal can restore the original state instead of leaving '' behind.
+	assert.ok(
+		rendered.includes("Write-PathOwnership -Directories $missing -PathWasAbsent $pathWasAbsent -OwnershipKey $OwnershipKey"),
+		"Write-Result must record exactly the entries it appended",
+	);
+	assert.ok(
+		rendered.includes("$currentPath = $key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)"),
+		"absence must be detected with a null default (a '' default cannot distinguish absent from empty)",
+	);
+	assert.ok(rendered.includes("[Microsoft.Win32.RegistryValueKind]::MultiString"), "owned directories are recorded as MultiString");
+	assert.ok(rendered.includes("[string]$OwnershipKey = 'Software\\StepCode\\Command'"), "the ownership key has a stable default");
+
+	// Removal: handled before the base-URL guard so it works offline and unrendered.
+	const unregister = rendered.indexOf("if ($Unregister)");
+	const baseUrlGuard = rendered.indexOf("if ($BaseUrl -eq $unconfiguredBaseUrl)");
+	assert.ok(unregister >= 0, "the installer must handle -Unregister");
+	assert.ok(unregister < baseUrlGuard, "-Unregister must be handled before the base-URL guard (offline removal)");
+	assert.ok(
+		rendered.indexOf("[switch]$Unregister") >= 0,
+		"the switch must be declared in param()",
+	);
+	// Removal is exact-string and kind-preserving.
+	assert.ok(rendered.includes("$index = $parts.IndexOf($owned)"), "removal must match the exact recorded string");
+	assert.ok(
+		rendered.includes("$key.SetValue('Path', ($remaining -join ';'), $kind)"),
+		"removal must preserve the value kind that was read",
+	);
+	assert.ok(rendered.includes("$key.DeleteValue('Path', $false)"), "an originally-absent value must be deleted, not emptied");
+	// A missing ownership record must never fall back to guessing: a byte-identical
+	// entry on PATH is not evidence that StepCode created it.
+	const unregisterBlock = rendered.slice(unregister, baseUrlGuard);
+	assert.ok(
+		unregisterBlock.includes("if (-not $ownership.Exists)"),
+		"the missing-record case must be handled explicitly",
+	);
+	const missingRecord = unregisterBlock.slice(unregisterBlock.indexOf("if (-not $ownership.Exists)"));
+	assert.ok(/\n\s*exit 1/u.test(missingRecord), "the missing-record case must exit non-zero");
+	assert.ok(
+		!unregisterBlock.includes("OpenSubKey('Environment', $true)"),
+		"the missing-record case must not open the registry for writing",
+	);
+});
+
+test("installLatestStepRelease passes STEP_NO_MODIFY_PATH to the installer (static)", async () => {
+	// A self-update installs into dirname(executablePath), which is not necessarily
+	// the user's install directory; registering it on PATH would leak a build or
+	// test path into the persistent environment. The spawned installer is a
+	// downloaded script, so the contract is the environment handed to runCommand.
+	const source = await readFile(
+		fileURLToPath(new URL("../packages/coding-agent/src/step/local-update.ts", import.meta.url)),
+		"utf8",
+	);
+	// Slice from the installer entry point to the next top-level export so nested
+	// `});` closers inside the body cannot truncate the window.
+	const start = source.indexOf("export async function installLatestStepRelease");
+	assert.ok(start >= 0, "installLatestStepRelease must exist");
+	const rest = source.slice(start + 1);
+	const end = rest.search(/\nexport (?:async )?(?:function|const|type|interface) /u);
+	const body = end >= 0 ? rest.slice(0, end) : rest;
+	assert.ok(body.includes("STEP_NO_MODIFY_PATH"), "the self-update installer must opt out of PATH persistence");
+	assert.match(body, /STEP_NO_MODIFY_PATH:\s*"1"/, "the opt-out must be the truthy installer value");
 });
 
 test("install.ps1 guards the registry write and session update on missing entries (idempotency, static)", async () => {
@@ -233,7 +351,7 @@ test("install.ps1 persists the resolved $InstallDir/$AgentDir, honoring STEP_INS
 	assert.ok(rendered.includes("$env:STEP_INSTALL_DIR"), "InstallDir must be resolvable from STEP_INSTALL_DIR");
 	assert.ok(rendered.includes("$managedBin = Join-Path $AgentDir 'bin'"), "managed bin derives from $AgentDir");
 	assert.ok(
-		rendered.includes("$candidates = @($InstallDir, $managedBin)"),
+		rendered.includes("$requested = @($InstallDir, $managedBin)"),
 		"PATH candidates must be the resolved variables, not hardcoded paths",
 	);
 });
@@ -264,6 +382,60 @@ const powershellShell = commandAvailable("pwsh", "--version")
 	: commandAvailable("powershell", "-Help")
 		? "powershell"
 		: null;
+
+const windowsPowerShellSkip = process.platform !== "win32"
+	? "Windows registry and filesystem semantics required"
+	: powershellShell ? false : "powershell/pwsh unavailable";
+
+function registryFixtureHarness(rootKey, body) {
+	// Each fixture owns one random root directly under Software, never a shared
+	// StepCode subtree. Cleanup cannot race with unrelated users of shared parents.
+	return String.raw`
+& {
+  $fixtureKey = '${rootKey}'
+  try {
+${body}
+  } finally {
+    [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($fixtureKey, $false)
+  }
+}
+`;
+}
+
+async function writePowerShellTestScript(scriptPath, body) {
+	await writeFile(scriptPath, `$ErrorActionPreference = 'Stop'\n${body}`, "utf8");
+}
+
+function registryCleanupHarness(rootKey) {
+	const owner = `${rootKey}\\owner`;
+	const sibling = `${rootKey}\\sibling`;
+	const ownerPath = `HKCU:\\${owner}`;
+	const siblingPath = `HKCU:\\${sibling}`;
+	const rootPath = `HKCU:\\${rootKey}`;
+	const failing = registryFixtureHarness(owner, String.raw`
+$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('${owner}')
+$key.Close()
+throw 'Fixture stopped'
+`);
+	const script = registryFixtureHarness(rootKey, String.raw`
+$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('${sibling}')
+try { $key.SetValue('Keep', 'yes') } finally { $key.Close() }
+try { ${failing} } catch { if ($_.Exception.Message -ne 'Fixture stopped') { throw } }
+'owner-cleaned={0}' -f (-not (Test-Path -LiteralPath '${ownerPath}'))
+'sibling-kept={0}' -f (Test-Path -LiteralPath '${siblingPath}')
+$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('${sibling}')
+try { 'sibling-value={0}' -f $key.GetValue('Keep') } finally { $key.Close() }
+`);
+	return `${script}\n'root-cleaned={0}' -f (-not (Test-Path -LiteralPath '${rootPath}'))\n`;
+}
+
+test("registry fixture generation expands its Windows paths before execution", () => {
+	const script = registryCleanupHarness("Software\\StepCodePathTests-fixture");
+	assert.ok(script.includes("HKCU:\\Software\\StepCodePathTests-fixture\\owner"));
+	assert.ok(script.includes("HKCU:\\Software\\StepCodePathTests-fixture\\sibling"));
+	assert.ok(!script.includes("${owner}"));
+	assert.ok(!script.includes("${sibling}"));
+});
 
 test(
 	"install.sh persists inherited PATH and preserves malformed user blocks",
@@ -354,7 +526,7 @@ $out | ConvertTo-Json -Compress
 		const dir = await mkdtemp(join(tmpdir(), "step-ps1-helper-"));
 		const scriptPath = join(dir, "helper-test.ps1");
 		try {
-			await writeFile(scriptPath, `${match[0]}\n${harness}`, "utf8");
+			await writePowerShellTestScript(scriptPath, `${match[0]}\n${harness}`);
 			const result = spawnSync(
 				powershellShell,
 				["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath],
@@ -396,7 +568,7 @@ $newPath
 		const dir = await mkdtemp(join(tmpdir(), "step-ps1-writeresult-"));
 		const scriptPath = join(dir, "writeresult-test.ps1");
 		try {
-			await writeFile(scriptPath, `${match[0]}\n${harness}`, "utf8");
+			await writePowerShellTestScript(scriptPath, `${match[0]}\n${harness}`);
 			const result = spawnSync(
 				powershellShell,
 				["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath],
@@ -415,6 +587,480 @@ $newPath
 			);
 		} finally {
 			await rm(dir, { recursive: true, force: true });
+		}
+	},
+);
+
+test(
+	"Get-RefusedPathEntries refuses temp, repository and test-shaped directories (pwsh)",
+	{ skip: windowsPowerShellSkip },
+	async () => {
+		const source = await readFile(ps1Path, "utf8");
+		const helpers = ["Test-RepoTrackedPath", "Get-RefusedPathEntries"].map((name) => {
+			const match = source.match(new RegExp("function " + name + String.raw` \{[\s\S]*?\n\}`));
+			assert.ok(match, `must be able to extract the ${name} helper from install.ps1`);
+			return match[0];
+		});
+
+		// The refused directory shapes are decisions about a string, so only the
+		// repository rule needs a real `.git` ancestor on disk. Keep that fixture
+		// outside the temp root: the helper checks temp first, so a repo fixture in
+		// temp would be refused for the wrong reason.
+		const repoFixture = join(homedir(), `.step-path-refusal-${Math.random().toString(16).slice(2)}`);
+		const scriptPath = join(tmpdir(), `step-path-refusal-${Math.random().toString(16).slice(2)}.ps1`);
+		// Forward slashes keep the generated script free of escaping mistakes; the
+		// helper normalizes separators before comparing.
+		const ps = (value) => value.replaceAll("\\", "/");
+		try {
+			await mkdir(join(repoFixture, ".git"), { recursive: true });
+
+			// `plain` is a would-be install directory: not temp, no test segment, no
+			// .git ancestor. It does not need to exist — the rules are lexical.
+			const strongPlain = "C:/ProgramData/StepCodeFixture/bin";
+			const harness = String.raw`
+$cases = [ordered]@{
+  plain   = @('${strongPlain}')
+  temp    = @('${ps(join(tmpdir(), "step-refusal-temp", "bin"))}')
+  repo    = @('${ps(join(repoFixture, "bin"))}')
+  testdir = @('${ps(join("C:/work", "repo", "src", "test", "bin"))}')
+  tmpseg  = @('${ps(join("C:/work", "repo", "tmp", "bin"))}')
+  mixed   = @('${strongPlain}', '${ps(join(repoFixture, "bin"))}')
+}
+foreach ($name in $cases.Keys) {
+  $refused = @(Get-RefusedPathEntries -Candidates $cases[$name])
+  '{0}={1}' -f $name, ($refused.Count)
+}
+`;
+			await writePowerShellTestScript(scriptPath, `${helpers.join("\n")}\n${harness}`);
+			const result = spawnSync(
+				powershellShell,
+				["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath],
+				{ encoding: "utf8" },
+			);
+			assert.equal(result.status, 0, `refusal harness should exit 0: ${result.stderr}`);
+			const counts = Object.fromEntries(
+				result.stdout
+					.trim()
+					.split(/\r?\n/u)
+					.filter((line) => line.includes("="))
+					.map((line) => {
+						const [name, count] = line.split("=");
+						return [name, Number(count)];
+					}),
+			);
+			assert.equal(counts.plain, 0, "a normal install directory must be accepted");
+			assert.equal(counts.temp, 1, "a directory under the process temp root must be refused");
+			assert.equal(counts.repo, 1, "a directory inside a .git working tree must be refused");
+			assert.equal(counts.testdir, 1, "a directory with a 'test' segment must be refused");
+			assert.equal(counts.tmpseg, 1, "a directory with a 'tmp' segment must be refused");
+			assert.equal(counts.mixed, 1, "only the offending candidate is refused; the other is kept");
+		} finally {
+			await rm(repoFixture, { recursive: true, force: true });
+			await rm(scriptPath, { force: true });
+		}
+	},
+);
+
+test(
+	"PATH append is idempotent per directory and accumulates distinct directories (pwsh)",
+	{ skip: windowsPowerShellSkip },
+	async () => {
+		const source = await readFile(ps1Path, "utf8");
+		const match = source.match(/function Get-MissingPathEntries \{[\s\S]*?\n\}/);
+		assert.ok(match, "must be able to extract the Get-MissingPathEntries helper from install.ps1");
+
+		// Drives the helper with Write-Result's exact append arithmetic against a
+		// scratch key in HKCU\Software, so the documented accumulation behavior is
+		// observed rather than assumed. HKCU\Environment is never touched.
+		const suffix = Math.random().toString(16).slice(2);
+		const keyPath = `HKCU:\\Software\\StepCodePathTests-${suffix}`;
+		const subKey = `Software\\StepCodePathTests-${suffix}`;
+		// Read through the registry API, exactly as install.ps1 does: Get-ItemProperty
+		// would expand REG_EXPAND_SZ and hide whether %VAR% entries survived.
+		const harness = String.raw`
+$keyPath = '${keyPath}'
+$subKey = '${subKey}'
+function ReadRawPath {
+  $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subKey)
+  try { return [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) }
+  finally { $key.Close() }
+}
+function WriteRawPath([string] $value) {
+  $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subKey, $true)
+  try { $key.SetValue('Path', $value, [Microsoft.Win32.RegistryValueKind]::ExpandString) } finally { $key.Close() }
+}
+function AppendPath([string[]] $candidates) {
+  $currentPath = ReadRawPath
+  $missing = @(Get-MissingPathEntries -PathValue $currentPath -Candidates $candidates)
+  if ($missing.Count -gt 0) {
+    $trimmed = $currentPath.TrimEnd(';')
+    $newPath = if ($trimmed) { $trimmed + ';' + ($missing -join ';') } else { $missing -join ';' }
+    WriteRawPath $newPath
+  }
+  return $missing.Count
+}
+New-Item -Path $keyPath -Force | Out-Null
+WriteRawPath '%USERPROFILE%\bin;C:\Windows'
+$first  = AppendPath @('C:\install\bin', 'C:\install\agent\bin')
+$second = AppendPath @('C:\install\bin', 'C:\install\agent\bin')
+$third  = AppendPath @('C:\build\tmp1\bin', 'C:\build\tmp1\agent\bin')
+'first={0}' -f $first
+'second={0}' -f $second
+'third={0}' -f $third
+$raw = ReadRawPath
+'entries={0}' -f (@($raw -split ';') | Where-Object { $_ }).Count
+'keepsvar={0}' -f ($raw.Contains('%USERPROFILE%\bin'))
+$kindKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subKey)
+try { 'kind={0}' -f $kindKey.GetValueKind('Path') } finally { $kindKey.Close() }
+`;
+		const dir = await mkdtemp(join(tmpdir(), "step-path-append-"));
+		const scriptPath = join(dir, "append-test.ps1");
+		try {
+			await writePowerShellTestScript(scriptPath, `${match[0]}\n${registryFixtureHarness(subKey, harness)}`);
+			const result = spawnSync(
+				powershellShell,
+				["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath],
+				{ encoding: "utf8" },
+			);
+			assert.equal(result.status, 0, `append harness should exit 0: ${result.stderr}`);
+			const values = Object.fromEntries(
+				result.stdout
+					.trim()
+					.split(/\r?\n/u)
+					.filter((line) => line.includes("="))
+					.map((line) => {
+						const [name, value] = line.split("=");
+						return [name, value];
+					}),
+			);
+			assert.equal(values.first, "2", "a first install appends both candidates");
+			assert.equal(values.second, "0", "re-running for the same directories appends nothing (idempotent)");
+			assert.equal(values.third, "2", "a different install directory appends two more entries");
+			assert.equal(values.entries, "6", "the appended entries accumulate; nothing is pruned");
+			// Regression guard for the user-reported incident: the accumulator itself
+			// does not prune, so refusing test-shaped candidates upstream is the only
+			// thing that keeps a build path out of the persistent PATH.
+			assert.equal(values.keepsvar, "True", "%VAR% entries must survive the round-trip un-expanded");
+			assert.equal(values.kind, "ExpandString", "the value kind must stay ExpandString");
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	},
+);
+
+test(
+	"Write-Result skips the registry when opted out and refuses test-shaped dirs (pwsh)",
+	{ skip: windowsPowerShellSkip },
+	async () => {
+		const source = await readFile(ps1Path, "utf8");
+		const functions = [
+			"Write-Log",
+			"Write-PathAdvisory",
+			"Test-RepoTrackedPath",
+			"Get-RefusedPathEntries",
+			"Get-MissingPathEntries",
+			"Read-PathOwnership",
+			"Write-PathOwnership",
+			"Clear-PathOwnership",
+			"Send-EnvironmentChangeBroadcast",
+			"Write-Result",
+		].map((name) => {
+			const match = source.match(new RegExp("function " + name + String.raw` \{[\s\S]*?\n\}`));
+			assert.ok(match, `must be able to extract the ${name} function from install.ps1`);
+			return match[0];
+		});
+
+		// Runs the real Write-Result (not a copy of its arithmetic) against scratch
+		// keys supplied through its EnvironmentKey/OwnershipKey parameters. Every call
+		// MUST pass both: the parameters have defaults, so a script-scope variable of
+		// the same name is shadowed and the write would land in the real
+		// HKCU\Environment. A safety assertion compares the real key before and after.
+		const suffix = Math.random().toString(16).slice(2);
+		const rootPath = `HKCU:\\Software\\StepCodePathTests-${suffix}`;
+		const keyPath = rootPath;
+		const subKey = `Software\\StepCodePathTests-${suffix}\\Environment`;
+		const ownKey = `Software\\StepCodePathTests-${suffix}\\Command`;
+		const seededValue = "%USERPROFILE%\\bin;C:\\Windows";
+		// A refused candidate must be temp/repo/test-shaped; the repo rule needs a
+		// real `.git` ancestor outside the temp root.
+		const repoFixture = join(homedir(), `.step-path-writeresult-${suffix}`);
+		const harness = String.raw`
+$key = '${subKey}'
+$own = '${ownKey}'
+function ReadRaw {
+  $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($key)
+  if (-not $k) { return $null }
+  try { return $k.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) }
+  finally { $k.Close() }
+}
+function ReadReal {
+  $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+  if (-not $k) { return $null }
+  try { return $k.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) }
+  finally { $k.Close() }
+}
+$realBefore = ReadReal
+
+New-Item -Path '${keyPath}' -Force | Out-Null
+# Seed the Environment subkey itself: New-Item on the parent does not create it, and
+# ReadRaw would otherwise see a key-less state.
+$seed = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($key)
+try { $seed.SetValue('Path', '${seededValue}', [Microsoft.Win32.RegistryValueKind]::ExpandString) } finally { $seed.Close() }
+
+# 1. Opted out: the registry, the ownership record and the session PATH stay untouched.
+$InstallDir = 'C:\ProgramData\StepCodeFixture\bin'
+$AgentDir = 'C:\ProgramData\StepCodeFixture\agent'
+$env:STEP_NO_MODIFY_PATH = '1'
+$sessionBefore = $env:PATH
+Write-Result -ResolvedVersion '9.9.9' -EnvironmentKey $key -OwnershipKey $own
+'optout-registry-unchanged={0}' -f ((ReadRaw) -eq '${seededValue}')
+'optout-session-unchanged={0}' -f ($env:PATH -eq $sessionBefore)
+'optout-no-ownership={0}' -f (-not (Read-PathOwnership -OwnershipKey $own).Exists)
+
+# 2. Not opted out, but the candidate is a repository directory: refused, not written.
+$env:STEP_NO_MODIFY_PATH = ''
+$InstallDir = '${repoFixture.replaceAll("\\", "/")}'
+$AgentDir = '${join(repoFixture, "agent").replaceAll("\\", "/")}'
+Write-Result -ResolvedVersion '9.9.9' -EnvironmentKey $key -OwnershipKey $own
+'@@AFTER@@'
+'repo-registry-unchanged={0}' -f ((ReadRaw) -eq '${seededValue}')
+'repo-no-ownership={0}' -f (-not (Read-PathOwnership -OwnershipKey $own).Exists)
+
+# 3. A normal install directory is still persisted exactly once, idempotently, and
+#    is recorded as owned.
+$InstallDir = 'C:\ProgramData\StepCodeFixture\bin'
+$AgentDir = 'C:\ProgramData\StepCodeFixture\agent'
+Write-Result -ResolvedVersion '9.9.9' -EnvironmentKey $key -OwnershipKey $own
+'normal={0}' -f (ReadRaw)
+Write-Result -ResolvedVersion '9.9.9' -EnvironmentKey $key -OwnershipKey $own
+'idempotent={0}' -f (ReadRaw)
+'kind={0}' -f ((Get-Item ('HKCU:\' + $key)).GetValueKind('Path'))
+'owned-count={0}' -f (@((Read-PathOwnership -OwnershipKey $own).Directories).Count)
+'real-unchanged={0}' -f ((ReadReal) -eq $realBefore)
+
+`;
+		const scriptPath = join(tmpdir(), `step-writeresult-${suffix}.ps1`);
+		try {
+			await mkdir(join(repoFixture, ".git"), { recursive: true });
+			await mkdir(join(repoFixture, "agent"), { recursive: true });
+			await writePowerShellTestScript(scriptPath, `${functions.join("\n")}\n${registryFixtureHarness(rootPath.slice("HKCU:\\".length), harness)}`);
+			const result = spawnSync(
+				powershellShell,
+				["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath],
+				{ encoding: "utf8" },
+			);
+			assert.equal(result.status, 0, `Write-Result harness should exit 0: ${result.stderr}`);
+
+			// Assertions read the region after the marker so installer banner text
+			// cannot be mistaken for a key=value line.
+			const afterMarker = result.stdout.split("@@AFTER@@")[1] ?? "";
+			const values = Object.fromEntries(
+				[...result.stdout.split("@@AFTER@@")[0].split(/\r?\n/u), ...afterMarker.split(/\r?\n/u)]
+					.filter((line) => /^(?:optout|repo|normal|idempotent|kind|real|owned)-?(?:[a-z-]+)?=/u.test(line))
+					.map((line) => {
+						const separator = line.indexOf("=");
+						return [line.slice(0, separator), line.slice(separator + 1)];
+					}),
+			);
+			// Fails loudly if a call forgot -EnvironmentKey and hit the real key.
+			assert.equal(
+				values["real-unchanged"],
+				"True",
+				"the harness must never modify the real HKCU\\Environment",
+			);
+			assert.equal(
+				values["optout-no-ownership"],
+				"True",
+				"an opted-out run must not record ownership it never wrote",
+			);
+			assert.equal(
+				values["repo-no-ownership"],
+				"True",
+				"a refused candidate must not be recorded as owned",
+			);
+			assert.equal(values["owned-count"], "2", "both appended directories are recorded as owned");
+			assert.equal(values["optout-registry-unchanged"], "True", "STEP_NO_MODIFY_PATH must leave the registry alone");
+			assert.equal(values["optout-session-unchanged"], "True", "STEP_NO_MODIFY_PATH must leave the session PATH alone");
+			assert.equal(values["repo-registry-unchanged"], "True", "a repository candidate must be refused, not persisted");
+			assert.equal(
+				values.normal,
+				// The seeded value keeps its un-expanded %VAR% entry, with the two new
+				// directories appended after it.
+				`${seededValue};C:\\ProgramData\\StepCodeFixture\\bin;C:\\ProgramData\\StepCodeFixture\\agent\\bin`,
+				"a normal install directory is appended after the existing entries",
+			);
+			assert.equal(
+				values.idempotent,
+				values.normal,
+				"re-running for the same directories must not append again",
+			);
+			assert.equal(values.kind, "ExpandString", "the value kind must stay ExpandString");
+		} finally {
+			await rm(repoFixture, { recursive: true, force: true });
+			await rm(scriptPath, { force: true });
+		}
+	},
+);
+
+test(
+	"Remove-PathRegistration removes only owned entries and restores absent state (pwsh)",
+	{ skip: windowsPowerShellSkip },
+	async () => {
+		const source = await readFile(ps1Path, "utf8");
+		const functions = [
+			"Write-Log",
+			"Read-PathOwnership",
+			"Write-PathOwnership",
+			"Clear-PathOwnership",
+			"Remove-PathRegistration",
+		].map((name) => {
+			const match = source.match(new RegExp("function " + name + String.raw` \{[\s\S]*?\n\}`));
+			assert.ok(match, `must be able to extract the ${name} function from install.ps1`);
+			return match[0];
+		});
+
+		// Each case gets its own scratch key so ownership records cannot bleed between
+		// them. The real environment is compared before and after.
+		const suffix = Math.random().toString(16).slice(2);
+		const rootPath = `HKCU:\\Software\\StepCodePathTests-${suffix}`;
+		const rootKey = `Software\\StepCodePathTests-${suffix}`;
+		const harness = String.raw`
+$root = '${rootKey}'
+$rootPath = '${rootPath}'
+New-Item -Path $rootPath -Force | Out-Null
+
+function NewCase([string]$name) {
+  return @{ Env = "$root\$name\Environment"; Own = "$root\$name\Command" }
+}
+function SetPathValue($case, $value) {
+  $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($case.Env)
+  try {
+    if ($null -eq $value) { $k.DeleteValue('Path', $false) }
+    else { $k.SetValue('Path', $value, [Microsoft.Win32.RegistryValueKind]::ExpandString) }
+  } finally { $k.Close() }
+}
+function ReadPathValue($case) {
+  $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($case.Env)
+  if (-not $k) { return '<no-key>' }
+  try {
+    $v = $k.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    if ($null -eq $v) { return '<absent>' }
+    return [string]$v
+  } finally { $k.Close() }
+}
+function ReadReal {
+  $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+  if (-not $k) { return $null }
+  try { return $k.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) }
+  finally { $k.Close() }
+}
+$realBefore = ReadReal
+
+# A. Value absent before the install: after the install writes the entries, removal
+#    deletes the value again instead of leaving '' behind.
+$a = NewCase 'a'
+SetPathValue $a $null
+SetPathValue $a 'C:\ProgramData\CaseA\bin;C:\ProgramData\CaseA\agent\bin'
+Write-PathOwnership -Directories @('C:\ProgramData\CaseA\bin', 'C:\ProgramData\CaseA\agent\bin') -PathWasAbsent $true -OwnershipKey $a.Own
+'absent-recorded={0}' -f (Read-PathOwnership -OwnershipKey $a.Own).PathWasAbsent
+$r = Remove-PathRegistration -EnvironmentKey $a.Env -OwnershipKey $a.Own
+'absent-removed={0}' -f (@($r.Removed).Count)
+'absent-deleted={0}' -f $r.DeletedValue
+'absent-final={0}' -f (ReadPathValue $a)
+'absent-record-cleared={0}' -f (-not (Read-PathOwnership -OwnershipKey $a.Own).Exists)
+
+# B. Unrelated entries, a user-made duplicate and an empty segment all survive.
+$b = NewCase 'b'
+SetPathValue $b '%USERPROFILE%\bin;C:\dupe;C:\dupe;;C:\keep;C:\ProgramData\CaseB\bin;C:\ProgramData\CaseB\agent\bin'
+Write-PathOwnership -Directories @('C:\ProgramData\CaseB\bin', 'C:\ProgramData\CaseB\agent\bin') -OwnershipKey $b.Own
+$r = Remove-PathRegistration -EnvironmentKey $b.Env -OwnershipKey $b.Own
+'others-removed={0}' -f (@($r.Removed).Count)
+'others-final={0}' -f (ReadPathValue $b)
+'others-kind={0}' -f ((Get-Item ('HKCU:\' + $b.Env)).GetValueKind('Path'))
+
+# C. Removal is case-sensitive: a differently-cased entry is not ours.
+$c = NewCase 'c'
+SetPathValue $c 'C:\PROGRAMDATA\CASEC\BIN'
+Write-PathOwnership -Directories @('C:\ProgramData\CaseC\bin') -OwnershipKey $c.Own
+$r = Remove-PathRegistration -EnvironmentKey $c.Env -OwnershipKey $c.Own
+'case-removed={0}' -f (@($r.Removed).Count)
+'case-leftover={0}' -f (@($r.Leftover).Count)
+'case-final={0}' -f (ReadPathValue $c)
+
+# D. Running the removal twice is safe and the second run reports nothing.
+$d = NewCase 'd'
+SetPathValue $d 'C:\keep;C:\ProgramData\CaseD\bin'
+Write-PathOwnership -Directories @('C:\ProgramData\CaseD\bin') -OwnershipKey $d.Own
+[void](Remove-PathRegistration -EnvironmentKey $d.Env -OwnershipKey $d.Own)
+$second = Remove-PathRegistration -EnvironmentKey $d.Env -OwnershipKey $d.Own
+'double-second-removed={0}' -f (@($second.Removed).Count)
+'double-final={0}' -f (ReadPathValue $d)
+
+'real-unchanged={0}' -f ((ReadReal) -eq $realBefore)
+`;
+		const scriptPath = join(tmpdir(), `step-unregister-${suffix}.ps1`);
+		try {
+			await writePowerShellTestScript(scriptPath, `${functions.join("\n")}\n${registryFixtureHarness(rootKey, harness)}`);
+			const result = spawnSync(
+				powershellShell,
+				["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath],
+				{ encoding: "utf8" },
+			);
+			assert.equal(result.status, 0, `unregister harness should exit 0: ${result.stderr}`);
+			const values = Object.fromEntries(
+				result.stdout
+					.trim()
+					.split(/\r?\n/u)
+					.filter((line) => /^[a-z-]+=/u.test(line))
+					.map((line) => {
+						const separator = line.indexOf("=");
+						return [line.slice(0, separator), line.slice(separator + 1)];
+					}),
+			);
+
+			assert.equal(values["real-unchanged"], "True", "the harness must never modify the real HKCU\\Environment");
+			assert.equal(values["absent-recorded"], "True", "the absent-original state must be recorded");
+			assert.equal(values["absent-removed"], "2", "both owned entries are removed");
+			assert.equal(values["absent-deleted"], "True", "a value that did not exist before is deleted, not emptied");
+			assert.equal(values["absent-final"], "<absent>", "the original state is restored");
+			assert.equal(values["absent-record-cleared"], "True", "the ownership record is cleared after removal");
+			assert.equal(values["others-removed"], "2", "only the owned entries are removed");
+			assert.equal(
+				values["others-final"],
+				"%USERPROFILE%\\bin;C:\\dupe;C:\\dupe;;C:\\keep",
+				"unrelated entries, user duplicates and empty segments survive byte-identically",
+			);
+			assert.equal(values["others-kind"], "ExpandString", "the value kind is preserved");
+			assert.equal(values["case-removed"], "0", "removal compares the exact string, not case-insensitively");
+			assert.equal(values["case-leftover"], "1", "the missing entry is reported as released");
+			assert.equal(values["case-final"], "C:\\PROGRAMDATA\\CASEC\\BIN", "a differently-cased entry is left alone");
+			assert.equal(values["double-second-removed"], "0", "a second removal finds nothing to do");
+			assert.equal(values["double-final"], "C:\\keep", "the first removal left the remaining entry intact");
+		} finally {
+			await rm(scriptPath, { force: true });
+		}
+	},
+);
+
+test(
+	"registry fixtures clean only their own subtree after a failure (Windows)",
+	{ skip: windowsPowerShellSkip },
+	async () => {
+		const suffix = Math.random().toString(16).slice(2);
+		const rootKey = `Software\\StepCodePathTests-${suffix}`;
+		const harness = registryCleanupHarness(rootKey);
+		const directory = await mkdtemp(join(tmpdir(), "step-registry-cleanup-"));
+		try {
+			const scriptPath = join(directory, "cleanup.ps1");
+			await writePowerShellTestScript(scriptPath, harness);
+			const result = spawnSync(powershellShell, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath], { encoding: "utf8" });
+			assert.equal(result.status, 0, result.stderr);
+			assert.match(result.stdout, /owner-cleaned=True/u);
+			assert.match(result.stdout, /sibling-kept=True/u);
+			assert.match(result.stdout, /sibling-value=yes/u);
+			assert.match(result.stdout, /root-cleaned=True/u);
+		} finally {
+			await rm(directory, { recursive: true, force: true });
 		}
 	},
 );
@@ -464,3 +1110,65 @@ printf 'UNTERM_KEEP:%s\n' "$(grep -c 'IMPORTANT=keepme' "$2")"
 		}
 	},
 );
+
+// ---------------------------------------------------------------------------
+// Bundled search-tool (rg/fd) prefetch — scripts/copy-search-tools.mjs.
+// Pre-fetching rg/fd into the archive lets the installer copy them into
+// ~/.step-cli/agent/bin with no GitHub download. These assert the asset-naming
+// map (pure, no network) and that both installers copy the bundled binary
+// before falling back to a download.
+// ---------------------------------------------------------------------------
+
+import { assetInfoFor, RG_VERSION, FD_VERSION } from "./copy-search-tools.mjs";
+
+test("copy-search-tools asset naming matches the runtime/installer scheme", () => {
+	// ripgrep: musl (static) for linux-x64, gnu for linux-arm64, no tag prefix.
+	assert.equal(assetInfoFor("rg", "linux-x64").assetName, `ripgrep-${RG_VERSION}-x86_64-unknown-linux-musl.tar.gz`);
+	assert.equal(assetInfoFor("rg", "linux-arm64").assetName, `ripgrep-${RG_VERSION}-aarch64-unknown-linux-gnu.tar.gz`);
+	assert.equal(assetInfoFor("rg", "darwin-arm64").assetName, `ripgrep-${RG_VERSION}-aarch64-apple-darwin.tar.gz`);
+	assert.equal(assetInfoFor("rg", "darwin-arm64").tag, `${RG_VERSION}`);
+
+	// fd: gnu for linux, v-prefixed tag, .exe on windows.
+	assert.equal(assetInfoFor("fd", "linux-x64").assetName, `fd-v${FD_VERSION}-x86_64-unknown-linux-gnu.tar.gz`);
+	assert.equal(assetInfoFor("fd", "darwin-x64").tag, `v${FD_VERSION}`);
+	assert.equal(assetInfoFor("fd", "windows-x64").assetName, `fd-v${FD_VERSION}-x86_64-pc-windows-msvc.zip`);
+	assert.equal(assetInfoFor("fd", "windows-x64").binaryName, "fd.exe");
+	assert.equal(assetInfoFor("rg", "windows-arm64").binaryName, "rg.exe");
+	// ripgrep has no aarch64 Windows build: windows-arm64 falls back to the x64 asset.
+	assert.equal(assetInfoFor("rg", "windows-arm64").assetName, `ripgrep-${RG_VERSION}-x86_64-pc-windows-msvc.zip`);
+	assert.equal(assetInfoFor("rg", "linux-x64").binaryName, "rg");
+
+	assert.throws(() => assetInfoFor("rg", "solaris-sparc"), /Unknown target/);
+	assert.throws(() => assetInfoFor("awk", "linux-x64"), /Unknown tool/);
+});
+
+test("install.sh copies the bundled tool before downloading (static)", async () => {
+	const source = await readFile(shPath, "utf8");
+	assert.match(
+		source,
+		/if \[\[ -n "\$bundled_root" && -f "\$\{bundled_root\}\/tools\/\$\{binary\}" \]\]; then/,
+		"install.sh must prefer the archive's tools/ binary",
+	);
+	// The prefer-bundled branch must sit before the GitHub metadata download.
+	assert.ok(
+		source.indexOf('${bundled_root}/tools/${binary}') < source.indexOf("api.github.com/repos"),
+		"the bundled copy must be attempted before the GitHub download fallback",
+	);
+	assert.match(source, /install_managed_tools "\$archive_root"/, "main must pass the archive root to install_managed_tools");
+});
+
+test("install.ps1 copies the bundled tool before downloading (static)", async () => {
+	const rendered = renderInstallTemplate(await readFile(ps1Path, "utf8"), BASE_URL);
+	assert.ok(
+		rendered.includes("$bundled = Join-Path $ExtractDir (Join-Path 'tools' $binaryName)"),
+		"install.ps1 must resolve the archive's tools\\ binary",
+	);
+	assert.ok(
+		rendered.indexOf("Join-Path 'tools' $binaryName") < rendered.indexOf("api.github.com/repos"),
+		"the bundled copy must be attempted before the GitHub download fallback",
+	);
+	assert.ok(
+		rendered.includes("Install-ManagedTools -TargetId $targetId -WorkDir $workDir -ExtractDir $extractDir"),
+		"main must pass the extract dir to Install-ManagedTools",
+	);
+});

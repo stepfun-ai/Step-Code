@@ -19,9 +19,9 @@ async function setup(
 		tools?: AgentTool[];
 		triggerRatio?: number;
 		contextWindow?: number;
-		keepRecentTokens?: number;
 		contextProjection?: "off" | "clm-v1";
 		models?: HarnessOptions["models"];
+		extensions?: HarnessOptions["extensionFactories"];
 	} = {},
 ): Promise<Harness> {
 	const h = await createHarness({
@@ -31,12 +31,12 @@ async function setup(
 		settings: {
 			compaction: {
 				contextProjection: options.contextProjection ?? "off",
-				keepRecentTokens: options.keepRecentTokens ?? 1,
 				...(options.triggerRatio === undefined ? {} : { triggerRatio: options.triggerRatio }),
 			},
 			retry: { enabled: false },
 		},
 		tools: options.tools ?? [],
+		extensionFactories: options.extensions,
 	});
 	harnesses.push(h);
 	return h;
@@ -77,7 +77,7 @@ describe("compaction trigger policy v2", () => {
 			}),
 		};
 		// Threshold 10K: the ~8K seed plus prompt stays below it until the ~2.5K tool result arrives.
-		const h = await setup({ tools: [bulk], contextWindow: 20_000, triggerRatio: 0.5, keepRecentTokens: 3_000 });
+		const h = await setup({ tools: [bulk], contextWindow: 20_000, triggerRatio: 0.5 });
 		seed(h, "prior observation ".repeat(1_800));
 		let finalContext: Context | undefined;
 		h.setResponses([
@@ -106,6 +106,65 @@ describe("compaction trigger policy v2", () => {
 
 		expect(h.eventsOfType("compaction_start")).toHaveLength(0);
 		expect(h.getPendingResponseCount()).toBe(0);
+	});
+
+	it("checks compaction on the first request after a real user prompt resumes a stopped task", async () => {
+		const h = await setup();
+		seed(h, "prior observation ".repeat(3_300));
+		h.session.stopTask("single_turn_loop");
+		h.setResponses([fauxAssistantMessage(SUMMARY), fauxAssistantMessage("answer")]);
+
+		await h.session.prompt("continue");
+
+		expect(h.session.isTaskStopped()).toBe(false);
+		expect(h.eventsOfType("compaction_start")).toEqual([{ type: "compaction_start", reason: "threshold" }]);
+		expect(h.faux.state.callCount).toBe(2);
+		expect(h.session.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+	});
+
+	it("rechecks compaction when stop and resume interrupt pre-run maintenance", async () => {
+		let maintenanceChecks = 0;
+		const h = await setup({
+			extensions: [
+				(pi) => {
+					pi.on("session_before_compact", (_event, ctx) => {
+						maintenanceChecks++;
+						ctx.stopTask("single_turn_loop");
+						ctx.resumeTask();
+						return { cancel: true };
+					});
+				},
+			],
+		});
+		seed(h, "prior observation ".repeat(3_300));
+		h.setResponses([fauxAssistantMessage("answer")]);
+
+		await h.session.prompt("continue");
+
+		expect(maintenanceChecks).toBe(2);
+		expect(h.faux.state.callCount).toBe(1);
+		expect(h.session.isTaskStopped()).toBe(false);
+	});
+
+	it("does not enter summary degradation recovery after task stop", async () => {
+		const h = await setup();
+		seed(h, "prior observation ".repeat(3_300));
+		h.setResponses([
+			() => {
+				h.session.stopTask("single_turn_loop");
+				return fauxAssistantMessage("", { stopReason: "length" });
+			},
+		]);
+
+		await h.session.prompt("continue");
+
+		expect(h.faux.state.callCount).toBe(1);
+		expect(h.session.isTaskStopped()).toBe(true);
+		expect(h.eventsOfType("compaction_end").at(-1)).toMatchObject({ aborted: true, willRetry: false });
+		expect(h.eventsOfType("agent_settled").at(-1)?.failure).toMatchObject({
+			kind: "guard_stop",
+			reason: "single_turn_loop",
+		});
 	});
 
 	it("honors a configured trigger ratio", async () => {
@@ -456,7 +515,7 @@ describe("compaction trigger policy v2", () => {
 				details: {},
 			}),
 		};
-		const h = await setup({ tools: [bulk], contextWindow: 20_000, triggerRatio: 0.5, keepRecentTokens: 3_000 });
+		const h = await setup({ tools: [bulk], contextWindow: 20_000, triggerRatio: 0.5 });
 		// A hook installed before the session's wrapper that never returns a context.
 		h.session.agent.beforeModelRequest = async () => ({ thinkingLevel: "off" });
 		(h.session as unknown as { _installBeforeModelRequestCompaction(): void })._installBeforeModelRequestCompaction();
@@ -477,7 +536,7 @@ describe("compaction trigger policy v2", () => {
 	});
 
 	it("checks the first request again when steering arrives during the pre-run compaction", async () => {
-		const h = await setup({ contextWindow: 20_000, triggerRatio: 0.5, keepRecentTokens: 3_000 });
+		const h = await setup({ contextWindow: 20_000, triggerRatio: 0.5 });
 		seed(h, "prior observation ".repeat(2_400));
 		const requestChecks: string[] = [];
 		const previous = h.session.agent.beforeModelRequest;
@@ -506,7 +565,7 @@ describe("compaction trigger policy v2", () => {
 	});
 
 	it("checks the first request again when an agent_start listener queues steering", async () => {
-		const h = await setup({ contextWindow: 20_000, triggerRatio: 0.5, keepRecentTokens: 3_000 });
+		const h = await setup({ contextWindow: 20_000, triggerRatio: 0.5 });
 		// ~6K tokens: below the 10K threshold during the pre-run check.
 		seed(h, "prior observation ".repeat(1_300));
 		let steered = false;
@@ -517,8 +576,12 @@ describe("compaction trigger policy v2", () => {
 			}
 		});
 		let firstTaskContext: Context | undefined;
+		let summarizedContext: Context | undefined;
 		const respond = (context: Context) => {
-			if (context.systemPrompt === SUMMARIZATION_SYSTEM_PROMPT) return fauxAssistantMessage(SUMMARY);
+			if (context.systemPrompt === SUMMARIZATION_SYSTEM_PROMPT) {
+				summarizedContext ??= context;
+				return fauxAssistantMessage(SUMMARY);
+			}
 			firstTaskContext ??= context;
 			return fauxAssistantMessage("answer");
 		};
@@ -526,12 +589,17 @@ describe("compaction trigger policy v2", () => {
 		await h.session.prompt("start");
 		expect(steered).toBe(true);
 		expect(h.eventsOfType("compaction_start").map((event) => event.reason)).toEqual(["threshold"]);
-		expect(JSON.stringify(firstTaskContext?.messages)).toContain("STEER");
+		// The steer arrives before the compaction, so the handoff carries it instead of the request.
+		expect(JSON.stringify(summarizedContext?.messages)).toContain("STEER");
+		expect(JSON.stringify(firstTaskContext?.messages)).toContain(
+			"Task in progress. Preserve the bulk evidence result.",
+		);
+		expect(JSON.stringify(firstTaskContext?.messages)).not.toContain("STEER");
 		expect(h.session.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
 	});
 
 	it("re-measures the first request when an agent_start listener refreshes the model to a smaller window", async () => {
-		const h = await setup({ contextWindow: 40_000, triggerRatio: 0.5, keepRecentTokens: 3_000 });
+		const h = await setup({ contextWindow: 40_000, triggerRatio: 0.5 });
 		// ~15K tokens: below 20K (50% of 40K) during the pre-run check, above 10K (50% of 20K) afterwards.
 		seed(h, "prior observation ".repeat(3_300));
 		h.session.subscribe((event) => {

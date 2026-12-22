@@ -73,6 +73,32 @@ describe("repeated identical tool calls in a real session", () => {
 		for (const text of runs[4]!) expect(text).toContain("the run is stopped");
 	});
 
+	it("ends the run when the person stops a batch with an unknown sibling tool", async () => {
+		const h = await createHarness({
+			extensionFactories: [
+				{
+					name: "repeat-tool-call",
+					factory: (pi) => registerRepeatToolCallNotice(pi, { clarify: async () => "stop" as const }),
+				},
+			],
+		});
+		all.push(h);
+		await h.session.bindExtensions({});
+		writeFileSync(join(h.tempDir, "a.md"), "alpha");
+		const sameBatch = () =>
+			fauxAssistantMessage([fauxToolCall("missing", {}), fauxToolCall("read", { path: "a.md" })], {
+				stopReason: "toolUse",
+			});
+		h.setResponses([sameBatch, sameBatch, sameBatch, sameBatch, () => fauxAssistantMessage("not reached")]);
+
+		await h.session.prompt("Check a.md.");
+
+		const assistants = h.session.messages.filter((message) => message.role === "assistant");
+		expect(assistants).toHaveLength(4);
+		expect(assistants.some((message) => getMessageText(message).includes("not reached"))).toBe(false);
+		expect(getMessageText(assistants.at(-1)!)).not.toContain("not reached");
+	});
+
 	it("keeps the notice in the persisted session file", async () => {
 		const h = await guardedHarness(true);
 		writeFileSync(join(h.tempDir, "a.md"), "alpha");

@@ -4,7 +4,7 @@ import { Type } from "typebox";
 import { expect, it, vi } from "vitest";
 import type { SystemPromptProduct } from "../../../src/core/system-prompt.ts";
 import { createStepRuntimeContextExtension } from "../../../src/features/step-runtime-context.ts";
-import { buildStepSystemPromptAppendix } from "../../../src/step/system-prompt.ts";
+import { buildStepSystemPromptAppendix, STEP_APP_SYSTEM_PROMPT_PRODUCT } from "../../../src/step/system-prompt.ts";
 import { createHarness, getMessageText } from "../harness.ts";
 
 /** The Step operating contract, layered on the prompt the way the CLI composes it. */
@@ -141,51 +141,149 @@ it("keeps the system-prompt date when the product does not opt into runtime date
 	}
 });
 
-it.skipIf(!hasGit)("keeps legacy session prompts stable across midnight and rebuilds", async () => {
+it.skipIf(!hasGit).each([STEP_PRODUCT, STEP_APP_SYSTEM_PROMPT_PRODUCT])(
+	"keeps legacy session prompts stable across midnight and rebuilds (%#)",
+	async (product) => {
+		vi.useFakeTimers({ toFake: ["Date"] });
+		let harness: Awaited<ReturnType<typeof createHarness>> | undefined;
+		try {
+			vi.setSystemTime(new Date(2026, 11, 7, 10, 0, 0));
+			harness = await createHarness({
+				systemPromptProduct: product,
+				legacyDateContext: true,
+				setupWorkspace: (directory) => {
+					git(directory, "init", "-q", "-b", "legacy");
+				},
+				extensionFactories: [
+					{ name: "step-runtime-context", factory: createStepRuntimeContextExtension(), hidden: true },
+				],
+			});
+
+			const captured: Array<{ systemPrompt: string; messages: string[] }> = [];
+			const respond = (label: string) => (context: { systemPrompt?: string; messages: unknown[] }) => {
+				captured.push({
+					systemPrompt: context.systemPrompt ?? "",
+					messages: context.messages.map((message) => getMessageText(message)),
+				});
+				return fauxAssistantMessage(label);
+			};
+			harness.setResponses([respond("one"), respond("two")]);
+
+			await harness.session.prompt("first");
+			vi.setSystemTime(new Date(2026, 11, 8, 10, 0, 0));
+			harness.session.setActiveToolsByName(harness.session.getActiveToolNames());
+			await harness.session.prompt("second");
+
+			expect(captured).toHaveLength(2);
+			expect(captured[0]!.systemPrompt).toContain("Today's date: 2026-12-07");
+			expect(captured[1]!.systemPrompt).toBe(captured[0]!.systemPrompt);
+			const firstSnapshots = captured[0]!.messages.filter((text) => text.includes("Current runtime context."));
+			expect(firstSnapshots).toHaveLength(1);
+			expect(firstSnapshots[0]).toContain("Git branch: legacy");
+			expect(firstSnapshots[0]).toContain("Today's date: 2026-12-07");
+			expect(firstSnapshots[0]).toContain("over any earlier date in the system prompt");
+			const secondSnapshots = captured[1]!.messages.filter((text) => text.includes("Current runtime context."));
+			expect(secondSnapshots).toHaveLength(2);
+			expect(secondSnapshots[1]).toContain("Today's date: 2026-12-08");
+		} finally {
+			harness?.cleanup();
+			vi.useRealTimers();
+		}
+	},
+);
+
+it("keeps the app prefix date-free while runtime dates advance across midnight", async () => {
 	vi.useFakeTimers({ toFake: ["Date"] });
 	let harness: Awaited<ReturnType<typeof createHarness>> | undefined;
 	try {
 		vi.setSystemTime(new Date(2026, 11, 7, 10, 0, 0));
 		harness = await createHarness({
-			systemPromptProduct: STEP_PRODUCT,
-			legacyDateContext: true,
-			setupWorkspace: (directory) => {
-				git(directory, "init", "-q", "-b", "legacy");
-			},
+			systemPromptProduct: STEP_APP_SYSTEM_PROMPT_PRODUCT,
 			extensionFactories: [
 				{ name: "step-runtime-context", factory: createStepRuntimeContextExtension(), hidden: true },
 			],
 		});
-
+		expect(harness.session.sessionManager.getHeader()?.dateContext).toBe("runtime");
 		const captured: Array<{ systemPrompt: string; messages: string[] }> = [];
-		const respond = (label: string) => (context: { systemPrompt?: string; messages: unknown[] }) => {
+		const respond = (context: { systemPrompt?: string; messages: unknown[] }) => {
 			captured.push({
 				systemPrompt: context.systemPrompt ?? "",
 				messages: context.messages.map((message) => getMessageText(message)),
 			});
-			return fauxAssistantMessage(label);
+			return fauxAssistantMessage("done");
 		};
-		harness.setResponses([respond("one"), respond("two")]);
-
+		harness.setResponses([respond, respond]);
 		await harness.session.prompt("first");
 		vi.setSystemTime(new Date(2026, 11, 8, 10, 0, 0));
 		harness.session.setActiveToolsByName(harness.session.getActiveToolNames());
 		await harness.session.prompt("second");
-
 		expect(captured).toHaveLength(2);
-		expect(captured[0]!.systemPrompt).toContain("Today's date: 2026-12-07");
+		expect(captured[0]!.systemPrompt).not.toContain("Today's date:");
 		expect(captured[1]!.systemPrompt).toBe(captured[0]!.systemPrompt);
-		const firstSnapshots = captured[0]!.messages.filter((text) => text.includes("Current runtime context."));
-		expect(firstSnapshots).toHaveLength(1);
-		expect(firstSnapshots[0]).toContain("Git branch: legacy");
-		expect(firstSnapshots[0]).toContain("Today's date: 2026-12-07");
-		expect(firstSnapshots[0]).toContain("over any earlier date in the system prompt");
-		const secondSnapshots = captured[1]!.messages.filter((text) => text.includes("Current runtime context."));
-		expect(secondSnapshots).toHaveLength(2);
-		expect(secondSnapshots[1]).toContain("Today's date: 2026-12-08");
+		const snapshots = captured.map((request) =>
+			request.messages.filter((text) => text.includes("Current runtime context.")),
+		);
+		expect(snapshots[0]).toHaveLength(1);
+		expect(snapshots[0]![0]).toContain("Today's date: 2026-12-07");
+		expect(snapshots[1]).toHaveLength(2);
+		expect(snapshots[1]![1]).toContain("Today's date: 2026-12-08");
 	} finally {
 		harness?.cleanup();
 		vi.useRealTimers();
+	}
+});
+
+it("removes the stale app date once when an existing runtime-mode session adopts the corrected product", async () => {
+	const harness = await createHarness({
+		systemPromptProduct: { ...STEP_APP_SYSTEM_PROMPT_PRODUCT, runtimeDateContext: false },
+		sessionPersistence: true,
+		extensionFactories: [
+			{ name: "step-runtime-context", factory: createStepRuntimeContextExtension(), hidden: true },
+		],
+	});
+	try {
+		expect(harness.session.sessionManager.getHeader()?.dateContext).toBe("runtime");
+		const captured: string[] = [];
+		harness.setResponses([
+			(context) => {
+				captured.push(context.systemPrompt ?? "");
+				return fauxAssistantMessage("done");
+			},
+		]);
+		await harness.session.prompt("before the product correction");
+		expect(captured[0]).toContain("Today's date:");
+		const header = { ...harness.session.sessionManager.getHeader()! };
+		const sessionFile = harness.sessionManager.getSessionFile()!;
+		harness.session.dispose();
+		// Read the original file through the session manager, then rebuild with the corrected product.
+		const corrected = await createHarness({
+			systemPromptProduct: STEP_APP_SYSTEM_PROMPT_PRODUCT,
+			extensionFactories: [
+				{ name: "step-runtime-context", factory: createStepRuntimeContextExtension(), hidden: true },
+			],
+		});
+		try {
+			corrected.sessionManager.setSessionFile(sessionFile);
+			corrected.session.agent.state.messages = corrected.sessionManager.buildSessionContext().messages;
+			corrected.session.setActiveToolsByName(corrected.session.getActiveToolNames());
+			corrected.setResponses([
+				(context) => {
+					expect(context.systemPrompt).not.toContain("Today's date:");
+					expect(context.messages.map((message) => getMessageText(message))).toContain(
+						"before the product correction",
+					);
+					expect(context.messages.map((message) => getMessageText(message))).toContain("done");
+					expect(context.messages.some((m) => getMessageText(m).includes("Today's date:"))).toBe(true);
+					return fauxAssistantMessage("done");
+				},
+			]);
+			await corrected.session.prompt("after the product correction");
+			expect(corrected.session.sessionManager.getHeader()).toEqual(header);
+		} finally {
+			corrected.cleanup();
+		}
+	} finally {
+		harness.cleanup();
 	}
 });
 

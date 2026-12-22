@@ -525,6 +525,12 @@ describe("decodeKittyPrintable", () => {
 		assert.strictEqual(decodeKittyPrintable("\x1b[57416u"), ",");
 		assert.strictEqual(decodeKittyPrintable("\x1b[57417u"), undefined);
 	});
+
+	it("should not decode Kitty key release events as typed text", () => {
+		assert.strictEqual(decodeKittyPrintable("\x1b[102;1:1u"), "f");
+		assert.strictEqual(decodeKittyPrintable("\x1b[102;1:2u"), "f");
+		assert.strictEqual(decodeKittyPrintable("\x1b[102;1:3u"), undefined);
+	});
 });
 
 describe("decodePrintableKey", () => {

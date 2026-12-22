@@ -6,7 +6,9 @@
  * and schedules the optional autopilot continuation after a failed run.
  */
 
+import path from "node:path";
 import type { AgentMessage } from "@step-harness/agent-core";
+import { type AssistantMessage, isRetryableAssistantError } from "@step-harness/providers";
 import type {
 	AgentEndEvent,
 	ExtensionContext,
@@ -14,12 +16,16 @@ import type {
 	ToolCallEvent,
 	ToolCallEventResult,
 } from "../core/extensions/types.ts";
+import { normalizePath } from "../utils/paths.ts";
 import { getShellConfig } from "../utils/shell.ts";
+import { patchTargetPaths } from "./apply-patch.ts";
 
 import { analyzeCommandPolicy, type CommandPolicyAnalysis } from "./command-policy.ts";
 import { getThenRunCommand } from "./then-run.ts";
+import { findOutsideWorkspacePaths, withOutsideWorkspaceLine } from "./workspace-boundary.ts";
 
 export { containsDangerousLifecycleCommand, isDangerousCommand } from "./command-policy.ts";
+export { OUTSIDE_WORKSPACE_REASON_PREFIX } from "./workspace-boundary.ts";
 
 export type StepPermissionPresetId = "ask" | "approve-for-me" | "full-access";
 export type StepPermissionMode = "confirm" | "auto";
@@ -56,7 +62,7 @@ export const STEP_PERMISSION_PRESETS: readonly StepPermissionPreset[] = [
 		id: "approve-for-me",
 		label: "Approve for Me",
 		description:
-			"Routine actions run automatically; only actions detected as potentially unsafe and key decisions ask",
+			"Routine actions run automatically; actions detected as potentially unsafe, writes outside the workspace and /tmp, and key decisions ask",
 		mode: "auto",
 		nonInteractiveApproval: "allow",
 		autoResume: true,
@@ -81,7 +87,7 @@ const READ_ONLY_TOOLS = new Set([
 	"search_files",
 	"search_web",
 	"read_file",
-	"find_tools",
+	"clarify_user",
 	// Keep native names safe when a caller explicitly enables a native tool.
 	"ls",
 	"find",
@@ -92,6 +98,7 @@ const READ_ONLY_TOOLS = new Set([
 const WRITE_OR_EXECUTE_TOOLS = new Set([
 	"write_file",
 	"edit_file",
+	"apply_patch",
 	"run_command",
 	"write",
 	"edit",
@@ -99,6 +106,9 @@ const WRITE_OR_EXECUTE_TOOLS = new Set([
 	"powershell",
 	"user_bash",
 ]);
+
+/** Tools whose `path` input names the file they create or modify. */
+const FILE_WRITE_TOOLS = new Set(["write_file", "edit_file", "write", "edit"]);
 
 /** Backoff shared with the previous Step gateway host (5s, 15s, 45s, 2m, 5m). */
 const DEFAULT_AUTO_RESUME_DELAYS_MS = [5_000, 15_000, 45_000, 120_000, 300_000] as const;
@@ -133,7 +143,20 @@ export interface StepToolDecision {
 	analysisIncomplete?: true;
 	/** Machine-readable reason for an incomplete command analysis. */
 	analysisReason?: string;
+	/**
+	 * Write targets outside the writable roots. The reason then carries an
+	 * `Outside the workspace: …` line (OUTSIDE_WORKSPACE_REASON_PREFIX).
+	 */
+	outsideWorkspace?: readonly string[];
 	reason: string;
+}
+
+/** Where a call runs and which directories it may write without confirmation. */
+export interface StepWorkspaceBoundaryContext {
+	/** Session working directory; relative paths and the workspace root resolve from it. */
+	cwd: string;
+	/** Writable directories beyond the workspace, its git worktrees, and the temp directories. */
+	additionalWritableRoots?: readonly string[];
 }
 
 export interface StepPermissionControllerOptions {
@@ -155,6 +178,8 @@ export interface StepPermissionControllerOptions {
 	autoResume?: boolean;
 	/** Per-tool overrides (CLI `--tool-override` is merged here). */
 	toolOverrides?: Record<string, StepToolPermissionMode>;
+	/** Extra writable directories for the Approve for Me workspace boundary. No UI sets this yet. */
+	additionalWritableRoots?: readonly string[];
 	env?: Record<string, string | undefined>;
 }
 
@@ -394,19 +419,38 @@ function combineThenRunDecisions(
 		(verificationRank === mutationRank && flagged(verification) && !flagged(mutation));
 	const lead = verificationLeads ? verification : mutation;
 	const baseReason = verificationLeads ? `then_run (run_command): ${verification.reason}` : mutation.reason;
+	const reason = lead.action === "confirm" ? `${baseReason}\nthen_run: ${command}` : baseReason;
+	// Both halves' out-of-workspace targets are named, whichever half leads.
+	const outside = [...new Set([...(mutation.outsideWorkspace ?? []), ...(verification.outsideWorkspace ?? [])])];
 	return {
 		action: lead.action,
 		hazardous: mutation.hazardous || verification.hazardous,
 		...(mutation.analysisIncomplete || verification.analysisIncomplete ? { analysisIncomplete: true as const } : {}),
-		reason: lead.action === "confirm" ? `${baseReason}\nthen_run: ${command}` : baseReason,
+		...(outside.length > 0 && lead.action === "confirm" ? { outsideWorkspace: outside } : {}),
+		reason: outside.length > 0 && lead.action === "confirm" ? withOutsideWorkspaceLine(reason, outside) : reason,
 	};
+}
+
+/**
+ * Make a path absolute against `cwd` the way the file tools do (`~`, `@`,
+ * Unicode spaces), without lexical `..` normalization: the boundary check
+ * must resolve each component through symlinks before stepping out of it.
+ */
+function absoluteToolPath(value: string, cwd: string): string {
+	const normalized = normalizePath(value, { normalizeUnicodeSpaces: true, stripAtPrefix: true });
+	if (path.isAbsolute(normalized)) return normalized;
+	return cwd.endsWith(path.sep) ? `${cwd}${normalized}` : `${cwd}${path.sep}${normalized}`;
 }
 
 /**
  * Decide a tool call without involving the terminal. This is intentionally
  * conservative for unknown tools: ask mode confirms them, Approve for Me
- * permits them unless the call is hazardous or its analysis is incomplete, and
- * Full Access permits everything (see skipCommandPolicy).
+ * permits them unless the call is hazardous, its analysis is incomplete, or it
+ * writes outside the workspace, and Full Access permits everything (see
+ * skipCommandPolicy).
+ *
+ * `workspace` names the session working directory; it defaults to the process
+ * directory for callers that predate the workspace boundary.
  */
 export function decideStepToolCall(
 	toolName: string,
@@ -414,16 +458,30 @@ export function decideStepToolCall(
 	state: StepPermissionState,
 	overrides: Readonly<Record<string, StepToolPermissionMode>> | undefined = state.toolOverrides,
 	shellContext?: ShellExecutionContext,
+	workspace: StepWorkspaceBoundaryContext = { cwd: process.cwd() },
 ): StepToolDecision {
 	const thenRun = getThenRunCommand(toolName, input);
 	if (thenRun !== undefined) {
 		const { then_run: _thenRun, ...mutationInput } = input;
-		const mutation = decideStepToolCall(toolName, mutationInput, state, overrides, shellContext);
-		const verification = decideStepToolCall("run_command", { command: thenRun }, state, overrides, shellContext);
+		const mutation = decideStepToolCall(toolName, mutationInput, state, overrides, shellContext, workspace);
+		// then_run uses the initial working directory, like a run_command without `cwd`.
+		const verification = decideStepToolCall(
+			"run_command",
+			{ command: thenRun },
+			state,
+			overrides,
+			shellContext,
+			workspace,
+		);
 		return combineThenRunDecisions(mutation, verification, thenRun);
 	}
 	const normalizedName = toolName.trim().toLowerCase();
 	const command = extractCommand(input);
+	// run_command's own `cwd` input changes where relative write targets land.
+	const commandCwd =
+		normalizedName === "run_command" && typeof input.cwd === "string" && input.cwd.trim()
+			? absoluteToolPath(input.cwd, workspace.cwd)
+			: workspace.cwd;
 	let analysis: CommandPolicyAnalysis | undefined;
 	if (command !== undefined) {
 		try {
@@ -434,7 +492,9 @@ export function decideStepToolCall(
 					? undefined
 					: shellContext?.commandPrefix;
 			const script = prefix ? `${prefix}\n${command}` : command;
-			analysis = analyzeCommandPolicy(script, name === "bash" || name === "bash.exe" ? "bash" : "unsupported");
+			analysis = analyzeCommandPolicy(script, name === "bash" || name === "bash.exe" ? "bash" : "unsupported", {
+				cwd: commandCwd,
+			});
 		} catch {
 			analysis = { kind: "unresolved", reason: "shell-configuration" };
 		}
@@ -473,6 +533,31 @@ export function decideStepToolCall(
 		};
 	}
 
+	// Workspace boundary: in Approve for Me a write
+	// outside the writable roots needs a person; in Ask the confirmation names
+	// it. Full Access skips it together with the command gates above. It runs
+	// before per-tool overrides so an `allow` override cannot widen it.
+	const outsideWorkspace = enforceCommandPolicy
+		? findOutsideWorkspacePaths(writeTargets(normalizedName, input, workspace.cwd, analysis), {
+				workspace: workspace.cwd,
+				...(workspace.additionalWritableRoots
+					? { additionalWritableRoots: workspace.additionalWritableRoots }
+					: {}),
+			})
+		: [];
+	if (outsideWorkspace.length > 0) {
+		const base =
+			state.mode === "auto"
+				? `${toolName} writes outside the workspace; explicit approval is required.`
+				: `${toolName} can modify the workspace or execute a command`;
+		return {
+			action: "confirm",
+			hazardous: false,
+			outsideWorkspace,
+			reason: withOutsideWorkspaceLine(base, outsideWorkspace),
+		};
+	}
+
 	if (override) {
 		return {
 			action: override,
@@ -503,6 +588,28 @@ export function decideStepToolCall(
 	};
 }
 
+/**
+ * Locations a call writes, as far as the permission layer can see: a file
+ * tool's `path`, or the statically detected targets of an analyzed command.
+ */
+function writeTargets(
+	toolName: string,
+	input: Record<string, unknown>,
+	cwd: string,
+	analysis: CommandPolicyAnalysis | undefined,
+): string[] {
+	// A patch names its files in the text, so its targets come from the same parser the executor
+	// uses. Text that does not parse changes nothing, and the executor refuses it.
+	if (toolName === "apply_patch") {
+		return (patchTargetPaths(input.input) ?? []).map((target) => absoluteToolPath(target, cwd));
+	}
+	if (FILE_WRITE_TOOLS.has(toolName)) {
+		const target = input.path;
+		return typeof target === "string" && target.trim() ? [absoluteToolPath(target, cwd)] : [];
+	}
+	return analysis?.kind === "ordinary" ? (analysis.writeTargets ?? []) : [];
+}
+
 /** Why a tool call cannot fall back to unattended approval. */
 interface UnattendedCause {
 	/** The policy explicitly refuses unattended approvals. */
@@ -517,9 +624,11 @@ export class StepPermissionController {
 	private toolOverrides: Record<string, StepToolPermissionMode>;
 	private readonly shellContext: () => ShellExecutionContext;
 	private readonly nonInteractiveDenial: StepNonInteractiveDenial;
+	private readonly additionalWritableRoots: readonly string[] | undefined;
 
 	constructor(options: StepPermissionControllerOptions = {}) {
 		this.shellContext = options.shellContext ?? (() => ({}));
+		this.additionalWritableRoots = options.additionalWritableRoots ? [...options.additionalWritableRoots] : undefined;
 		this.state = resolveInitialStepPermissionState(options);
 		this.toolOverrides = cloneToolOverrides(options.toolOverrides ?? {});
 		this.nonInteractiveDenial = resolveNonInteractiveDenial(options);
@@ -558,11 +667,23 @@ export class StepPermissionController {
 	 *
 	 * `hasUI` has to be supplied by the caller, because the effective policy
 	 * differs without a terminal (see unattendedCause). A caller that omits it
-	 * asks for the interactive policy.
+	 * asks for the interactive policy. `cwd` is the session working directory
+	 * the workspace boundary is measured from.
 	 */
-	decide(toolName: string, input: Record<string, unknown>, hasUI = true): StepToolDecision {
+	decide(toolName: string, input: Record<string, unknown>, hasUI = true, cwd = process.cwd()): StepToolDecision {
 		const cause = this.unattendedCause(hasUI);
-		return decideStepToolCall(toolName, input, this.effectiveState(cause), this.toolOverrides, this.shellContext());
+		return decideStepToolCall(
+			toolName,
+			input,
+			this.effectiveState(cause),
+			this.toolOverrides,
+			this.shellContext(),
+			this.workspace(cwd),
+		);
+	}
+
+	private workspace(cwd: string): StepWorkspaceBoundaryContext {
+		return this.additionalWritableRoots ? { cwd, additionalWritableRoots: this.additionalWritableRoots } : { cwd };
 	}
 
 	getOverrides(): Record<string, StepToolPermissionMode> {
@@ -614,11 +735,29 @@ export class StepPermissionController {
 	}
 
 	/** Apply the policy through Pi's before-tool-call result contract. */
-	async handleToolCall(event: ToolCallEvent, context: ExtensionContext): Promise<ToolCallEventResult | undefined> {
+	async handleToolCall(
+		event: ToolCallEvent,
+		context: ExtensionContext,
+		onDecision?: (decision: Readonly<StepToolDecision>) => void,
+	): Promise<ToolCallEventResult | undefined> {
 		const input = event.input;
 		const cause = this.unattendedCause(context.hasUI);
 		const state = this.effectiveState(cause);
-		const decision = decideStepToolCall(event.toolName, input, state, this.toolOverrides, this.shellContext());
+		// Embedders and tests may hand a partial context; fall back to the process directory.
+		const cwd = typeof context.cwd === "string" && context.cwd ? context.cwd : process.cwd();
+		const decision = decideStepToolCall(
+			event.toolName,
+			input,
+			state,
+			this.toolOverrides,
+			this.shellContext(),
+			this.workspace(cwd),
+		);
+		try {
+			onDecision?.(decision);
+		} catch {
+			// A diagnostic observer must never change approval or execution behavior.
+		}
 		if (decision.action === "allow") return undefined;
 
 		if (decision.action === "deny") {
@@ -648,7 +787,7 @@ export class StepPermissionController {
 		const approved = await context.ui.confirm(
 			`${decision.hazardous ? "Dangerous" : "Approve"} ${event.toolName} [${event.toolCallId.slice(-8)}]`,
 			`Call: ${event.toolCallId}\n${decision.reason}\n\n${summarizeToolInput(event.toolName, input)}\n\nBatch calls may ask separately\nbefore approved tools begin running.`,
-			{ signal: context.signal, overlay: true, mirror: true },
+			{ signal: context.signal, overlay: true, mirror: true, toolCallId: event.toolCallId },
 		);
 		if (approved) return undefined;
 		// `user`: someone saw the prompt and refused it, which the trace records as a denial.
@@ -772,6 +911,13 @@ function extractCommand(input: Record<string, unknown>): string | undefined {
 }
 
 function summarizeToolInput(toolName: string, input: Record<string, unknown>): string {
+	// A patch is mostly file content; the confirmation names the files it changes instead.
+	const patched = toolName === "apply_patch" ? patchTargetPaths(input.input) : undefined;
+	if (patched !== undefined) {
+		const listed =
+			patched.length > 3 ? `${patched.slice(0, 3).join(", ")} +${patched.length - 3} more` : patched.join(", ");
+		return patched.length === 0 ? toolName : `${toolName} ${listed}`;
+	}
 	const serialized = Object.entries(input)
 		.map(([key, value]) => `${key}=${typeof value === "string" ? value : JSON.stringify(value)}`)
 		.join(" ");
@@ -824,7 +970,6 @@ export class StepAutoResumeController {
 	private generation = 0;
 	private attempts = 0;
 	private lastFailure = "";
-	private resumedFailure = "";
 
 	constructor(options: StepAutoResumeControllerOptions) {
 		this.options = options;
@@ -833,13 +978,40 @@ export class StepAutoResumeController {
 		this.clearTimer = options.clearTimer ?? ((timer) => clearTimeout(timer));
 	}
 
+	/**
+	 * Remember a retryable failure for `handleAgentSettled`, or end the series.
+	 *
+	 * A repeated failure does not end the series on its own. Everything kept here
+	 * passed `isRetryableAssistantError` — transient transport, server and throttle
+	 * failures — so identical text on the next attempt means an outage still going
+	 * ("Connection error." every time), and stopping on it made the ladder's later
+	 * steps unreachable during the one failure they exist for. The resume cap, the
+	 * user's own input and `retry.maxElapsedMs` bound the series.
+	 */
 	handleAgentEnd(event: AgentEndEvent): void {
-		const failure = describeAssistantFailure(event.messages);
+		const failure = findAssistantFailure(event.messages);
 		if (!failure) {
 			this.reset();
 			return;
 		}
-		this.lastFailure = failure;
+		if (!isRetryableAssistantError(failure)) {
+			// A rejected request (invalid parameters, auth, quota, unsupported model
+			// option) fails identically on every continuation. Resuming would only
+			// append another prompt and the same error to the transcript.
+			if (this.options.isEnabled()) {
+				this.reportTelemetry({
+					outcome: "gave_up",
+					trigger: "model_error",
+					probeStatus: "not_run",
+					probeAttempts: 0,
+					consecutiveResumes: this.attempts,
+					giveUpReason: "not_retryable",
+				});
+			}
+			this.reset();
+			return;
+		}
+		this.lastFailure = failure.errorMessage?.trim() ?? "";
 	}
 
 	handleAgentSettled(): void {
@@ -860,29 +1032,12 @@ export class StepAutoResumeController {
 			return;
 		}
 
-		const failure = this.lastFailure;
-		if (failure === this.resumedFailure && this.attempts > 0) {
-			// A deterministic repeated failure is not helped by an unattended loop.
-			this.reportTelemetry({
-				outcome: "gave_up",
-				trigger: "model_error",
-				probeStatus: "not_run",
-				probeAttempts: 0,
-				consecutiveResumes: this.attempts,
-				giveUpReason: "same_failure",
-			});
-			this.options.announce?.("Autopilot stopped because the same error repeated");
-			this.reset();
-			return;
-		}
-
 		const generation = ++this.generation;
 		const delayMs = this.delaysMs[this.attempts] ?? 0;
 		this.timer = this.setTimer(() => {
 			this.timer = undefined;
 			if (generation !== this.generation || !this.options.isEnabled() || !this.options.canResume()) return;
 			this.attempts += 1;
-			this.resumedFailure = failure;
 			this.reportTelemetry({
 				outcome: "resumed",
 				trigger: "model_error",
@@ -918,6 +1073,7 @@ export class StepAutoResumeController {
 		timer.unref?.();
 	}
 
+	/** Stop a pending resume and forget the failure that scheduled it; the attempt count stays (see `reset`). */
 	cancel(): void {
 		this.generation += 1;
 		if (this.timer !== undefined) {
@@ -928,14 +1084,12 @@ export class StepAutoResumeController {
 		// around would let a later, unrelated `agent_settled` event schedule a
 		// stale continuation after a session switch or manual abort.
 		this.lastFailure = "";
-		this.resumedFailure = "";
 	}
 
 	reset(): void {
 		this.cancel();
 		this.attempts = 0;
 		this.lastFailure = "";
-		this.resumedFailure = "";
 	}
 
 	private reportTelemetry(event: StepAutoResumeTelemetry): void {
@@ -950,14 +1104,13 @@ export class StepAutoResumeController {
 export const AUTO_RESUME_PROMPT =
 	"The previous turn was interrupted by a transient model or transport error. Re-read the recent transcript and continue from where it stopped. Do not restart from scratch or repeat tool calls whose results are already present. If the work needs a decision from the user, stop and explain what is needed.";
 
-function describeAssistantFailure(messages: AgentMessage[]): string | undefined {
+/** The last assistant message when it ended in a provider error with a message. */
+function findAssistantFailure(messages: AgentMessage[]): AssistantMessage | undefined {
 	for (let index = messages.length - 1; index >= 0; index -= 1) {
 		const message = messages[index];
 		if (message?.role !== "assistant") continue;
-		const errorMessage =
-			"errorMessage" in message && typeof message.errorMessage === "string" ? message.errorMessage : "";
-		if (message.stopReason !== "error" || errorMessage.trim().length === 0) return undefined;
-		return errorMessage.trim();
+		if (message.stopReason !== "error" || !message.errorMessage?.trim()) return undefined;
+		return message;
 	}
 	return undefined;
 }

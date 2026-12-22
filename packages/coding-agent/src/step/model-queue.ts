@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ModelFetch, ModelFetchFactory, ModelFetchRequest, ModelQueueState } from "../core/model-fetch.ts";
+import { resolveStepBusinessUrl } from "./business-environments.ts";
 
 /**
  * Client side of the Step model request queue.
@@ -47,17 +48,35 @@ const LIMIT_SCOPE_HEADER = "x-stepcode-limit-scope";
 const RETRY_AFTER_HEADER = "retry-after-ms";
 /** Request headers that describe the model request's body; the control requests carry their own. */
 const BODY_HEADERS = new Set(["content-length", "content-type", "content-encoding", "transfer-encoding", "accept"]);
+/** The business environment's Step API URLs; the queue lives on each of their hosts. */
+const QUEUE_HOST_KEYS = [
+	"STEPCODE_STEP_PLAN_API_URL",
+	"STEPCODE_STEP_PLAN_API_OVERSEA_URL",
+	"STEPCODE_PLATFORM_API_URL",
+	"STEPCODE_PLATFORM_API_OVERSEA_URL",
+] as const;
+
 /**
  * The queue endpoint of each Step API host, by the model request's host name.
- * Fixed on purpose: the queue exists only on these public hosts, so it is keyed
- * by them and never by configuration. Telemetry's endpoint classification
- * (`isStepPlatformUrl`) also follows configured proxies; the two are kept apart
- * deliberately, and a request to any other host is never queued.
+ * The hosts are those of the resolved business environment: production names
+ * `api.stepfun.com` and `api.stepfun.ai`, or explicit override hosts. Keyed by
+ * these hosts only, never by a provider's configured base URL: telemetry's
+ * endpoint classification (`isStepPlatformUrl`) also follows configured
+ * proxies; the two are kept apart deliberately, and a request to any other
+ * host is never queued.
  */
-const QUEUE_ENDPOINTS: Readonly<Record<string, string>> = {
-	"api.stepfun.com": "https://api.stepfun.com/stepcode/v1/queue",
-	"api.stepfun.ai": "https://api.stepfun.ai/stepcode/v1/queue",
-};
+export function stepQueueEndpoints(env: Record<string, string | undefined> = process.env): Record<string, string> {
+	const endpoints: Record<string, string> = {};
+	for (const key of QUEUE_HOST_KEYS) {
+		try {
+			const url = new URL(resolveStepBusinessUrl(key, env));
+			if (url.protocol === "https:") endpoints[url.hostname] = `${url.origin}/stepcode/v1/queue`;
+		} catch {
+			// A malformed override names no queue host.
+		}
+	}
+	return endpoints;
+}
 /** Poll interval when the server names none. */
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
 /** Upper bound of a server-named poll interval, so one bad value cannot stall a waiting call. */
@@ -121,9 +140,9 @@ export function stepModelQueueStatusText(state: ModelQueueState): string {
 
 /** Hooks for tests; not configuration. */
 export interface StepModelQueueOptions {
-	/** Replaces the fixed queue endpoints, by request host name. */
+	/** Replaces the resolved queue endpoints, by request host name. */
 	readonly queueEndpoints?: Readonly<Record<string, string>>;
-	/** How long polling may fail in a row before the call ends with an error. Default 30s. */
+	/** How long polling may keep failing before the request is resent under the same id. Default 30s. */
 	readonly pollFailureBudgetMs?: number;
 	/** How long one call may wait in line in all. Default 20 minutes. */
 	readonly maxWaitMs?: number;
@@ -291,7 +310,7 @@ export function createStepModelQueueFetch(
 		// Decided from the URL alone, so a request that is not queued is passed on
 		// without copying its body.
 		const url = requestUrl(input);
-		const endpoints = options.queueEndpoints ?? QUEUE_ENDPOINTS;
+		const endpoints = options.queueEndpoints ?? stepQueueEndpoints();
 		const queueBase = url && Object.hasOwn(endpoints, url.hostname) ? endpoints[url.hostname] : undefined;
 		if (!url || !queueBase || isQueueControl(url, queueBase)) return base(input, init);
 		return queuedFetch(input, init, queueBase);
@@ -488,6 +507,9 @@ export function createStepModelQueueFetch(
 				hold();
 				position = nonNegativeInteger(response.headers.get(POSITION_HEADER)) ?? position;
 				delay = pollInterval(response.headers.get(RETRY_AFTER_HEADER));
+				// This answer proves the status endpoint is healthy again, so the
+				// next failure budget starts here, not before the resend.
+				lastSuccess = now();
 				void response.body?.cancel().catch(() => {});
 				publishWaiting();
 			}

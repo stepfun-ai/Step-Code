@@ -70,6 +70,11 @@ export interface BeforeToolCallResult {
 	 */
 	terminate?: boolean;
 	/**
+	 * End the turn when this blocked call settles, regardless of sibling results.
+	 * Use this for an explicit user stop; `terminate` remains the all-or-nothing hint.
+	 */
+	stopTurn?: boolean;
+	/**
 	 * Who blocked the call, as a host-defined code (for example a permission rule
 	 * or a mode that forbids the tool). The loop does not interpret it; it is
 	 * forwarded on `tool_execution_end.notExecuted` so a host can record why the
@@ -84,7 +89,7 @@ export interface BeforeToolCallResult {
  * - `tool_not_found`: no tool with that name is registered for the run.
  * - `invalid_arguments`: argument preparation or schema validation failed.
  * - `output_truncated`: the assistant message hit the output limit, so its arguments may be incomplete.
- * - `skipped_after_stop`: an earlier call in a sequential batch ended the turn.
+ * - `skipped_after_stop`: a control call ended the turn before this call started.
  * - `aborted_before_start`: the run was aborted before the call started.
  */
 export type ToolNotRunReason =
@@ -468,6 +473,8 @@ export interface AgentToolResult<T> {
 	usage?: Usage;
 	/** Names of tools introduced by this result and available from this transcript point onward. */
 	addedToolNames?: string[];
+	/** Deferred tools whose definitions this result loaded (tool search results). */
+	toolReferences?: string[];
 	/**
 	 * End this turn regardless of sibling results. In a sequential batch, later
 	 * calls receive skipped results instead of executing; parallel calls already
@@ -501,6 +508,20 @@ export type AgentToolUpdateCallback<T = any> = (partialResult: AgentToolResult<T
 export interface AgentTool<TParameters extends TSchema = TSchema, TDetails = any> extends Tool<TParameters> {
 	/** Human-readable label for UI display. */
 	label: string;
+	/** Alternate names the loop resolves to this tool (for example a mode-specific alias). */
+	aliases?: readonly string[];
+	/** Tool search: keep this tool's definition out of the resident prompt unless `alwaysLoad`. */
+	shouldDefer?: boolean;
+	/** Tool search: keep the full definition resident even when `shouldDefer` is set. */
+	alwaysLoad?: boolean;
+	/** Tool search: extra keyword hint for search ranking. */
+	searchHint?: string;
+	/** Tool search: MCP server identity for deferred MCP tools. */
+	mcpPresentation?: {
+		readonly serverName: string;
+		readonly toolName: string;
+		readonly pluginId?: string;
+	};
 	/**
 	 * Optional compatibility shim for raw tool-call arguments before schema validation.
 	 * Must return an object that matches `TParameters`.

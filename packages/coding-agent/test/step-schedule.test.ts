@@ -1,9 +1,11 @@
 import type { AgentMessage } from "@step-harness/agent-core";
 import { describe, expect, test, vi } from "vitest";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "../src/core/extensions/types.ts";
+import { GOAL_RECOVERY_MAX_ATTEMPTS } from "../src/features/goal-recovery.ts";
 import {
 	continuationPrompt,
 	createStepGoalExtension,
+	getStepGoal,
 	type StepGoalRecord,
 	StepGoalRuntime,
 	type StepGoalSnapshot,
@@ -26,25 +28,49 @@ function assistant(
 function runtimeHarness(options: { idle?: boolean; pending?: boolean; now?: () => number } = {}) {
 	let idle = options.idle ?? false;
 	let pending = options.pending ?? false;
+	let nowMs = 1_000;
 	const persisted: Array<StepGoalSnapshot | undefined> = [];
 	const continuations: Array<{ goal: StepGoalRecord; delivery: "queued" | "immediate" }> = [];
+	/** Timers this runtime armed, exposed so a test can fire them at its own pace. */
+	const timers = new Map<number, { callback: () => void; delayMs: number }>();
+	let timerId = 0;
 	const runtime = new StepGoalRuntime({
-		now: options.now ?? (() => 1_000),
+		now: options.now ?? (() => nowMs),
 		idFactory: () => "goal-1",
 		isIdle: () => idle,
 		hasPendingMessages: () => pending,
 		persist: (snapshot) => persisted.push(snapshot),
 		requestContinuation: (continuation) => continuations.push(continuation),
+		setTimer: (callback, delayMs) => {
+			const id = ++timerId;
+			timers.set(id, { callback, delayMs });
+			return id as unknown as ReturnType<typeof setTimeout>;
+		},
+		clearTimer: (handle) => {
+			timers.delete(handle as unknown as number);
+		},
 	});
 	return {
 		runtime,
 		persisted,
 		continuations,
+		timers,
+		/** Advance the clock and fire every armed timer, oldest first. */
+		fireTimers: (advanceMs = 0) => {
+			nowMs += advanceMs;
+			for (const [id, timer] of [...timers]) {
+				timers.delete(id);
+				timer.callback();
+			}
+		},
 		setIdle: (value: boolean) => {
 			idle = value;
 		},
 		setPending: (value: boolean) => {
 			pending = value;
+		},
+		advance: (ms: number) => {
+			nowMs += ms;
 		},
 	};
 }
@@ -260,7 +286,23 @@ describe("StepGoalRuntime", () => {
 			{ ...assistant("error"), errorMessage: "overloaded_error" } as unknown as AgentMessage,
 		]);
 		limited.runtime.onAgentSettled();
-		expect(limited.runtime.get()?.status).toBe("usage_limited");
+		// Capacity and throttling are temporary: the goal waits them out instead of
+		// stopping for a resume the person would have to trigger by hand.
+		expect(limited.runtime.get()?.status).toBe("active");
+		expect(limited.runtime.get()?.recovery).toBeDefined();
+
+		// Regression: an exhausted Step Plan credit read as blocked.
+		const noCredit = runtimeHarness();
+		noCredit.runtime.start("Keep going", "session-1");
+		noCredit.runtime.onAgentStart();
+		noCredit.runtime.onAgentEnd([
+			{
+				...assistant("error"),
+				errorMessage: "402 you have no left credit for step plan",
+			} as unknown as AgentMessage,
+		]);
+		noCredit.runtime.onAgentSettled();
+		expect(noCredit.runtime.get()?.status).toBe("usage_limited");
 	});
 
 	test("pauses an interrupted run and blocks an errored run", () => {
@@ -279,6 +321,245 @@ describe("StepGoalRuntime", () => {
 		expect(failed.runtime.get()?.status).toBe("blocked");
 	});
 
+	test("a transient failure keeps the goal active and schedules a continuation", () => {
+		const harness = runtimeHarness({ idle: true });
+		harness.runtime.start("Ship the firmware build", "session-1");
+		harness.runtime.onAgentStart();
+		harness.runtime.onAgentEnd([
+			{ ...assistant("error"), errorMessage: "Connection error." } as unknown as AgentMessage,
+		]);
+		harness.runtime.onAgentSettled();
+		// Regression: this used to end the goal as `blocked` after ~14s of retries.
+		expect(harness.runtime.get()?.status).toBe("active");
+		expect(harness.runtime.get()?.recovery).toMatchObject({ attempt: 1 });
+		expect(harness.continuations).toHaveLength(0);
+		expect([...harness.timers.values()].map((timer) => timer.delayMs)).toEqual([60_000]);
+	});
+
+	test("the scheduled continuation resumes the goal", () => {
+		const harness = runtimeHarness({ idle: true });
+		harness.runtime.start("Ship the firmware build", "session-1");
+		harness.runtime.onAgentStart();
+		harness.runtime.onAgentEnd([
+			{ ...assistant("error"), errorMessage: "502 Bad Gateway" } as unknown as AgentMessage,
+		]);
+		harness.runtime.onAgentSettled();
+		harness.fireTimers(60_000);
+		expect(harness.continuations).toHaveLength(1);
+		expect(harness.continuations[0]?.delivery).toBe("immediate");
+	});
+
+	test("a busy session waits again without spending an attempt", () => {
+		const harness = runtimeHarness({ idle: false, pending: true });
+		harness.runtime.start("Ship the firmware build", "session-1");
+		harness.runtime.onAgentStart();
+		harness.runtime.onAgentEnd([{ ...assistant("error"), errorMessage: "fetch failed" } as unknown as AgentMessage]);
+		harness.runtime.onAgentSettled();
+		expect(harness.runtime.get()?.recovery?.attempt).toBe(1);
+		harness.fireTimers(60_000);
+		// Someone is typing: their turn comes first, and the goal does not spend a
+		// recovery attempt on a wait it did not choose.
+		expect(harness.continuations).toHaveLength(0);
+		expect(harness.runtime.get()?.recovery?.attempt).toBe(1);
+		expect([...harness.timers.values()].map((timer) => timer.delayMs)).toEqual([10_000]);
+		harness.setPending(false);
+		harness.setIdle(true);
+		harness.fireTimers(10_000);
+		expect(harness.continuations).toHaveLength(1);
+	});
+
+	test("a run that works ends the episode and a later failure starts a fresh one", () => {
+		const harness = runtimeHarness({ idle: true });
+		harness.runtime.start("Ship the firmware build", "session-1");
+		harness.runtime.onAgentStart();
+		harness.runtime.onAgentEnd([
+			{ ...assistant("error"), errorMessage: "Connection error." } as unknown as AgentMessage,
+		]);
+		harness.runtime.onAgentSettled();
+		expect(harness.runtime.get()?.recovery).toBeDefined();
+
+		// The recovery run completed: the goal's next failure must get the full budget.
+		harness.runtime.onAgentStart();
+		harness.runtime.onAgentEnd([assistant("stop", 10)]);
+		harness.runtime.onAgentSettled();
+		expect(harness.runtime.get()?.recovery).toBeUndefined();
+
+		harness.runtime.onAgentStart();
+		harness.runtime.onAgentEnd([
+			{ ...assistant("error"), errorMessage: "Connection error." } as unknown as AgentMessage,
+		]);
+		harness.runtime.onAgentSettled();
+		expect(harness.runtime.get()?.recovery?.attempt).toBe(1);
+	});
+
+	test("the episode ends paused once the recovery budget is spent", () => {
+		let now = 1_000;
+		const harness = runtimeHarness({ idle: true, now: () => now });
+		harness.runtime.start("Ship the firmware build", "session-1");
+		harness.runtime.onAgentStart();
+		harness.runtime.onAgentEnd([
+			{ ...assistant("error"), errorMessage: "Connection error." } as unknown as AgentMessage,
+		]);
+		harness.runtime.onAgentSettled();
+		// Every continuation fails the same way; the window, not the count, ends it.
+		for (let round = 0; round < GOAL_RECOVERY_MAX_ATTEMPTS; round++) {
+			const timer = [...harness.timers.values()][0];
+			if (!timer) break;
+			now += timer.delayMs;
+			harness.fireTimers(0);
+			if (harness.runtime.get()?.status !== "active") break;
+			harness.runtime.onAgentStart();
+			harness.runtime.onAgentEnd([
+				{ ...assistant("error"), errorMessage: "Connection error." } as unknown as AgentMessage,
+			]);
+			harness.runtime.onAgentSettled();
+		}
+		expect(harness.runtime.get()?.status).toBe("paused");
+		expect(harness.runtime.get()?.recovery).toBeUndefined();
+	});
+
+	test("the last tier still runs when the host was busy at its due time", () => {
+		// Reported in review: a due continuation that had to wait for a busy host asked whether a
+		// *further* tier fit, found none, and ended the series without a status change — the goal
+		// stayed active with no timer and no continuation. The attempt already due must still run.
+		let now = 1_000;
+		const harness = runtimeHarness({ idle: true, now: () => now });
+		harness.runtime.start("Ship the firmware build", "session-1");
+		const fail = () => {
+			harness.runtime.onAgentStart();
+			harness.runtime.onAgentEnd([
+				{ ...assistant("error"), errorMessage: "Connection error." } as unknown as AgentMessage,
+			]);
+			harness.runtime.onAgentSettled();
+		};
+		fail();
+		// Spend every tier but the last, each run failing after the default ten-minute retry budget.
+		for (let round = 1; round < GOAL_RECOVERY_MAX_ATTEMPTS; round++) {
+			const timer = [...harness.timers.values()][0];
+			now += timer?.delayMs ?? 0;
+			harness.fireTimers(0);
+			now += 10 * 60_000;
+			fail();
+		}
+		expect(harness.runtime.get()?.recovery?.attempt).toBe(GOAL_RECOVERY_MAX_ATTEMPTS);
+		const continuationsBefore = harness.continuations.length;
+		// The last tier comes due while someone is typing.
+		harness.setPending(true);
+		now += [...harness.timers.values()][0]?.delayMs ?? 0;
+		harness.fireTimers(0);
+		expect(harness.runtime.get()?.status).toBe("active");
+		expect(harness.timers.size, "it waits again instead of ending the series").toBe(1);
+		// Once the person is done, the due attempt runs.
+		harness.setPending(false);
+		now += 10_000;
+		harness.fireTimers(0);
+		expect(harness.continuations.length).toBe(continuationsBefore + 1);
+		// When that attempt fails too, the series is over and the goal pauses.
+		now += 10 * 60_000;
+		fail();
+		expect(harness.runtime.get()?.status).toBe("paused");
+	});
+
+	test("shutting down keeps the stored episode, so a restart does not reset its window", () => {
+		// Reported in review: shutdown dropped the stored episode, so reopening the host started a
+		// fresh 30-minute window and a host restarted often enough never stopped retrying.
+		const harness = runtimeHarness({ idle: true });
+		harness.runtime.start("Ship the firmware build", "session-1");
+		harness.runtime.onAgentStart();
+		harness.runtime.onAgentEnd([
+			{ ...assistant("error"), errorMessage: "Connection error." } as unknown as AgentMessage,
+		]);
+		harness.runtime.onAgentSettled();
+		const recoveryOf = (snapshot: StepGoalSnapshot | undefined) =>
+			snapshot && "recovery" in snapshot ? snapshot.recovery : undefined;
+		expect(recoveryOf(harness.persisted.at(-1))).toMatchObject({ attempt: 1 });
+		const writesBefore = harness.persisted.length;
+		harness.runtime.shutdown();
+		expect(harness.timers.size, "the timer does not outlive the runtime").toBe(0);
+		expect(harness.persisted.length, "nothing is written on shutdown").toBe(writesBefore);
+		expect(recoveryOf(harness.persisted.at(-1))).toMatchObject({ attempt: 1 });
+	});
+
+	test("a person's pause cancels the scheduled recovery", () => {
+		const harness = runtimeHarness({ idle: true });
+		harness.runtime.start("Ship the firmware build", "session-1");
+		harness.runtime.onAgentStart();
+		harness.runtime.onAgentEnd([
+			{ ...assistant("error"), errorMessage: "Connection error." } as unknown as AgentMessage,
+		]);
+		harness.runtime.onAgentSettled();
+		harness.runtime.setUserStatus("paused");
+		expect(harness.timers.size).toBe(0);
+		expect(harness.runtime.get()?.recovery).toBeUndefined();
+	});
+
+	test("a fatal failure still blocks and a quota failure still reads usage_limited", () => {
+		const fatal = runtimeHarness({ idle: true });
+		fatal.runtime.start("Ship the firmware build", "session-1");
+		fatal.runtime.onAgentStart();
+		fatal.runtime.onAgentEnd([
+			{
+				...assistant("error"),
+				errorMessage: "invalid_request_error: unknown field",
+				errorKind: "invalid_request",
+			} as unknown as AgentMessage,
+		]);
+		fatal.runtime.onAgentSettled();
+		expect(fatal.runtime.get()?.status).toBe("blocked");
+		expect(fatal.runtime.get()?.recovery).toBeUndefined();
+		expect(fatal.continuations).toHaveLength(0);
+	});
+
+	test("a stored recovery episode is restored only for an active goal", () => {
+		const { runtime } = runtimeHarness();
+		const active = runtime.restoreSnapshot(
+			{
+				id: "goal-1",
+				sessionId: "session-1",
+				objective: "Ship it",
+				status: "active",
+				tokensUsed: 0,
+				timeUsedSeconds: 0,
+				createdAt: "2026-12-10T00:00:00.000Z",
+				updatedAt: "2026-12-10T00:00:00.000Z",
+				iteration: 1,
+				recovery: {
+					attempt: 2,
+					windowStartedAt: "2026-12-10T00:00:00.000Z",
+					nextAttemptAt: "2026-12-10T00:05:00.000Z",
+				},
+			},
+			"session-1",
+		);
+		expect(active.goal?.recovery).toEqual({
+			attempt: 2,
+			windowStartedAt: Date.parse("2026-12-10T00:00:00.000Z"),
+			nextAttemptAt: Date.parse("2026-12-10T00:05:00.000Z"),
+		});
+
+		// A paused goal carrying one would arm a timer nobody asked for.
+		const paused = runtime.restoreSnapshot(
+			{
+				id: "goal-2",
+				sessionId: "session-1",
+				objective: "Ship it",
+				status: "paused",
+				tokensUsed: 0,
+				timeUsedSeconds: 0,
+				createdAt: "2026-12-10T00:00:00.000Z",
+				updatedAt: "2026-12-10T00:00:00.000Z",
+				iteration: 1,
+				recovery: {
+					attempt: 2,
+					windowStartedAt: "2026-12-10T00:00:00.000Z",
+					nextAttemptAt: "2026-12-10T00:05:00.000Z",
+				},
+			},
+			"session-1",
+		);
+		expect(paused.goal?.recovery).toBeUndefined();
+	});
+
 	test("a settled run failure stops the goal even when the turn looks complete", () => {
 		// An empty turn keeps the provider's stop reason on its message, so `agent_end`
 		// alone reads as a normal stop. Only the settled failure says the run failed.
@@ -288,10 +569,26 @@ describe("StepGoalRuntime", () => {
 		failed.runtime.onAgentEnd([assistant("stop")]);
 		expect(failed.runtime.get()?.status).toBe("active");
 		failed.runtime.onAgentSettled({
+			kind: "incomplete_turn",
+			reason: "no_visible_output",
 			message: "The model returned no visible answer or executable tool call.",
 		});
 		expect(failed.runtime.get()?.status).toBe("blocked");
 		expect(failed.continuations).toHaveLength(0);
+	});
+
+	test("a guard stop pauses the goal instead of marking it blocked", () => {
+		const stopped = runtimeHarness();
+		stopped.runtime.start("Recover the service", "session-1");
+		stopped.runtime.onAgentStart();
+		stopped.runtime.onAgentEnd([assistant("stop")]);
+		stopped.runtime.onAgentSettled({
+			kind: "guard_stop",
+			reason: "single_turn_loop",
+			message: "The model repeated in a single turn.",
+		});
+		expect(stopped.runtime.get()?.status).toBe("paused");
+		expect(stopped.continuations).toHaveLength(0);
 	});
 
 	test("an empty turn alone does not fail the goal: the settled outcome decides", () => {
@@ -339,6 +636,15 @@ describe("StepGoalRuntime", () => {
 		expect(prompt).toContain("original/user-triggered turn");
 		expect(prompt).toContain("fresh blocked audit");
 		expect(prompt).toContain("budget is nearly exhausted");
+		expect(prompt).not.toContain("asks for these skills");
+	});
+
+	test("names the skills an objective picked with /skill:", () => {
+		const harness = runtimeHarness();
+		const goal = harness.runtime.start("/skill:caveman build the downloader, then /skill:review-pr it", "session-1");
+		const prompt = continuationPrompt(goal);
+		expect(prompt).toContain("/skill:caveman build the downloader");
+		expect(prompt).toContain("The objective asks for these skills: caveman, review-pr.");
 	});
 
 	test("returns a completion usage report only for completed budgeted goals", async () => {
@@ -437,7 +743,9 @@ interface ExtensionHarness {
 	setIdle: (value: boolean) => void;
 }
 
-function extensionHarness(options: { telemetry?: StepTelemetryReporter; idle?: boolean } = {}): ExtensionHarness {
+function extensionHarness(
+	options: { telemetry?: StepTelemetryReporter; idle?: boolean; onRuntime?: (runtime: StepGoalRuntime) => void } = {},
+): ExtensionHarness {
 	const tools = new Map<string, ToolDefinition>();
 	const commands = new Map<string, (args: string, ctx: ExtensionContext) => Promise<void>>();
 	const sent: Array<{ message: Record<string, unknown>; options?: Record<string, unknown> }> = [];
@@ -452,7 +760,15 @@ function extensionHarness(options: { telemetry?: StepTelemetryReporter; idle?: b
 		hasPendingMessages: () => false,
 		hasPendingUserDecision: () => false,
 		abort: vi.fn(),
-		ui: { notify: vi.fn(), input: vi.fn(async () => undefined), setStatus: vi.fn() },
+		stopTask: vi.fn(),
+		resumeTask: vi.fn(),
+		isTaskStopped: () => false,
+		ui: {
+			notify: vi.fn(),
+			confirm: vi.fn(async () => true),
+			input: vi.fn(async () => undefined),
+			setStatus: vi.fn(),
+		},
 		sessionManager: {
 			getSessionId: () => "session-1",
 			getEntries: () => entries,
@@ -478,7 +794,7 @@ function extensionHarness(options: { telemetry?: StepTelemetryReporter; idle?: b
 			sent.push({ message, options });
 		},
 	} as unknown as ExtensionAPI;
-	createStepGoalExtension({ telemetry: options.telemetry })(api);
+	createStepGoalExtension({ telemetry: options.telemetry, onRuntime: options.onRuntime })(api);
 	return {
 		tools,
 		commands,
@@ -515,6 +831,23 @@ describe("Step goal extension", () => {
 			message: { customType: "step-goal", display: false },
 			options: { triggerTurn: true },
 		});
+	});
+
+	test("task_stop pauses an active goal and prevents settlement from continuing it", async () => {
+		let runtime: StepGoalRuntime | undefined;
+		const harness = extensionHarness({
+			onRuntime: (value) => {
+				runtime = value;
+			},
+		});
+		await emit(harness, "session_start");
+		await harness.commands.get("goal")?.("Run the tests", harness.ctx);
+		await emit(harness, "agent_start");
+		await emit(harness, "task_stop", { reason: "single_turn_loop" });
+		expect(runtime?.get()?.status).toBe("paused");
+		await emit(harness, "agent_end", { messages: [assistant()] });
+		await emit(harness, "agent_settled");
+		expect(harness.sent).toHaveLength(1);
 	});
 
 	test("a /goal objective's leading skills load on the kickoff only", async () => {
@@ -630,6 +963,23 @@ describe("Step goal extension", () => {
 		expect(disabled.commands.size).toBe(0);
 	});
 
+	test("hands the host the runtime it owns, which keeps persisting through the extension", async () => {
+		let runtime: StepGoalRuntime | undefined;
+		const harness = extensionHarness({
+			onRuntime: (value) => {
+				runtime = value;
+			},
+		});
+		expect(runtime).toBeDefined();
+		await harness.tools
+			.get("create_goal")
+			?.execute("call-1", { objective: "ship it" }, undefined, undefined, harness.ctx);
+		// The host reads the same goal the extension created, and the extension still journals it.
+		expect(runtime?.get()?.objective).toBe("ship it");
+		expect(runtime?.elapsedActiveSeconds()).toBe(0);
+		expect(harness.entries.length).toBeGreaterThan(0);
+	});
+
 	test("accepts an inline objective for headless goal edits", async () => {
 		const harness = extensionHarness();
 		await harness.tools
@@ -650,6 +1000,72 @@ describe("Step goal extension", () => {
 		const goalCommand = track.mock.calls.find(([event]) => event === "goal_command_used");
 		expect(goalCommand?.[1]).toEqual({ subcommand: "start" });
 		expect(JSON.stringify(track.mock.calls)).not.toContain("customer-secret");
+	});
+
+	test("a new objective asks before replacing an unfinished goal", async () => {
+		const harness = extensionHarness();
+		await harness.commands.get("goal")?.("first objective", harness.ctx);
+		await harness.commands.get("goal")?.("second objective", harness.ctx);
+		expect(harness.ctx.ui.confirm).toHaveBeenCalledWith(
+			"Replace the current goal?",
+			expect.stringContaining("first objective"),
+		);
+		const result = (await harness.tools
+			.get("get_goal")
+			?.execute("call-1", {}, undefined, undefined, harness.ctx)) as { details: { goal: StepGoalRecord } };
+		expect(result.details.goal.objective).toBe("second objective");
+	});
+
+	test("a completed goal is replaced without asking", async () => {
+		const harness = extensionHarness();
+		harness.entries.push({
+			type: "custom",
+			customType: "step-goal",
+			data: {
+				id: "goal-done",
+				sessionId: "session-1",
+				objective: "finished objective",
+				status: "complete",
+				tokensUsed: 10,
+				timeUsedSeconds: 5,
+				createdAt: new Date(500).toISOString(),
+				updatedAt: new Date(600).toISOString(),
+				iteration: 1,
+			},
+		});
+		await emit(harness, "session_start");
+		await harness.commands.get("goal")?.("next objective", harness.ctx);
+		expect(harness.ctx.ui.confirm).not.toHaveBeenCalled();
+		const result = (await harness.tools
+			.get("get_goal")
+			?.execute("call-1", {}, undefined, undefined, harness.ctx)) as { details: { goal: StepGoalRecord } };
+		expect(result.details.goal.objective).toBe("next objective");
+	});
+
+	test("a rejected replacement keeps the unfinished goal", async () => {
+		const harness = extensionHarness();
+		await harness.commands.get("goal")?.("first objective", harness.ctx);
+		await harness.commands.get("goal")?.(`${"x".repeat(16_001)}`, harness.ctx);
+		expect(harness.ctx.ui.notify).toHaveBeenCalledWith(
+			expect.stringContaining("exceeds 16000 characters"),
+			"warning",
+		);
+		const result = (await harness.tools
+			.get("get_goal")
+			?.execute("call-1", {}, undefined, undefined, harness.ctx)) as { details: { goal: StepGoalRecord } };
+		expect(result.details.goal.objective).toBe("first objective");
+	});
+
+	test("declining the replacement keeps the unfinished goal", async () => {
+		const harness = extensionHarness();
+		(harness.ctx.ui.confirm as ReturnType<typeof vi.fn>).mockResolvedValue(false);
+		await harness.commands.get("goal")?.("first objective", harness.ctx);
+		await harness.commands.get("goal")?.("second objective", harness.ctx);
+		expect(harness.ctx.ui.notify).toHaveBeenCalledWith("Goal unchanged.", "info");
+		const result = (await harness.tools
+			.get("get_goal")
+			?.execute("call-1", {}, undefined, undefined, harness.ctx)) as { details: { goal: StepGoalRecord } };
+		expect(result.details.goal.objective).toBe("first objective");
 	});
 
 	test("restoring an active snapshot at session_start fires exactly one continuation", async () => {
@@ -747,8 +1163,9 @@ describe("Step goal extension", () => {
 		expect(harness.ctx.ui.notify).toHaveBeenCalledWith(expect.stringContaining("Time: 58m 25s"), "info");
 	});
 
-	test("starting over an unfinished goal points at the next commands", async () => {
+	test("a headless session is told how to replace an unfinished goal", async () => {
 		const harness = extensionHarness();
+		(harness.ctx as { hasUI: boolean }).hasUI = false;
 		await emit(harness, "session_start");
 		await harness.commands.get("goal")?.("first objective", harness.ctx);
 		await harness.commands.get("goal")?.("pause", harness.ctx);
@@ -1026,7 +1443,29 @@ describe("Goal UX guidance (T1-T6)", () => {
 		);
 
 		await harness.commands.get("goal")!("resume", harness.ctx);
+		expect(harness.ctx.resumeTask).toHaveBeenCalledTimes(1);
 		expect(vi.mocked(harness.ctx.ui.notify)).toHaveBeenLastCalledWith("Goal resumed.", "info");
+	});
+
+	test("does not activate a goal when the task resume marker cannot be persisted", async () => {
+		let runtime: StepGoalRuntime | undefined;
+		const harness = extensionHarness({
+			onRuntime: (value) => {
+				runtime = value;
+			},
+		});
+		await emit(harness, "session_start");
+		await harness.commands.get("goal")!("finish the migration", harness.ctx);
+		await harness.commands.get("goal")!("pause", harness.ctx);
+		vi.mocked(harness.ctx.resumeTask).mockImplementationOnce(() => {
+			throw new Error("disk full");
+		});
+		await harness.commands.get("goal")!("resume", harness.ctx);
+		expect(runtime?.get()?.status).toBe("paused");
+		expect(vi.mocked(harness.ctx.ui.notify)).toHaveBeenLastCalledWith(
+			"Goal was not resumed because the task stop state could not be cleared.",
+			"warning",
+		);
 	});
 
 	test("footer stays quiet while a goal is active", async () => {
@@ -1207,5 +1646,49 @@ describe("goal budget boundaries", () => {
 		expect(() => runtime.setUserStatus("active")).toThrow("/goal budget");
 		runtime.update("complete");
 		expect(runtime.setTokenBudget(null)).toMatchObject({ status: "complete", tokensUsed: 10 });
+	});
+});
+
+describe("getStepGoal for host UI", () => {
+	const goal: StepGoalRecord = {
+		id: "g1",
+		sessionId: "s1",
+		objective: "audit the repository",
+		status: "active",
+		tokensUsed: 10,
+		timeUsedSeconds: 5,
+		createdAt: "2026-10-22T00:00:00.000Z",
+		updatedAt: "2026-10-22T00:00:10.000Z",
+		iteration: 1,
+	};
+	const entry = (data: unknown) => ({ type: "custom", customType: "step-goal", data });
+
+	test("reports the latest goal on the branch", () => {
+		expect(getStepGoal([entry(goal)], "s1")).toMatchObject({ id: "g1", objective: "audit the repository" });
+	});
+
+	test("reports nothing after a clear snapshot", () => {
+		const cleared = { cleared: true, sessionId: "s1", updatedAt: "2026-10-22T00:01:00.000Z" };
+		expect(getStepGoal([entry(goal), entry(cleared)], "s1")).toBeUndefined();
+	});
+
+	test("ignores a goal recorded for another session", () => {
+		expect(getStepGoal([entry(goal)], "other-session")).toBeUndefined();
+	});
+
+	test("returns a copy, so a host cannot mutate persisted state", () => {
+		const read = getStepGoal([entry(goal)], "s1");
+		expect(read).not.toBe(goal);
+		if (read) read.objective = "tampered";
+		expect(getStepGoal([entry(goal)], "s1")?.objective).toBe("audit the repository");
+	});
+});
+
+describe("goal tool registration", () => {
+	test("goal tools stay resident in tool search", () => {
+		const harness = extensionHarness();
+		for (const name of ["create_goal", "get_goal", "update_goal"]) {
+			expect(harness.tools.get(name)?.shouldDefer, name).toBeUndefined();
+		}
 	});
 });

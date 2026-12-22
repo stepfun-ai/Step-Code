@@ -197,6 +197,22 @@ describe("deferred tools", () => {
 		expect(findAnthropicToolResult(payload).content).toEqual([{ type: "tool_reference", tool_name: "late_tool" }]);
 	});
 
+	it("replays tool-reference blocks for resident names and duplicates in the current request", async () => {
+		const context = makeContext([makeTool("base_tool"), makeTool("late_tool")], []);
+		const result = context.messages[2] as ToolResultMessage;
+		result.toolReferences = ["base_tool", "late_tool", "late_tool", "missing_tool"];
+		const payload = await capturePayload<AnthropicPayload>(
+			anthropicModel({ compat: { supportsToolReferences: true } }),
+			context,
+		);
+
+		expect(findAnthropicToolResult(payload).content).toEqual([
+			{ type: "tool_reference", tool_name: "base_tool" },
+			{ type: "tool_reference", tool_name: "late_tool" },
+			{ type: "tool_reference", tool_name: "late_tool" },
+		]);
+	});
+
 	it("preserves tool output as sibling content after emitting references", async () => {
 		const context = makeContext([makeTool("base_tool"), makeTool("late_tool")]);
 		const assistant = context.messages[1] as AssistantMessage;

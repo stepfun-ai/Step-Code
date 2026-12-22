@@ -338,6 +338,7 @@ describe("feedback session summary", () => {
 						responseModel: "step-5-2026",
 						statusCode: 200,
 						durationMs: 4200,
+						traceIds: ["trace-retried", "trace-answered"],
 					},
 				},
 			] as never,
@@ -355,6 +356,8 @@ describe("feedback session summary", () => {
 			responseModel: "step-5-2026",
 			statusCode: 200,
 			durationMs: 4200,
+			// The response that settled the request, for the gateway's own log.
+			traceId: "trace-answered",
 		});
 		expect(summary.counts.modelRequests).toBe(1);
 	});

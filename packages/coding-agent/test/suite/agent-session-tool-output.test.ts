@@ -6,6 +6,7 @@ import type { AgentTool, ToolExecutionMode } from "@step-harness/agent-core";
 import { fauxAssistantMessage, fauxToolCall } from "@step-harness/providers";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { MAX_TOOL_DETAILS_CHARS } from "../../src/core/tools/tool-output.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "../../src/core/tools/truncate.ts";
 import { StepPermissionController } from "../../src/step/permissions.ts";
 import { createStepToolProfile } from "../../src/step/tool-profile.ts";
@@ -234,6 +235,43 @@ describe("AgentSession final tool output", () => {
 	it("keeps small output unchanged", async () => {
 		const { requestText } = await runOutput("unchanged");
 		expect(requestText).toBe("unchanged");
+	});
+
+	it("bounds oversized details before they are persisted, keeping the file patch", async () => {
+		// Regression: one search result persisted 188 MB of details the model never saw.
+		const patch = "@@ -1 +1 @@\n-old\n+new";
+		const execute = vi.fn(async () => ({
+			content: [{ type: "text" as const, text: "2 matches" }],
+			details: { patch, rows: "x".repeat(MAX_TOOL_DETAILS_CHARS + 10), matches: 2 },
+		}));
+		const harness = await createHarness({
+			tools: [
+				{ name: "copy_raw", label: "Copy raw", description: "Copy raw", parameters: Type.Object({}), execute },
+			],
+			settings: { compaction: { enabled: false } },
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("copy_raw", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("copy raw");
+		const bounded = {
+			patch,
+			matches: 2,
+			detailsOmitted: {
+				maxChars: MAX_TOOL_DETAILS_CHARS,
+				fields: [{ key: "rows", chars: MAX_TOOL_DETAILS_CHARS + 1 }],
+			},
+		};
+		expect(harness.eventsOfType("tool_execution_end")[0].result.details).toEqual(bounded);
+		const stored = harness.sessionManager
+			.getBranch()
+			.filter((entry) => entry.type === "message" && entry.message.role === "toolResult")
+			.at(-1);
+		if (stored?.type !== "message" || stored.message.role !== "toolResult")
+			throw new Error("Expected persisted tool result");
+		expect(stored.message.details).toEqual(bounded);
 	});
 
 	it("keeps the tail and exit status of a failed command that bash already truncated", async () => {

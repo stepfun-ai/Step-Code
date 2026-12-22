@@ -151,6 +151,16 @@ export function resolveConfigValue(config: string, env?: Record<string, string>)
 	return resolveTemplate(reference.parts, env);
 }
 
+/**
+ * Escape an arbitrary string so {@link resolveConfigValue} returns it verbatim:
+ * every "$" becomes "$$", and a leading "!" (which would run a shell command)
+ * becomes "$!".
+ */
+export function configLiteral(value: string): string {
+	const escaped = value.replaceAll("$", "$$$$");
+	return escaped.startsWith("!") ? `$${escaped}` : escaped;
+}
+
 function executeWithConfiguredShell(command: string): { executed: boolean; value: string | undefined } {
 	try {
 		const { shell, args, commandTransport } = getShellConfig();

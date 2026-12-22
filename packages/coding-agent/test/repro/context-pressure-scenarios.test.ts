@@ -160,7 +160,6 @@ async function runScenario(scenario: Scenario): Promise<void> {
 				...(scenario.triggerPolicy === undefined ? {} : { triggerPolicy: scenario.triggerPolicy }),
 				enabled: true,
 				reserveTokens: 2048,
-				keepRecentTokens: 4000,
 				autoClm: {
 					softThresholdRatio: 0.85,
 					...(scenario.autoClm === undefined ? {} : { enabled: scenario.autoClm }),

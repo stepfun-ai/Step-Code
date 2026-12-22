@@ -10,7 +10,6 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setCapabilityOverrides } from "@step-harness/pi-tui";
 import { type ImageContent, modelsAreEqual } from "@step-harness/providers";
-import { STEP_PROVIDER_ID } from "@step-harness/providers/step-provider";
 import chalk from "chalk";
 import { type Args, type Mode, normalizeSessionName, parseArgs, printHelp } from "./cli/args.ts";
 import {
@@ -88,6 +87,7 @@ import { SettingsManager, type SettingsManagerCreateOptions } from "./core/setti
 import type { SystemPromptProduct } from "./core/system-prompt.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
 import { builtInExtensions } from "./features/index.ts";
+import { refreshStepCatalogs } from "./features/step-provider/index.ts";
 import { childSessionHeader } from "./features/step-subagent.ts";
 import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
 import { runPrintMode, runRpcMode } from "./modes/index.ts";
@@ -101,6 +101,7 @@ import {
 	listStepSessions,
 	openStepSession,
 } from "./step/session.ts";
+import { inheritedRouteIgnoredModelsJsonProviders } from "./step/subagent-route.ts";
 import {
 	detectTerminalBackgroundFromEnv,
 	initTheme,
@@ -153,7 +154,7 @@ export function resolveAppMode(parsed: Args, stdinIsTTY: boolean, stdoutIsTTY: b
 		// headless mode so normal piped-prompt handling never consumes the stream.
 		return "rpc";
 	}
-	if (parsed.mode === "rpc") {
+	if (parsed.mode === "rpc" || parsed.mode === "acp") {
 		return "rpc";
 	}
 	if (parsed.mode === "json") {
@@ -165,7 +166,7 @@ export function resolveAppMode(parsed: Args, stdinIsTTY: boolean, stdoutIsTTY: b
 	return "interactive";
 }
 
-export function toPrintOutputMode(appMode: AppMode): Exclude<Mode, "rpc"> {
+export function toPrintOutputMode(appMode: AppMode): Exclude<Mode, "rpc" | "acp"> {
 	return appMode === "json" ? "json" : "text";
 }
 
@@ -723,6 +724,15 @@ async function promptForMissingSessionCwd(
 	);
 }
 
+/** Context handed to `MainOptions.acpModeFactory` for the ACP stdio host. */
+export interface AcpModeFactoryOptions {
+	runtimeHost: AgentSessionRuntimeHost;
+	createRuntime: CreateAgentSessionRuntimeFactory;
+	agentDir: string;
+	configDirName: string;
+	sessionManagerFactory?: SessionManagerFactory;
+}
+
 export interface MainOptions {
 	extensionFactories?: InlineExtension[];
 	/**
@@ -784,6 +794,8 @@ export interface MainOptions {
 	>;
 	/** Run a product-owned framed stdio host after Pi creates the runtime. */
 	stdioModeFactory?: (runtimeHost: AgentSessionRuntimeHost) => Promise<void>;
+	/** Run the ACP stdio server with the runtime factory exposed for per-session hosts. */
+	acpModeFactory?: (options: AcpModeFactoryOptions) => Promise<void>;
 	/**
 	 * Startup UI selectors injected by the product shell (dependency inversion).
 	 * The interactive selectors live in @step-harness/cli; `prepareMain` calls
@@ -1031,8 +1043,8 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
 		takeOverStdout();
 	}
 
-	if (parsed.mode === "rpc" && parsed.fileArgs.length > 0) {
-		console.error(chalk.red("Error: @file arguments are not supported in RPC mode"));
+	if ((parsed.mode === "rpc" || parsed.mode === "acp") && parsed.fileArgs.length > 0) {
+		console.error(chalk.red(`Error: @file arguments are not supported in ${parsed.mode.toUpperCase()} mode`));
 		return { kind: "completed", exitCode: 1 };
 	}
 
@@ -1171,6 +1183,9 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
 			authPath,
 			settingsManager: runtimeSettingsManager,
 			modelRuntimeSignal: AbortSignal.timeout(15_000),
+			// A subagent child with an inherited route registers `step-api` from it;
+			// a same-id models.json declaration must not reach those requests.
+			ignoredModelsJsonProviders: inheritedRouteIgnoredModelsJsonProviders(),
 			extensionFlagValues: parsed.unknownFlags,
 			resourceLoaderReloadOptions: shouldResolveProjectTrust
 				? {
@@ -1230,21 +1245,17 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
 		if (parsed.contextProjection !== undefined) {
 			settingsManager.applyOverrides({ compaction: { contextProjection: parsed.contextProjection } });
 		}
+		if (parsed.toolSearchMode !== undefined) {
+			(
+				settingsManager as SettingsManager & { applyStepOverrides?: (patch: { toolSearchMode?: string }) => void }
+			).applyStepOverrides?.({ toolSearchMode: parsed.toolSearchMode });
+		}
 
 		// The Step catalog is discovered from `{base}/v1/models` and has no built-in
 		// baseline. When a Step credential is configured, refresh it from the network
 		// before resolving the initial model, so startup finds the account's models
 		// instead of reporting "no models available". Best-effort and bounded.
-		if (STEP_ENTRYPOINT && modelRuntime.getProviderAuthStatus(STEP_PROVIDER_ID).configured) {
-			await modelRuntime
-				.refresh({
-					allowNetwork: true,
-					force: true,
-					providers: [STEP_PROVIDER_ID],
-					signal: AbortSignal.timeout(15_000),
-				})
-				.catch(() => {});
-		}
+		if (STEP_ENTRYPOINT) await refreshStepCatalogs(modelRuntime);
 		const diagnostics: AgentSessionRuntimeDiagnostic[] = [
 			...projectTrustDiagnostics,
 			...services.diagnostics,
@@ -1362,16 +1373,7 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
 		// models (discovered from `{base}/v1/models`) instead of the built-in
 		// baseline. Skipped when logged out so listing stays offline. Best-effort
 		// and bounded; on failure the cached/baseline list is shown.
-		if (STEP_ENTRYPOINT && modelRuntime.getProviderAuthStatus(STEP_PROVIDER_ID).configured) {
-			await modelRuntime
-				.refresh({
-					allowNetwork: true,
-					force: true,
-					providers: [STEP_PROVIDER_ID],
-					signal: AbortSignal.timeout(15_000),
-				})
-				.catch(() => {});
-		}
+		if (STEP_ENTRYPOINT) await refreshStepCatalogs(modelRuntime);
 		const searchPattern = typeof parsed.listModels === "string" ? parsed.listModels : undefined;
 		await listModels(modelRuntime, searchPattern, AbortSignal.timeout(15_000));
 		return { kind: "completed", exitCode: 0 };
@@ -1427,6 +1429,21 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
 		await options.stdioModeFactory(runtimeHost);
 		// The shell must not force-exit this path: the framed host owns its own
 		// lifetime and its final length-prefixed frames on stdout must drain naturally.
+		return { kind: "completed", drainNaturally: true };
+	}
+
+	if (parsed.mode === "acp") {
+		if (!options?.acpModeFactory) {
+			console.error(chalk.red("Error: --mode acp is only available from the step entrypoint"));
+			return { kind: "completed", exitCode: 1 };
+		}
+		await options.acpModeFactory({
+			runtimeHost,
+			createRuntime,
+			agentDir,
+			configDirName,
+			sessionManagerFactory: options.sessionManagerFactory,
+		});
 		return { kind: "completed", drainNaturally: true };
 	}
 

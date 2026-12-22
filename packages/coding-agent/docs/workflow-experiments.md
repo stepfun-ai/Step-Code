@@ -48,3 +48,10 @@ return await parallel(ids.map(id => () => {
 Verification must compare each returned row with its child session's actual tool output. Schema validation proves shape and range, not that a model copied the observed values honestly. Check elapsed time against the selected seconds, and inspect the workflow's `summary`, `failures`, node retry counts, and final status. Aggregate results must come from those verified rows.
 
 For cancellation tests, start running and queued nodes and then throw a deliberate script error. The terminal snapshot must have no running/queued nodes, the child processes must be gone, and neither progress nor journal may change after the tool returns. A subsequent workflow must not overlap abandoned work.
+
+Run completion waits for both journal and progress queues to settle, including
+when one persistence operation fails. Ignoring a progress/telemetry failure must
+not stop waiting for another writer or replace the run's own outcome. Tests that
+call runtime nodes directly instead of executing a complete script own their
+injected progress store and journal: drain both queues before removing the run
+directory or restoring persistence mocks.

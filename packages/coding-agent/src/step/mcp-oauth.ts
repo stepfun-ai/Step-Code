@@ -1,15 +1,17 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
-import { auth } from "@modelcontextprotocol/sdk/client/auth.js";
+import { auth, UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import type {
 	OAuthClientInformationMixed,
 	OAuthClientMetadata,
 	OAuthTokens,
 } from "@modelcontextprotocol/sdk/shared/auth.js";
+import lockfile from "proper-lockfile";
 import { openBrowser } from "../utils/open-browser.ts";
 import { resolveStepConfigRoot } from "./environment.ts";
+import { fetchReviewedMcpOAuth, isReviewedOAuthUrl, reviewedMcpOAuthPolicy } from "./mcp-oauth-http.ts";
 
 /** How long `step mcp login` waits for the browser to come back. */
 const OAUTH_CALLBACK_TIMEOUT_SEC = 300;
@@ -22,6 +24,8 @@ interface StoredCredential {
 	serverUrl: string;
 	clientInformation?: OAuthClientInformationMixed;
 	tokens: OAuthTokens;
+	/** Changes on explicit authorization, not automatic token refresh. */
+	authorizationId?: string;
 }
 interface CredentialStore {
 	[key: string]: StoredCredential;
@@ -32,38 +36,61 @@ export function createStoredMcpOAuthProvider(
 	name: string,
 	serverUrl: string,
 	env: NodeJS.ProcessEnv = process.env,
+	signal?: AbortSignal,
 ): {
 	readonly redirectUrl: undefined;
 	readonly clientMetadata: OAuthClientMetadata;
 	clientInformation(): OAuthClientInformationMixed | undefined;
 	tokens(): OAuthTokens | undefined;
+	prepareTokenRequest(): URLSearchParams;
 	saveClientInformation(value: OAuthClientInformationMixed): void;
 	saveTokens(value: OAuthTokens): void;
 	redirectToAuthorization(): never;
 	saveCodeVerifier(value: string): void;
 	codeVerifier(): string;
 } {
-	const entry = loadStore(env)[key(name, serverUrl)];
+	let entry = loadStore(env)[key(name, serverUrl)];
 	let clientInformation = entry?.clientInformation;
 	let codeVerifier = "";
+	const currentTokens = () => {
+		signal?.throwIfAborted();
+		const current = loadStore(env)[key(name, serverUrl)];
+		return Boolean(current) === Boolean(entry) && current?.authorizationId === entry?.authorizationId
+			? current?.tokens
+			: undefined;
+	};
 	return {
 		redirectUrl: undefined,
 		clientMetadata: {
-			client_name: "StepCode",
+			client_name: "Step Code",
 			redirect_uris: [],
 			grant_types: ["authorization_code", "refresh_token"],
 			response_types: ["code"],
 			token_endpoint_auth_method: "none",
 		},
 		clientInformation: () => clientInformation,
-		tokens: () => loadStore(env)[key(name, serverUrl)]?.tokens,
+		tokens: currentTokens,
+		prepareTokenRequest: () => {
+			const refresh = currentTokens()?.refresh_token;
+			if (!refresh) throw new UnauthorizedError("MCP authorization requires a new login");
+			return new URLSearchParams({ grant_type: "refresh_token", refresh_token: refresh });
+		},
 		saveClientInformation: (value) => {
+			signal?.throwIfAborted();
 			clientInformation = value;
 		},
 		saveTokens: (tokens) => {
-			const store = loadStore(env);
-			store[key(name, serverUrl)] = { serverName: name, serverUrl, clientInformation, tokens };
-			saveStore(env, store);
+			signal?.throwIfAborted();
+			const next = { ...entry, serverName: name, serverUrl, clientInformation, tokens };
+			updateStore(env, (store) => {
+				const id = key(name, serverUrl);
+				const current = store[id];
+				if (Boolean(current) !== Boolean(entry) || current?.authorizationId !== entry?.authorizationId)
+					throw new Error("MCP authorization changed during refresh");
+				next.tokens = { ...tokens, refresh_token: tokens.refresh_token ?? current?.tokens.refresh_token };
+				store[id] = next;
+			});
+			entry = next;
 		},
 		redirectToAuthorization: () => {
 			throw new Error(`MCP server '${name}' requires login; run step mcp login ${name}`);
@@ -83,6 +110,33 @@ export function hasStoredMcpOAuthCredential(
 	return Boolean(loadStore(env)[key(name, serverUrl)]?.tokens?.access_token);
 }
 
+export function getMcpOAuthSupport(serverUrl: string): "direct" | "unavailable" | undefined {
+	let url: URL;
+	try {
+		url = new URL(serverUrl);
+	} catch {
+		return undefined;
+	}
+	if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) return undefined;
+	const resource = url.href.replace(/\/$/u, "");
+	if (reviewedMcpOAuthPolicy(serverUrl)) return "direct";
+	return resource === "https://mcp.slack.com/mcp" ? "unavailable" : undefined;
+}
+
+/** Opaque connection identity; it never exposes access or refresh credentials. */
+export function mcpOAuthCredentialRevision(
+	name: string,
+	serverUrl: string,
+	env: NodeJS.ProcessEnv = process.env,
+): string {
+	const entry = loadStore(env)[key(name, serverUrl)];
+	return entry?.tokens?.access_token
+		? typeof entry.authorizationId === "string"
+			? entry.authorizationId
+			: "stored"
+		: "";
+}
+
 function credentialsPath(env: NodeJS.ProcessEnv = process.env): string {
 	// Beside `config.toml`, `auth.json` and `models.json`. Recomputing this from
 	// the home directory would strand credentials in a second location whenever a
@@ -97,16 +151,40 @@ function key(name: string, url: string): string {
 function loadStore(env: NodeJS.ProcessEnv): CredentialStore {
 	const path = credentialsPath(env);
 	if (!existsSync(path)) return {};
-	const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
-	return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? (parsed as CredentialStore) : {};
+	const info = lstatSync(path);
+	if (!info.isFile() || info.isSymbolicLink()) throw new Error("MCP credential store must be a regular file");
+	try {
+		const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error();
+		return parsed as CredentialStore;
+	} catch {
+		throw new Error("MCP credential store is unreadable");
+	}
 }
 
-function saveStore(env: NodeJS.ProcessEnv, store: CredentialStore): void {
+function updateStore(env: NodeJS.ProcessEnv, change: (store: CredentialStore) => void): void {
 	const path = credentialsPath(env);
 	mkdirSync(resolveStepConfigRoot(env), { recursive: true, mode: 0o700 });
-	const temporary = `${path}.${process.pid}.tmp`;
-	writeFileSync(temporary, `${JSON.stringify(store, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-	renameSync(temporary, path);
+	const release = lockfile.lockSync(path, { realpath: false });
+	const temporary = `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+	try {
+		const store = loadStore(env);
+		change(store);
+		writeFileSync(temporary, `${JSON.stringify(store, null, 2)}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+		renameSync(temporary, path);
+	} finally {
+		if (existsSync(temporary)) rmSync(temporary);
+		release();
+	}
+}
+
+export interface McpOAuthInteraction {
+	readonly signal?: AbortSignal;
+	/** Host supplies this instead of launching a browser or writing an authorization URL to logs. */
+	readonly onAuthUrl?: (url: string) => void;
+	readonly force?: boolean;
+	/** Checked immediately before credentials are persisted, after an asynchronous exchange. */
+	readonly canSave?: () => boolean | Promise<boolean>;
 }
 
 export async function loginMcpServer(
@@ -114,7 +192,13 @@ export async function loginMcpServer(
 	serverUrl: string,
 	oauthConfig: { client_id?: string; client_secret?: string; scopes?: string[]; callback_port?: number } = {},
 	env: NodeJS.ProcessEnv = process.env,
+	interaction: McpOAuthInteraction = {},
 ): Promise<void> {
+	interaction.signal?.throwIfAborted();
+	const existingCredential = loadStore(env)[key(name, serverUrl)];
+	const lifetime = new AbortController();
+	const policy = reviewedMcpOAuthPolicy(serverUrl);
+	const authorizationId = randomBytes(16).toString("hex");
 	let resolveCode: (code: string) => void = () => undefined;
 	let rejectCode: (error: Error) => void = () => undefined;
 	const code = new Promise<string>((resolve, reject) => {
@@ -127,10 +211,22 @@ export async function loginMcpServer(
 	// The authorization server echoes this back. Comparing it rejects a callback
 	// that some other page in the user's browser aimed at our loopback port.
 	const state = randomBytes(32).toString("base64url");
+	let callbackReceived = false;
 	const callback = createServer((request, response) => {
+		if (request.method !== "GET" || callbackReceived) {
+			response.writeHead(callbackReceived ? 409 : 405);
+			response.end("Authorization callback is not available");
+			return;
+		}
 		const outcome = resolveOAuthCallback(new URL(request.url ?? "/", "http://127.0.0.1"), state, {
-			resolve: resolveCode,
-			reject: rejectCode,
+			resolve: (value) => {
+				callbackReceived = true;
+				resolveCode(value);
+			},
+			reject: (error) => {
+				callbackReceived = true;
+				rejectCode(error);
+			},
 		});
 		if (outcome.status === 200) response.writeHead(200, { "content-type": "text/html" });
 		else response.writeHead(outcome.status);
@@ -161,7 +257,7 @@ export async function loginMcpServer(
 	const redirectUrl = `http://127.0.0.1:${address.port}${OAUTH_CALLBACK_PATH}`;
 	let codeVerifier = "";
 	let clientInformation: OAuthClientInformationMixed | undefined =
-		loadStore(env)[key(name, serverUrl)]?.clientInformation;
+		interaction.force && !oauthConfig.client_id ? undefined : existingCredential?.clientInformation;
 	if (oauthConfig.client_id) {
 		clientInformation = {
 			client_id: oauthConfig.client_id,
@@ -180,15 +276,24 @@ export async function loginMcpServer(
 			clientInformation = value;
 		},
 		state: () => state,
-		tokens: () => loadStore(env)[key(name, serverUrl)]?.tokens,
-		saveTokens: (tokens: OAuthTokens) => {
-			const store = loadStore(env);
-			store[key(name, serverUrl)] = { serverName: name, serverUrl, clientInformation, tokens };
-			saveStore(env, store);
+		tokens: () => (interaction.force ? undefined : loadStore(env)[key(name, serverUrl)]?.tokens),
+		saveTokens: async (tokens: OAuthTokens) => {
+			lifetime.signal.throwIfAborted();
+			if (interaction.canSave && !(await interaction.canSave())) throw new Error("MCP authorization target changed");
+			lifetime.signal.throwIfAborted();
+			updateStore(env, (store) => {
+				store[key(name, serverUrl)] = { serverName: name, serverUrl, clientInformation, tokens, authorizationId };
+			});
 		},
 		redirectToAuthorization: (url: URL) => {
-			process.stderr.write(`Open this URL to authorize ${name}:\n${url}\n`);
-			void openBrowser(url.toString());
+			lifetime.signal.throwIfAborted();
+			if (policy && !isReviewedOAuthUrl(url, policy.authorization))
+				throw new Error("Unreviewed OAuth authorization destination");
+			if (interaction.onAuthUrl) interaction.onAuthUrl(url.toString());
+			else {
+				process.stderr.write(`Open this URL to authorize ${name}:\n${url}\n`);
+				void openBrowser(url.toString());
+			}
 		},
 		saveCodeVerifier: (value: string) => {
 			codeVerifier = value;
@@ -197,27 +302,58 @@ export async function loginMcpServer(
 	};
 	// Never park the CLI on a browser tab the user closed, and let Ctrl-C out of
 	// the wait instead of leaving the listener holding the event loop open.
+	const cancel = (error: Error) => {
+		lifetime.abort(error);
+		rejectCode(error);
+	};
 	const timer = setTimeout(
-		() => rejectCode(new Error(`Timed out after ${OAUTH_CALLBACK_TIMEOUT_SEC}s waiting for OAuth authorization.`)),
+		() => cancel(new Error(`Timed out after ${OAUTH_CALLBACK_TIMEOUT_SEC}s waiting for OAuth authorization.`)),
 		OAUTH_CALLBACK_TIMEOUT_SEC * 1_000,
 	);
-	const onInterrupt = () => rejectCode(new Error(`Authorization for '${name}' was canceled.`));
-	process.once("SIGINT", onInterrupt);
-	const onServerError = (error: Error) => rejectCode(error);
+	const onInterrupt = () => cancel(new Error(`Authorization for '${name}' was canceled.`));
+	if (!interaction.onAuthUrl) process.once("SIGINT", onInterrupt);
+	interaction.signal?.addEventListener("abort", onInterrupt, { once: true });
+	if (interaction.signal?.aborted) onInterrupt();
+	const onServerError = (error: Error) => cancel(error);
 	callback.on("error", onServerError);
 	try {
 		// Let the SDK derive the RFC 9728 metadata URL. Passing one built here
 		// would drop the resource path (`https://host/mcp`) and, because an
 		// explicit URL disables the SDK's path-aware discovery and root fallback,
 		// break every server that publishes the path-suffixed document.
-		const result = await auth(provider, { serverUrl, ...(scope ? { scope } : {}) });
-		if (result === "REDIRECT")
-			await auth(provider, { serverUrl, ...(scope ? { scope } : {}), authorizationCode: await code });
-		process.stdout.write(`Authenticated MCP server '${name}'.\n`);
+		const authenticate = (authorizationCode?: string) =>
+			auth(provider, {
+				serverUrl,
+				...(scope ? { scope } : {}),
+				...(authorizationCode ? { authorizationCode } : {}),
+				fetchFn: async (input, init) => {
+					const signal = AbortSignal.any([
+						lifetime.signal,
+						AbortSignal.timeout(30_000),
+						...(init?.signal ? [init.signal] : []),
+						...(input instanceof Request ? [input.signal] : []),
+					]);
+					if (!policy) return fetch(input, { ...init, signal });
+					try {
+						return await fetchReviewedMcpOAuth(input, init, { signal, origins: policy.requests });
+					} catch (error) {
+						// The SDK retries discovery failures; a rejected boundary must stop the entire flow.
+						lifetime.abort(error);
+						throw error;
+					}
+				},
+			});
+		const result = await authenticate();
+		if (result === "REDIRECT") await authenticate(await code);
+		lifetime.signal.throwIfAborted();
+		if (!interaction.onAuthUrl) process.stdout.write(`Authenticated MCP server '${name}'.\n`);
 	} finally {
 		clearTimeout(timer);
 		process.removeListener("SIGINT", onInterrupt);
+		interaction.signal?.removeEventListener("abort", onInterrupt);
+		lifetime.abort();
 		callback.removeListener("error", onServerError);
+		callback.closeAllConnections();
 		await new Promise<void>((resolve) => callback.close(() => resolve()));
 	}
 }
@@ -234,7 +370,7 @@ export function buildOAuthClientMetadata(
 ): OAuthClientMetadata {
 	const scope = oauthConfig.scopes?.filter((entry) => entry.trim()).join(" ") || undefined;
 	return {
-		client_name: "StepCode",
+		client_name: "Step Code",
 		redirect_uris: [redirectUrl],
 		grant_types: ["authorization_code", "refresh_token"],
 		response_types: ["code"],
@@ -266,7 +402,7 @@ export function resolveOAuthCallback(
 	const authorizationCode = url.searchParams.get("code");
 	if (!authorizationCode) return { status: 400, body: "Missing authorization code" };
 	sink.resolve(authorizationCode);
-	return { status: 200, body: "Authentication complete. You may close this window." };
+	return { status: 200, body: "Authorization received. Return to Step Code to check the connection status." };
 }
 
 /** Compare the echoed OAuth state without leaking its length through timing. */
@@ -278,10 +414,11 @@ function matchesState(received: string | null, expected: string): boolean {
 }
 
 export function logoutMcpServer(name: string, serverUrl: string, env: NodeJS.ProcessEnv = process.env): boolean {
-	const store = loadStore(env);
-	const entry = key(name, serverUrl);
-	if (!store[entry]) return false;
-	delete store[entry];
-	saveStore(env, store);
-	return true;
+	let removed = false;
+	updateStore(env, (store) => {
+		const entry = key(name, serverUrl);
+		removed = Boolean(store[entry]);
+		delete store[entry];
+	});
+	return removed;
 }

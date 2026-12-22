@@ -136,6 +136,27 @@ const SubagentTableSchema = Type.Object(
 	{ additionalProperties: false, description: "Subagent concurrency and background lanes." },
 );
 
+const AcpAgentTableSchema = Type.Object(
+	{
+		description: Type.Optional(
+			Type.String({ description: "Human-readable description shown in the subagent agent catalog." }),
+		),
+		command: Type.String({ description: "Executable spawned for each delegated task." }),
+		args: Type.Optional(Type.Array(Type.String(), { description: "Arguments passed to `command`." })),
+		env: Type.Optional(
+			Type.Record(Type.String(), Type.String(), {
+				description: "Extra environment variables layered over the cleaned parent environment.",
+			}),
+		),
+		permission: Type.Optional(
+			Type.Union([Type.Literal("allow"), Type.Literal("reject")], {
+				description: 'How child session/request_permission prompts are answered (default "reject").',
+			}),
+		),
+	},
+	{ additionalProperties: false, description: "One external ACP agent addressable through the subagent tool." },
+);
+
 const SearchTableSchema = Type.Object(
 	{
 		provider: Type.Optional(
@@ -215,6 +236,11 @@ const McpServerSchema = Type.Object(
 		args: Type.Optional(Type.Array(Type.String(), { description: "Arguments for `command`." })),
 		cwd: Type.Optional(Type.String({ description: "Working directory for `command`." })),
 		url: Type.Optional(Type.String({ description: "Endpoint for an HTTP or SSE server." })),
+		transport: Type.Optional(
+			Type.Literal("sse", {
+				description: "Legacy Server-Sent Events transport for a URL declaration; omitted means Streamable HTTP.",
+			}),
+		),
 		env: Type.Optional(
 			Type.Record(Type.String(), Type.String(), { description: "Extra environment for `command`." }),
 		),
@@ -234,6 +260,22 @@ const McpServerSchema = Type.Object(
 		startup_timeout_sec: Type.Optional(Type.Number({ minimum: 0, description: "Connection timeout in seconds." })),
 		enabled_tools: Type.Optional(Type.Array(Type.String(), { description: "Publish only these tools." })),
 		disabled_tools: Type.Optional(Type.Array(Type.String(), { description: "Never publish these tools." })),
+		shared: Type.Optional(
+			Type.Boolean({
+				description:
+					"Share one process-wide connection across sessions (default true). `false` gives each session its own.",
+			}),
+		),
+		always_load: Type.Optional(
+			Type.Boolean({
+				description: "Keep this server's tools resident instead of deferred by tool search.",
+			}),
+		),
+		stepcode_source: Type.Optional(
+			Type.Literal("market", {
+				description: "Internal source marker for the connector management projection; ignored by the MCP runtime.",
+			}),
+		),
 		oauth: Type.Optional(McpOauthSchema),
 	},
 	{ additionalProperties: false, description: "One MCP server declaration." },
@@ -244,8 +286,18 @@ const McpServerSchema = Type.Object(
  * shape the settings storage merges; the nested spellings above are aliases the
  * loaders still honor.
  */
+const ToolSearchModeSchema = Type.Union(
+	[Type.Literal("off"), Type.Literal("auto"), Type.Literal("local"), Type.Literal("native")],
+	{
+		description:
+			"Deferred tool loading mode (default off). `auto` prefers provider-native deferred tools where supported and falls back to local; `local` hides deferred definitions behind LocalToolSearch + DeferredToolCall; `native` requires an Anthropic Messages provider.",
+	},
+);
+
 const StepProductProperties = {
 	permissionPreset: Type.Optional(PermissionPresetSchema),
+	toolSearchMode: Type.Optional(ToolSearchModeSchema),
+	tool_search_mode: Type.Optional(ToolSearchModeSchema),
 	permissionMode: Type.Optional(PermissionPresetSchema),
 	approvalMode: Type.Optional(ApprovalModeSchema),
 	nonInteractiveApproval: Type.Optional(NonInteractiveApprovalSchema),
@@ -259,7 +311,22 @@ const StepProductProperties = {
 	fullAccessAcknowledged: Type.Optional(Type.Boolean({ description: "Recorded Full Access risk acknowledgment." })),
 	feedbackEnabled: Type.Optional(Type.Boolean({ description: "Allow the feedback submission flow (default true)." })),
 	repeatToolCallGuard: Type.Optional(
-		Type.Boolean({ description: "Notice and stop tool calls that keep returning identical output (default true)." }),
+		Type.Boolean({
+			description:
+				"Notice repeated identical tool calls and outputs across turns, then ask before stopping in an interactive session (default true).",
+		}),
+	),
+	repeatReasoningGuard: Type.Optional(
+		Type.Boolean({
+			description:
+				"Notice an unchanged exact exposed-thinking fingerprint across turns, then ask before stopping in an interactive session (default false).",
+		}),
+	),
+	repeatSingleTurnGuard: Type.Optional(
+		Type.Boolean({
+			description:
+				"Notice repeated reasoning/text units, run-on output, or duplicate tool calls within one assistant response (default true).",
+		}),
 	),
 	subagentBackground: Type.Optional(Type.Boolean({ description: "Flat form of `[subagent] background`." })),
 	subagentBackgroundTimeoutSeconds: Type.Optional(
@@ -279,9 +346,23 @@ const StepProductProperties = {
 				approval: Type.Optional(ApprovalTableSchema),
 				repeat_call_guard: Type.Optional(
 					Type.Boolean({
-						description: "Notice and stop tool calls that keep returning identical output (default true).",
+						description:
+							"Notice repeated identical tool calls and outputs across turns, then ask before stopping in an interactive session (default true).",
 					}),
 				),
+				repeat_reasoning_guard: Type.Optional(
+					Type.Boolean({
+						description:
+							"Notice an unchanged exact exposed-thinking fingerprint across turns, then ask before stopping in an interactive session (default false).",
+					}),
+				),
+				repeat_single_turn_guard: Type.Optional(
+					Type.Boolean({
+						description:
+							"Notice repeated reasoning/text units, run-on output, or duplicate tool calls within one assistant response (default true).",
+					}),
+				),
+				tool_search_mode: Type.Optional(ToolSearchModeSchema),
 			},
 			{ additionalProperties: false, description: "Tool policy tables." },
 		),
@@ -293,6 +374,16 @@ const StepProductProperties = {
 		),
 	),
 	subagent: Type.Optional(SubagentTableSchema),
+	acpAgents: Type.Optional(
+		Type.Record(Type.String(), AcpAgentTableSchema, {
+			description: "Flat alias of `[acp_agents]`; prefer the table.",
+		}),
+	),
+	acp_agents: Type.Optional(
+		Type.Record(Type.String(), AcpAgentTableSchema, {
+			description: "External ACP agents addressable through the subagent tool, keyed by agent name.",
+		}),
+	),
 	skills: Type.Optional(
 		Type.Union(
 			[Type.Array(Type.String(), { description: "Local skill files or directories." }), LegacySkillsTableSchema],
@@ -313,6 +404,20 @@ const StepProductProperties = {
 	retry: Type.Optional(LegacyRetryTableSchema),
 	search: Type.Optional(SearchTableSchema),
 	telemetry: Type.Optional(TelemetryTableSchema),
+	plugins: Type.Optional(
+		Type.Record(
+			Type.String(),
+			Type.Object(
+				{
+					enabled: Type.Optional(
+						Type.Boolean({ description: "Set `false` to keep a plugin installed but inactive." }),
+					),
+				},
+				{ additionalProperties: false, description: "One plugin's own settings." },
+			),
+			{ description: "Per-plugin settings keyed by plugin id; `enabled = false` disables it." },
+		),
+	),
 	mcp_servers: Type.Optional(
 		Type.Record(Type.String(), McpServerSchema, { description: "MCP servers keyed by the name shown in `/mcp`." }),
 	),

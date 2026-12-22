@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+	applyStepClientHeader,
 	applyStepTraceHeaders,
 	encodeStepTraceHeaderValue,
 	isStepFirstPartyTraceUrl,
@@ -63,6 +64,24 @@ describe("Step trace headers", () => {
 		expect(value).toBe(encodeStepTraceHeaderValue(`/tmp/${"中".repeat(200)}`));
 	});
 
+	it("writes the trimmed client marker and version over case variants, and nothing for an unset marker", () => {
+		const headers: Record<string, string | null> = {
+			"X-Step-Client": "stale",
+			"X-Step-Client-Version": "0.0.1",
+			accept: "application/json",
+		};
+		applyStepClientHeader(headers, " custom-client ", " 1.4.0 ");
+		expect(headers).toEqual({
+			"x-step-client": "custom-client",
+			"x-step-client-version": "1.4.0",
+			accept: "application/json",
+		});
+
+		const unset: Record<string, string | null> = {};
+		applyStepClientHeader(unset, " ", "1.4.0");
+		expect(unset).toEqual({});
+	});
+
 	it("replaces client case variants without adding trace fields for untrusted URLs", () => {
 		const headers: Record<string, string | null> = {
 			"X-Step-Client": "stale",
@@ -71,7 +90,7 @@ describe("Step trace headers", () => {
 			accept: "application/json",
 		};
 		applyStepTraceHeaders(headers, trace, {
-			clientType: " stepcode-desktop ",
+			clientType: " custom-client ",
 			clientVersion: " 1.4.0 ",
 			requestUrl: "https://other.example/v1/messages",
 			allowedBaseUrls: ["https://allowed.example/v1"],
@@ -80,7 +99,7 @@ describe("Step trace headers", () => {
 		// Not a first-party host and outside the allowlist: the caller's own
 		// `x-session-id` is left alone, and no attribution field is added.
 		expect(headers).toEqual({
-			"x-step-client": "stepcode-desktop",
+			"x-step-client": "custom-client",
 			"x-step-client-version": "1.4.0",
 			"x-session-id": "stale-session",
 			accept: "application/json",

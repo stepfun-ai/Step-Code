@@ -5,6 +5,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	statSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
@@ -22,7 +23,7 @@ import {
 } from "../../src/core/session-index/schema.ts";
 import { SessionIndexStore } from "../../src/core/session-index/store.ts";
 import { type SessionIndexHit, SNIPPET_MATCH_END, SNIPPET_MATCH_START } from "../../src/core/session-index/types.ts";
-import { SessionManager } from "../../src/core/session-manager.ts";
+import { readSessionListInfo, SessionManager } from "../../src/core/session-manager.ts";
 
 const NOW = Date.parse("2026-10-01T00:00:00Z");
 
@@ -103,6 +104,35 @@ describe("SessionIndexStore", () => {
 		expect(sessionsOf(store.search({ text: "qu", cwd: "/work/app", limit: 20 }, NOW))).toEqual(["s1"]);
 		expect(store.listSessions({ limit: 10 }).sessions.map((session) => session.id)).toEqual(["s1"]);
 		expect(store.counts().indexed).toBe(4);
+	});
+
+	it("lists child-agent rows on request, each with the file fingerprint it was indexed at", () => {
+		writeFileSync(file("user"), header("s1") + message("user", "user session"));
+		writeFileSync(
+			file("marked"),
+			`${JSON.stringify({ type: "session", version: 3, id: "c1", timestamp: "2026-09-30T00:00:00.000Z", cwd: "/work/app", origin: "subagent" })}\n${message("user", "child")}`,
+		);
+		for (const name of ["user", "marked"]) store.syncFile(file(name));
+		const rows = store.listSessions({ limit: 10, includeChildAgents: true }).sessions;
+		expect(rows.map((row) => [row.id, row.origin])).toEqual(
+			expect.arrayContaining([
+				["s1", undefined],
+				["c1", "subagent"],
+			]),
+		);
+		const stats = statSync(file("user"), { bigint: true });
+		expect(rows.find((row) => row.id === "s1")?.source).toEqual({
+			size: Number(stats.size),
+			mtimeMs: Number(stats.mtimeMs),
+		});
+		expect(store.listSessions({ limit: 10 }).sessions.map((row) => row.id)).toEqual(["s1"]);
+
+		// Grown since indexing: the stored fingerprint no longer matches the file until it is synced again.
+		appendFileSync(file("user"), message("assistant", "later"));
+		const grown = statSync(file("user"), { bigint: true });
+		expect(store.listSessions({ limit: 10 }).sessions[0]?.source?.size).toBeLessThan(Number(grown.size));
+		store.syncFile(file("user"));
+		expect(store.listSessions({ limit: 10 }).sessions[0]?.source?.size).toBe(Number(grown.size));
 	});
 
 	it("migrates a minor-1 file by marking child sessions from their id prefix", () => {
@@ -235,7 +265,34 @@ describe("SessionIndexStore", () => {
 		const [expected] = await SessionManager.listAll(sessionDir);
 		const [actual] = store.listSessions({ limit: 10, cwd: "/work/app" }).sessions;
 		const { allMessagesText: _ignored, ...expectedFields } = expected!;
-		expect(actual).toEqual(expectedFields);
+		const { source, ...fields } = actual!;
+		expect(fields).toEqual(expectedFields);
+		expect(source?.size).toBe(statSync(expected!.path).size);
+	});
+
+	// Regression: malformed message entries made the list say "(no messages)"
+	// with a non-zero count while opening the session crashed.
+	it("does not count malformed message entries, agreeing with readSessionListInfo and open", async () => {
+		const path = file("corrupt");
+		writeFileSync(
+			path,
+			header("s-corrupt") +
+				'{"type":"message","id":"x1","parentId":null,"timestamp":"2026-09-30T00:00:01.000Z"}\n' +
+				'{"type":"message","id":"x2","parentId":null,"timestamp":"2026-09-30T00:00:02.000Z","message":null}\n' +
+				'{"type":"message","id":"x3","parentId":null,"timestamp":"2026-09-30T00:00:03.000Z","message":{"content":"no role"}}\n' +
+				'123\n"s"\n[]\n' +
+				message("user", "the only real question"),
+		);
+		expect(store.syncFile(path)).toBe("indexed");
+
+		const [item] = store.listSessions({ limit: 10, cwd: "/work/app" }).sessions;
+		const listed = await readSessionListInfo(path);
+		expect(item).toMatchObject({ messageCount: 1, firstMessage: "the only real question" });
+		expect(listed).toMatchObject({ messageCount: 1, firstMessage: "the only real question" });
+		expect(item!.modified).toEqual(listed!.modified);
+		const opened = SessionManager.open(path);
+		expect(opened.getEntries().filter((entry) => entry.type === "message")).toHaveLength(1);
+		expect(opened.getLoadDiagnostics()).toEqual({ skippedLines: 6 });
 	});
 
 	it("pages the session list with a cursor", () => {

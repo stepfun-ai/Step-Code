@@ -1,0 +1,9 @@
+{
+  "id": "extension-creators",
+  "name": "Step Code Creators",
+  "description": "Create and refine plugins and skills with guided implementation and validation.",
+  "version": "0.1.0",
+  "skills": [
+    "skills"
+  ]
+}

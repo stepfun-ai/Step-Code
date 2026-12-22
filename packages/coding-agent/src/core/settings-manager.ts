@@ -17,7 +17,12 @@ import {
 	DEFAULT_COMPACTION_THINKING_LEVEL,
 	isCompactionThinkingLevelSetting,
 } from "./compaction/summary-policy.ts";
-import { type CompactionTriggerSettings, resolveCompactionTriggerSettings } from "./compaction/trigger-policy.ts";
+import {
+	type CompactionTriggerSettings,
+	MAX_COMPACTION_TRIGGER_RATIO,
+	MIN_COMPACTION_TRIGGER_RATIO,
+	resolveCompactionTriggerSettings,
+} from "./compaction/trigger-policy.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dispatcher.ts";
 import type {
 	DefaultProjectTrust,
@@ -28,8 +33,20 @@ import type {
 	ThinkingBudgetsSettings,
 	TransportSetting,
 	TuiMode,
+	TurnCompleteNotificationMode,
 	WarningSettings,
 } from "./settings-schema.ts";
+
+/**
+ * Default elapsed-time bound on a run's model-request retries: ten minutes.
+ *
+ * The attempt counts alone (`maxRetries: 3`, 2s/4s/8s) end a run after about 14
+ * seconds of network trouble, which is shorter than the outage a long task is
+ * expected to survive — a compile, a migration, an unattended goal. Ten minutes
+ * covers a real outage without letting a run wait forever. `retry.maxElapsedMs: 0`
+ * restores the count-only policy.
+ */
+export const DEFAULT_RETRY_MAX_ELAPSED_MS = 10 * 60_000;
 
 export type { CompactionThinkingLevelSetting } from "./compaction/summary-policy.ts";
 export type {
@@ -48,6 +65,7 @@ export type {
 	ThinkingBudgetsSettings,
 	TransportSetting,
 	TuiMode,
+	TurnCompleteNotificationMode,
 	WarningSettings,
 } from "./settings-schema.ts";
 
@@ -239,6 +257,8 @@ export class SettingsManager {
 	private modifiedProjectNestedFields = new Map<keyof Settings, Set<string>>(); // Track project nested field modifications
 	private globalSettingsLoadError: Error | null = null; // Track if global settings file had parse errors
 	private projectSettingsLoadError: Error | null = null; // Track if project settings file had parse errors
+	/** Scopes whose skipped write has already been reported for the current load. */
+	private skippedWriteScopes = new Set<SettingsScope>();
 	private writeQueue: Promise<void> = Promise.resolve();
 	private errors: SettingsError[];
 	private settingsPaths: SettingsPaths;
@@ -454,6 +474,9 @@ export class SettingsManager {
 		const projectLoad = SettingsManager.tryLoadFromStorage(this.storage, "project", trusted);
 		this.projectSettings = projectLoad.settings;
 		this.projectSettingsLoadError = projectLoad.error;
+		// Trusting the project re-reads its file: a write skipped under the
+		// previous read has to be reportable again.
+		this.skippedWriteScopes.delete("project");
 		if (projectLoad.error) {
 			this.recordError("project", projectLoad.error);
 		}
@@ -463,6 +486,9 @@ export class SettingsManager {
 
 	async reload(): Promise<void> {
 		await this.writeQueue;
+		// A reload reads the files again, so a scope that failed before may be
+		// readable now: the "already reported" marker belongs to one load.
+		this.skippedWriteScopes.clear();
 		const globalLoad = SettingsManager.tryLoadFromStorage(this.storage, "global");
 		if (!globalLoad.error) {
 			this.globalSettings = globalLoad.settings;
@@ -596,6 +622,7 @@ export class SettingsManager {
 		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
 
 		if (this.globalSettingsLoadError) {
+			this.recordSkippedWrite("global", this.globalSettingsLoadError);
 			return;
 		}
 
@@ -608,12 +635,38 @@ export class SettingsManager {
 		});
 	}
 
+	/**
+	 * Report a write skipped because its file could not be read.
+	 *
+	 * Writing would clobber a file we could not read, so the write is skipped —
+	 * but a caller that asked for a change (set a skill path, a permission
+	 * preset) must learn nothing was saved, otherwise it reports success and the
+	 * UI reloads the old value. Recorded rather than thrown so every setter,
+	 * including ones whose callers ignore errors, at least leaves the failure
+	 * visible to `drainErrors`.
+	 *
+	 * At most once per scope until the caller drains: a setter that runs on every
+	 * keystroke would otherwise stack the same message. The marker clears with the
+	 * drained buffer (see `drainErrors`), not only on reload — a caller that has
+	 * already been told and then writes again must be told again, or its second
+	 * failure looks like a success.
+	 */
+	private recordSkippedWrite(scope: SettingsScope, loadError: Error): void {
+		if (this.skippedWriteScopes.has(scope)) return;
+		this.skippedWriteScopes.add(scope);
+		this.recordError(
+			scope,
+			new Error(`Settings were not saved because the file could not be read: ${loadError.message}`),
+		);
+	}
+
 	private saveProjectSettings(settings: Settings): void {
 		this.assertProjectTrustedForWrite();
 		this.projectSettings = structuredClone(settings);
 		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
 
 		if (this.projectSettingsLoadError) {
+			this.recordSkippedWrite("project", this.projectSettingsLoadError);
 			return;
 		}
 
@@ -640,6 +693,10 @@ export class SettingsManager {
 	drainErrors(): SettingsError[] {
 		const drained = [...this.errors];
 		this.errors = [];
+		// The "already reported" marker belongs to what is still buffered: a caller
+		// that has been told about a skipped write and tries again must hear about
+		// the second one too, or a real failure reads as success.
+		this.skippedWriteScopes.clear();
 		return drained;
 	}
 
@@ -807,15 +864,6 @@ export class SettingsManager {
 		return this.settings.compaction?.reserveTokens ?? 16384;
 	}
 
-	getCompactionKeepRecentTokens(): number {
-		return this.settings.compaction?.keepRecentTokens ?? 20000;
-	}
-
-	/** Whether `compaction.keepRecentTokens` was explicitly configured rather than defaulted. */
-	hasExplicitCompactionKeepRecentTokens(): boolean {
-		return typeof this.settings.compaction?.keepRecentTokens === "number";
-	}
-
 	/**
 	 * Selected context projection mode (`step.compaction.contextProjection`).
 	 * Defaults to native compaction (`off`). CLM is opt-in: near a full window its
@@ -867,7 +915,6 @@ export class SettingsManager {
 	getCompactionSettings(): {
 		enabled: boolean;
 		reserveTokens: number;
-		keepRecentTokens: number;
 		contextProjection: ContextProjectionMode;
 		thinkingLevel: CompactionThinkingLevelSetting;
 		summaryTargetTokens: number;
@@ -875,7 +922,6 @@ export class SettingsManager {
 		return {
 			enabled: this.getCompactionEnabled(),
 			reserveTokens: this.getCompactionReserveTokens(),
-			keepRecentTokens: this.getCompactionKeepRecentTokens(),
 			contextProjection: this.getContextProjectionMode(),
 			thinkingLevel: this.getCompactionThinkingLevel(),
 			summaryTargetTokens: this.getCompactionSummaryTargetTokens(),
@@ -885,6 +931,71 @@ export class SettingsManager {
 	/** Automatic compaction trigger configuration; invalid values were reported when settings loaded. */
 	getCompactionTriggerSettings(): CompactionTriggerSettings {
 		return resolveCompactionTriggerSettings(this.settings.compaction ?? {}).settings;
+	}
+
+	/**
+	 * The per-model trigger ratios in the user (global) settings, keyed by
+	 * `provider/id`. Only values the trigger policy accepts are returned; a
+	 * project file can still override them for its own sessions.
+	 */
+	getGlobalCompactionModelTriggerRatios(): Record<string, number> {
+		return { ...resolveCompactionTriggerSettings(this.globalSettings.compaction ?? {}).settings.modelTriggerRatios };
+	}
+
+	/**
+	 * Rewrite the user (global) `compaction.modelTriggerRatios` table.
+	 *
+	 * `update` receives the table as it is on disk at write time, inside the
+	 * settings file lock, including entries the trigger policy would ignore,
+	 * and returns the table to store. Reading under the lock keeps keys another
+	 * process wrote meanwhile, and passing raw entries keeps keys the caller does
+	 * not own byte-for-byte, even invalid ones. Every added or changed value must
+	 * be within the trigger policy's range, or nothing is written and the error
+	 * is reported through {@link drainErrors} after {@link flush}. An empty
+	 * result removes the table. Unlike the fire-and-forget setters, this throws
+	 * when the global settings file could not be loaded, since the caller asked
+	 * for this value to stick.
+	 */
+	updateGlobalCompactionModelTriggerRatios(
+		update: (current: Readonly<Record<string, unknown>>) => Record<string, unknown>,
+	): void {
+		if (this.globalSettingsLoadError) {
+			throw new Error(`Global settings could not be loaded: ${this.globalSettingsLoadError.message}`);
+		}
+		const isTable = (value: unknown): value is Record<string, unknown> =>
+			typeof value === "object" && value !== null && !Array.isArray(value);
+		this.enqueueWrite("global", () => {
+			this.storage.withLock("global", (current) => {
+				const file = current
+					? SettingsManager.migrateSettings(JSON.parse(stripBom(current)) as Record<string, unknown>)
+					: {};
+				const compaction: Record<string, unknown> = isTable(file.compaction) ? { ...file.compaction } : {};
+				const before = isTable(compaction.modelTriggerRatios) ? compaction.modelTriggerRatios : {};
+				const next = update(before);
+				const nextKeys = Object.keys(next);
+				const changed = nextKeys.filter((key) => !Object.hasOwn(before, key) || before[key] !== next[key]);
+				for (const key of changed) {
+					const value = next[key];
+					if (
+						typeof value !== "number" ||
+						!Number.isFinite(value) ||
+						value < MIN_COMPACTION_TRIGGER_RATIO ||
+						value > MAX_COMPACTION_TRIGGER_RATIO
+					) {
+						throw new RangeError(
+							`compaction.modelTriggerRatios["${key}"] must be a number in ${MIN_COMPACTION_TRIGGER_RATIO}-${MAX_COMPACTION_TRIGGER_RATIO}`,
+						);
+					}
+				}
+				if (changed.length === 0 && nextKeys.length === Object.keys(before).length) return undefined;
+				if (nextKeys.length === 0) delete compaction.modelTriggerRatios;
+				else compaction.modelTriggerRatios = next;
+				const written = { ...file, compaction } as Settings;
+				this.globalSettings = { ...this.globalSettings, compaction: written.compaction };
+				this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
+				return JSON.stringify(written, null, 2);
+			});
+		});
 	}
 
 	getBranchSummarySettings(): { reserveTokens: number; skipPrompt: boolean } {
@@ -911,8 +1022,18 @@ export class SettingsManager {
 		this.save();
 	}
 
-	getRetrySettings(): { enabled: boolean; maxRetries: number; rateLimitMaxRetries: number; baseDelayMs: number } {
+	getRetrySettings(): {
+		enabled: boolean;
+		maxRetries: number;
+		rateLimitMaxRetries: number;
+		baseDelayMs: number;
+		maxElapsedMs: number;
+	} {
 		const rateLimitMaxRetries = this.settings.retry?.rateLimitMaxRetries;
+		// `0` disables the time bound and restores the attempt counts as the only
+		// limit; anything invalid falls back to the default rather than silently
+		// shortening an unattended run's patience.
+		const maxElapsedMs = this.settings.retry?.maxElapsedMs;
 		return {
 			enabled: this.getRetryEnabled(),
 			maxRetries: this.settings.retry?.maxRetries ?? 3,
@@ -921,6 +1042,10 @@ export class SettingsManager {
 					? 3
 					: Math.max(0, Math.min(20, Math.floor(rateLimitMaxRetries))),
 			baseDelayMs: this.settings.retry?.baseDelayMs ?? 2000,
+			maxElapsedMs:
+				typeof maxElapsedMs === "number" && Number.isFinite(maxElapsedMs) && maxElapsedMs >= 0
+					? Math.floor(maxElapsedMs)
+					: DEFAULT_RETRY_MAX_ELAPSED_MS,
 		};
 	}
 
@@ -1281,6 +1406,22 @@ export class SettingsManager {
 	setFullscreenCopyOnSelect(enabled: boolean): void {
 		this.globalSettings.fullscreenCopyOnSelect = enabled;
 		this.markModified("fullscreenCopyOnSelect");
+		this.save();
+	}
+
+	getTurnCompleteNotification(): TurnCompleteNotificationMode {
+		const mode = this.settings.notifications?.turnComplete;
+		// Unfocused by default: a finished run is worth a toast only while the
+		// person is looking somewhere else. `never` turns it off outright.
+		return mode === "never" || mode === "always" ? mode : "unfocused";
+	}
+
+	setTurnCompleteNotification(mode: TurnCompleteNotificationMode): void {
+		if (!this.globalSettings.notifications) {
+			this.globalSettings.notifications = {};
+		}
+		this.globalSettings.notifications.turnComplete = mode;
+		this.markModified("notifications", "turnComplete");
 		this.save();
 	}
 

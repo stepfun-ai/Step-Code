@@ -47,8 +47,9 @@
 ### 1.3 MCP 服务发现 / 连接 / 工具注册
 
 - 从全局 `config.toml` 的 `[mcp_servers]` 读取声明,再叠加插件目录里的声明。
-- 两种传输:`command` → stdio(`StdioClientTransport`),`url` → HTTP
-  (`StreamableHTTPClientTransport`)。
+- 三种传输:`command` → stdio(`StdioClientTransport`),`url` → HTTP
+  (`StreamableHTTPClientTransport`),`url` + `transport = "sse"` → 旧版 SSE
+  (`SSEClientTransport`)。
 - 连接成功后把远端工具批量注册进工具注册表,供模型直接调用。
 - `enabled = false` 的条目在发现阶段就跳过。
 
@@ -76,6 +77,11 @@
 
 交互模式内 `/mcp` 显示每个服务器的 `connecting` / `connected` / `failed` /
 `disabled` 及工具数量。
+
+`getStepMcpStatuses()`(从包入口导出)返回同一份列表:`config.toml` 里
+`enabled = false` 的服务器列为 `disabled`;启动失败的服务器带 `error`,内容与
+TUI 的 `notify` 警告相同。RPC 宿主可从状态中读取 `failed` 与脱敏后的失败提示,
+不把启动失败写成会话通知;TUI 继续用一次性通知。
 
 ---
 

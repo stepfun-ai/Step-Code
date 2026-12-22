@@ -51,6 +51,8 @@ export interface FeedbackRequestProvenance {
 	/** Absent means the stream produced no event before it settled. */
 	ttftMs?: number | null;
 	outcome?: "ok" | "http_error" | "transport_error";
+	/** Gateway trace id (`x-trace-id`) of the response that settled the request, when the upstream sent one. */
+	traceId?: string;
 }
 
 export interface FeedbackSessionError {
@@ -421,6 +423,7 @@ function createSummary(options: FeedbackSummaryOptions): {
 					...(isPositiveNumber(payload.durationMs) ? { durationMs: payload.durationMs } : {}),
 					...(payload.ttftMs === null || isPositiveNumber(payload.ttftMs) ? { ttftMs: payload.ttftMs } : {}),
 					...(readOutcome(payload.outcome) ? { outcome: readOutcome(payload.outcome) } : {}),
+					...(lastTraceId(payload.traceIds) ? { traceId: lastTraceId(payload.traceIds) } : {}),
 				};
 				return;
 			}
@@ -634,6 +637,13 @@ function createSummary(options: FeedbackSummaryOptions): {
 
 function isPositiveNumber(value: unknown): value is number {
 	return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+/** The newest recorded trace id, if it is a short printable token. */
+function lastTraceId(value: unknown): string | undefined {
+	if (!Array.isArray(value)) return undefined;
+	const last: unknown = value.at(-1);
+	return typeof last === "string" && /^[\x21-\x7e]{1,128}$/u.test(last) ? last : undefined;
 }
 
 /** `model` may only carry provider/id/api; the window comes from the request or the host. */

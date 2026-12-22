@@ -132,6 +132,26 @@ describe("runPrintMode same-session completion check", () => {
 		expect(git(harness.tempDir, "status", "--porcelain")).toBe("");
 	});
 
+	it("reads the final answer past context a turn appends after it", async () => {
+		const { harness, run } = await setup();
+		harness.setResponses([
+			async () => {
+				commitTask(harness);
+				// Extensions record context when a turn ends; the transcript keeps it
+				// after the answer, but it is not something this turn said.
+				await harness.session.sendCustomMessage(
+					{ customType: "regression-context", content: "recorded after the answer", display: false },
+					{ triggerTurn: false },
+				);
+				return fauxAssistantMessage("done");
+			},
+		]);
+		expect(await run()).toBe(0);
+		expect(harness.faux.state.callCount).toBe(1);
+		expect(stdout).toBe("done\n");
+		expect(harness.session.messages.at(-1)).toMatchObject({ role: "custom" });
+	});
+
 	it.each(["text", "json"] as const)("adds no model calls for a clean committed result in %s mode", async (mode) => {
 		const { harness, run } = await setup();
 		harness.setResponses([

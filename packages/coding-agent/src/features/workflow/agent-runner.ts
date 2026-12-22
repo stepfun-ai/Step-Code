@@ -1,5 +1,6 @@
 import path from "node:path";
 import type { ThinkingLevel } from "@step-harness/agent-core";
+import type { StepChildRoute } from "../../step/subagent-route.ts";
 import {
 	finalOutput,
 	isFailed,
@@ -17,6 +18,10 @@ export interface DefaultWorkflowAgentRunnerOptions {
 	agentDir?: string;
 	configDirName?: string;
 	includeBuiltinAgents?: boolean;
+	/** CLI entry for workflow agents; see `StepSubagentRunInput.cliPath`. */
+	cliPath?: string;
+	/** Parent session's billing route, read per agent spawn; see `StepSubagentRunInput.childRoute`. */
+	childRoute?: () => StepChildRoute | null | undefined;
 }
 
 /** Build the production runner on top of Step's existing rpc subagent path. */
@@ -38,6 +43,7 @@ export function createDefaultWorkflowAgentRunner(options: DefaultWorkflowAgentRu
 		const tools =
 			input.options.toolProfile === undefined ? agent.tools : resolveWorkflowToolProfile(input.options.toolProfile);
 		const prompt = buildAgentPrompt(input.prompt, input.options.schema);
+		const childRoute = options.childRoute?.();
 		const result = await runStepSubagentProcess({
 			agent: {
 				...agent,
@@ -49,6 +55,8 @@ export function createDefaultWorkflowAgentRunner(options: DefaultWorkflowAgentRu
 			// started it: workflow agents are spawned here, not by the subagent tool.
 			...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
 			...(input.parentToolCallId ? { parentToolCallId: input.parentToolCallId } : {}),
+			...(options.cliPath === undefined ? {} : { cliPath: options.cliPath }),
+			...(childRoute !== undefined ? { childRoute } : {}),
 			model: input.options.model,
 			thinkingLevel: thinkingLevel(input.options.effort),
 			signal: input.signal,

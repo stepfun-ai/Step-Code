@@ -1,5 +1,6 @@
 import type { Api, AssistantMessage, AssistantMessageEvent, Model, ProviderStreams } from "../types.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
+import { resolveContextImages } from "../utils/image-attachments.ts";
 
 function createSetupErrorMessage(model: Model<Api>, error: unknown): AssistantMessage {
 	return {
@@ -71,11 +72,25 @@ export interface LazyApiCapabilities {
 }
 
 export function lazyApi(load: () => Promise<ProviderStreams>, capabilities?: LazyApiCapabilities): ProviderStreams {
+	// Attachment images are read here, once per request, when the active model accepts them. Text-only requests keep
+	// references until the adapter projects them out, and history always keeps only references.
 	const api: ProviderStreams = {
 		stream: (model, context, options) =>
-			lazyStream(model, async () => (await load()).stream(model, context, options)),
+			lazyStream(model, async () =>
+				(await load()).stream(
+					model,
+					await resolveContextImages(context, { includeImages: model.input.includes("image") }),
+					options,
+				),
+			),
 		streamSimple: (model, context, options) =>
-			lazyStream(model, async () => (await load()).streamSimple(model, context, options)),
+			lazyStream(model, async () =>
+				(await load()).streamSimple(
+					model,
+					await resolveContextImages(context, { includeImages: model.input.includes("image") }),
+					options,
+				),
+			),
 	};
 
 	if (capabilities?.fetchDeferred) {

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
-import { type StepLoginState, saveStepLoginState } from "../src/step/login-state.ts";
+import { getStepLoginToken, type StepLoginState, saveStepLoginState } from "../src/step/login-state.ts";
 import { getStepLoginStatus } from "../src/step/login-status.ts";
 
 const dirs: string[] = [];
@@ -47,7 +47,7 @@ describe("Step login status", () => {
 				env: { STEPCODE_LOGIN_STATE_PATH: join(dir, "step-login.json") },
 			}),
 		).toEqual({
-			loggedIn: false,
+			credentialConfigured: false,
 			loginMethod: null,
 			validity: "missing",
 			session: { state: "missing" },
@@ -70,7 +70,7 @@ describe("Step login status", () => {
 			fetch: async () => response(200),
 		});
 		expect(status).toMatchObject({
-			loggedIn: true,
+			credentialConfigured: true,
 			loginMethod: "step_plan",
 			account: "user-123",
 			validity: "valid",
@@ -116,7 +116,7 @@ describe("Step login status", () => {
 			},
 		});
 		expect(status).toEqual({
-			loggedIn: true,
+			credentialConfigured: true,
 			loginMethod: "step_plan_oversea",
 			profile: "step_plan_oversea",
 			account: "user-456",
@@ -146,7 +146,7 @@ describe("Step login status", () => {
 				return response(200);
 			},
 		});
-		expect(status).toMatchObject({ loggedIn: true, loginMethod: "api_key", validity: "valid" });
+		expect(status).toMatchObject({ credentialConfigured: true, loginMethod: "api_key", validity: "valid" });
 		expect(requestedUrl).toBe("https://api.stepfun.ai/v1/models");
 	});
 
@@ -189,5 +189,54 @@ describe("Step login status", () => {
 				session: expected,
 			});
 		}
+	});
+
+	test("a session retired as unredeemable reports expired, not missing", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "step-status-"));
+		dirs.push(dir);
+		const authPath = join(dir, "auth.json");
+		const env = { STEPCODE_LOGIN_STATE_PATH: join(dir, "step-login.json") };
+		await AuthStorage.create(authPath).modify("step", async () => ({
+			type: "oauth",
+			access: "secret-token",
+			refresh: "step-static-credential",
+			expires: Number.MAX_SAFE_INTEGER,
+			profile: "step_plan",
+		}));
+		await saveStepLoginState(session(), env);
+		const anonymous = async () =>
+			new Response(JSON.stringify({ accessToken: { raw: "anon", duration: 1800, mode: 1 } }), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		expect(await getStepLoginToken({ env, fetch: anonymous, forceRefresh: true })).toMatchObject({
+			status: "expired",
+		});
+		const status = await getStepLoginStatus({ authPath, env, fetch: async () => response(200) });
+		expect(status).toMatchObject({ validity: "valid", session: { state: "expired" } });
+
+		// Signing in again replaces the marker.
+		await saveStepLoginState(session(), env);
+		expect((await getStepLoginStatus({ authPath, env, fetch: async () => response(200) })).session).toMatchObject({
+			state: "ready",
+		});
+	});
+
+	test("reads the account session beside the inspected credential", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "step-status-"));
+		dirs.push(dir);
+		const authPath = join(dir, "auth.json");
+		await AuthStorage.create(authPath).modify("step", async () => ({
+			type: "oauth",
+			access: "secret-token",
+			refresh: "step-static-credential",
+			expires: Number.MAX_SAFE_INTEGER,
+			profile: "step_plan",
+		}));
+		// Written beside this credential; the call below passes no
+		// STEPCODE_LOGIN_STATE_PATH and must not read the real home directory.
+		await saveStepLoginState(session(), { STEPCODE_AUTH_PATH: authPath });
+		const status = await getStepLoginStatus({ authPath, env: {}, fetch: async () => response(200) });
+		expect(status.session).toMatchObject({ state: "ready" });
 	});
 });

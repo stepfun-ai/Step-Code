@@ -337,6 +337,18 @@ export function wireSubmitHandler(ctx: RuntimeContext): void {
 			ctx.editor.setText("");
 			return;
 		}
+		if (text === "/undo" || text.startsWith("/undo ")) {
+			// A pick from the slash menu inserts `/undo ` with a trailing space.
+			if (text.trim() !== "/undo") {
+				ctx.showError("Usage: /undo");
+				ctx.editor.setText(text);
+				return;
+			}
+			ctx.editor.addToHistory?.(text);
+			ctx.editor.setText("");
+			await ctx.handleUndoCommand();
+			return;
+		}
 		if (text === "/trust") {
 			ctx.showTrustSelector();
 			ctx.editor.setText("");
@@ -357,12 +369,6 @@ export function wireSubmitHandler(ctx: RuntimeContext): void {
 		if (text === "/new") {
 			ctx.editor.setText("");
 			await ctx.handleClearCommand();
-			return;
-		}
-		if (text === "/compact" || text.startsWith("/compact ")) {
-			const customInstructions = text.startsWith("/compact ") ? text.slice(9).trim() : undefined;
-			ctx.editor.setText("");
-			await ctx.handleCompactCommand(customInstructions);
 			return;
 		}
 		if (text === "/reload") {

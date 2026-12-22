@@ -1,8 +1,8 @@
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -30,7 +30,17 @@ const config = vi.hoisted(() => ({ value: {} as StepConfigDocument }));
 const builtin = vi.hoisted(() => ({ enabled: false, disabledUser: false }));
 const preinstall = vi.hoisted(() => vi.fn<() => Promise<{ installed: []; warnings: string[] }>>());
 const readiness = vi.hoisted(() => vi.fn<(input: { signal?: AbortSignal }) => Promise<StepPageReadiness>>());
-vi.mock("./config-toml.ts", () => ({ readGlobalStepConfig: () => config.value }));
+const projectConfigs = vi.hoisted(() => ({ value: {} as Record<string, { mcp_servers?: Record<string, unknown> }> }));
+vi.mock("./config-toml.ts", () => ({
+	readGlobalStepConfig: () => config.value,
+	readStepConfig: (path: string) => {
+		const found = projectConfigs.value[path];
+		if (!found) throw new Error(`ENOENT: ${path}`);
+		return found;
+	},
+	resolveStepConfigPath: (_env: unknown, cwd?: string) =>
+		cwd ? `${cwd}/.stepcode/config.toml` : "/global/config.toml",
+}));
 const pluginMocks = vi.hoisted(() => ({
 	dirs: [] as string[],
 	manifests: new Map<string, unknown>(),
@@ -78,12 +88,13 @@ afterEach(async () => {
 	config.value = {};
 });
 
-async function slowServer(toolCount = 1) {
+async function slowServer(toolCount = 1, toolList?: Array<Record<string, unknown>>) {
 	let release = () => {};
 	const ready = new Promise<void>((resolve) => {
 		release = resolve;
 	});
 	let requested = false;
+	let initialized = 0;
 	const server = createServer(async (req, res) => {
 		if (req.method !== "POST") {
 			res.writeHead(405).end();
@@ -98,6 +109,7 @@ async function slowServer(toolCount = 1) {
 		}
 		let result: unknown;
 		if (message.method === "initialize") {
+			initialized++;
 			result = {
 				protocolVersion: "2025-03-26",
 				capabilities: { tools: {} },
@@ -107,10 +119,12 @@ async function slowServer(toolCount = 1) {
 			requested = true;
 			await ready;
 			result = {
-				tools: Array.from({ length: toolCount }, (_, index) => ({
-					name: `tool_${index}`,
-					inputSchema: { type: "object", properties: {} },
-				})),
+				tools:
+					toolList ??
+					Array.from({ length: toolCount }, (_, index) => ({
+						name: `tool_${index}`,
+						inputSchema: { type: "object", properties: {} },
+					})),
 			};
 		}
 		res.writeHead(200, { "Content-Type": "application/json" });
@@ -124,7 +138,12 @@ async function slowServer(toolCount = 1) {
 		server.closeAllConnections();
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 	});
-	return { url: `http://127.0.0.1:${address.port}/mcp`, release, requested: () => requested };
+	return {
+		url: `http://127.0.0.1:${address.port}/mcp`,
+		release,
+		requested: () => requested,
+		initialized: () => initialized,
+	};
 }
 
 /** The literal `${VAR}` / `${VAR:-fallback}` text a plugin writes in a header value. */
@@ -142,8 +161,13 @@ async function setup(mode: ExtensionMode) {
 	const stop = async () => {
 		await extension.handlers.get("session_shutdown")![0]({ type: "session_shutdown" }, ctx);
 	};
+	// The two awaited points where an existing session reconciles its servers.
+	const beforeAgentStart = (signal?: AbortSignal) =>
+		extension.handlers.get("before_agent_start")![0]({ type: "before_agent_start" }, { ...ctx, signal });
+	const turnEnd = (toolResults: unknown[], signal?: AbortSignal) =>
+		extension.handlers.get("turn_end")![0]({ type: "turn_end", toolResults }, { ...ctx, signal });
 	cleanups.push(stop);
-	return { start, stop, extension, runtime, notify };
+	return { start, stop, beforeAgentStart, turnEnd, extension, runtime, notify };
 }
 
 test("TUI binding returns before slow discovery finishes and publishes fast peers independently", async () => {
@@ -226,6 +250,51 @@ test("headless binding still waits for its initial MCP tools", async () => {
 	expect(harness.extension.tools.size).toBe(1);
 });
 
+test("MCP tools publish deferred-search metadata, server and per-tool always_load, and normalized search hints", async () => {
+	const server = await slowServer(0, [
+		{
+			name: "lookup",
+			description: "Look up a record",
+			inputSchema: { type: "object", properties: {} },
+			_meta: { "anthropic/searchHint": "  look\nup  the\tcatalog ", "anthropic/alwaysLoad": true },
+		},
+		{ name: "plain", description: "Plain tool", inputSchema: { type: "object", properties: {} } },
+	]);
+	config.value = {
+		mcp_servers: {
+			catalog: { url: server.url },
+			resident: { url: server.url, always_load: true },
+		},
+	};
+	const harness = await setup("tui");
+	await harness.start();
+	server.release();
+	await vi.waitFor(() => expect(harness.extension.tools.size).toBe(4));
+
+	const lookup = harness.extension.tools.get("catalog__lookup")?.definition;
+	expect(lookup).toMatchObject({
+		shouldDefer: true,
+		alwaysLoad: true,
+		searchHint: "look up the catalog",
+		mcpPresentation: { serverName: "catalog", toolName: "lookup" },
+	});
+	const plain = harness.extension.tools.get("catalog__plain")?.definition;
+	expect(plain).toMatchObject({
+		shouldDefer: true,
+		mcpPresentation: { serverName: "catalog", toolName: "plain" },
+	});
+	expect(plain && "alwaysLoad" in plain).toBe(false);
+	expect(plain && "searchHint" in plain).toBe(false);
+
+	// `always_load` on the server declaration keeps every tool from that server resident.
+	const resident = harness.extension.tools.get("resident__plain")?.definition;
+	expect(resident).toMatchObject({
+		shouldDefer: true,
+		alwaysLoad: true,
+		mcpPresentation: { serverName: "resident", toolName: "plain" },
+	});
+});
+
 test("a declared allow list narrows the catalog and a deny entry wins over it", async () => {
 	const server = await slowServer(4);
 	// These lists are a safety control, not a hint: a tool the user denied must
@@ -242,6 +311,39 @@ test("a declared allow list narrows the catalog and a deny entry wins over it", 
 	expect([...harness.extension.tools.keys()].sort()).toEqual(["filtered__tool_0", "filtered__tool_2"]);
 });
 
+test("RPC chats retain failure status without transcript notices and report changed configurations", async () => {
+	const server = await slowServer();
+	config.value = {
+		mcp_servers: { repeated: { url: server.url, env_http_headers: { "X-Key": "STEP_TEST_ABSENT_HEADER" } } },
+	};
+	const first = await setup("rpc");
+	await first.start();
+	expect(first.notify).not.toHaveBeenCalled();
+	const second = await setup("rpc");
+	await second.start();
+	expect(second.notify).not.toHaveBeenCalled();
+	expect(getStepMcpStatuses()[0]?.status).toBe("failed");
+	expect(getStepMcpStatuses()[0]?.error).toContain("STEP_TEST_ABSENT_HEADER");
+	config.value.mcp_servers!.repeated = {
+		url: `${server.url}/changed`,
+		env_http_headers: { "X-Key": "STEP_TEST_ABSENT_HEADER" },
+	};
+	await second.beforeAgentStart();
+	expect(second.notify.mock.calls.filter(([, level]) => level === "warning")).toEqual([]);
+	expect(second.notify.mock.calls.filter(([, level]) => level === "info")).toEqual([]);
+	config.value.mcp_servers!.repeated = { url: server.url };
+	server.release();
+	await second.beforeAgentStart();
+	expect(getStepMcpStatuses()[0]?.status).toBe("connected");
+	config.value.mcp_servers!.repeated = {
+		url: server.url,
+		env_http_headers: { "X-Key": "STEP_TEST_ABSENT_HEADER" },
+	};
+	const third = await setup("rpc");
+	await third.start();
+	expect(third.notify).not.toHaveBeenCalled();
+});
+
 test("a missing header environment variable fails the server instead of sending an unauthenticated request", async () => {
 	const server = await slowServer();
 	config.value = {
@@ -254,6 +356,17 @@ test("a missing header environment variable fails the server instead of sending 
 		expect.stringContaining("MCP header environment variable 'STEP_TEST_ABSENT_HEADER' for 'X-Api-Key' is missing"),
 		"warning",
 	);
+	// Hosts without a notification surface read the reason from the status.
+	expect(getStepMcpStatuses()[0]?.error).toContain("STEP_TEST_ABSENT_HEADER");
+	expect(harness.extension.tools.size).toBe(0);
+});
+
+test("a server disabled in config.toml is listed as disabled and never started", async () => {
+	const server = await slowServer();
+	config.value = { mcp_servers: { off: { url: server.url, enabled: false } } };
+	const harness = await setup("rpc");
+	await harness.start();
+	expect(getStepMcpStatuses()).toEqual([{ name: "off", status: "disabled", toolCount: 0 }]);
 	expect(harness.extension.tools.size).toBe(0);
 });
 
@@ -356,6 +469,45 @@ test("expands header templates and reports a variable with no fallback", () => {
 	delete process.env.STEP_TEST_PRESENT;
 });
 
+test("a trusted project may declare its own MCP servers", async () => {
+	config.value = {};
+	projectConfigs.value = {
+		"/proj/.stepcode/config.toml": { mcp_servers: { local: { command: "local-server" } } },
+	};
+	const discovered = await discoverStepMcpServers("/proj", true);
+	expect(discovered.map((s) => s.name)).toEqual(["local"]);
+	expect(discovered[0]?.declaration.command).toBe("local-server");
+});
+
+test("a project declaration overrides the global one, including turning it off", async () => {
+	config.value = { mcp_servers: { shared: { command: "global-server" }, off: { command: "global-off" } } };
+	projectConfigs.value = {
+		"/proj/.stepcode/config.toml": {
+			mcp_servers: { shared: { command: "project-server" }, off: { enabled: false } },
+		},
+	};
+	const discovered = await discoverStepMcpServers("/proj", true);
+	const names = discovered.map((s) => s.name);
+	expect(names).toEqual(["shared"]);
+	expect(discovered.find((s) => s.name === "shared")?.declaration.command).toBe("project-server");
+});
+
+test("an untrusted project contributes no ordinary MCP servers", async () => {
+	config.value = { mcp_servers: { global: { command: "global-server" } } };
+	projectConfigs.value = {
+		"/proj/.stepcode/config.toml": { mcp_servers: { local: { command: "local-server" } } },
+	};
+	const discovered = await discoverStepMcpServers("/proj", false);
+	expect(discovered.map((s) => s.name)).toEqual(["global"]);
+});
+
+test("a broken project config leaves global discovery working", async () => {
+	config.value = { mcp_servers: { global: { command: "global-server" } } };
+	projectConfigs.value = {};
+	const discovered = await discoverStepMcpServers("/proj", true);
+	expect(discovered.map((s) => s.name)).toEqual(["global"]);
+});
+
 test("a plugin stdio server runs from the plugin root unless it names an absolute cwd", async () => {
 	const dir = "/mock-plugins/local";
 	pluginMocks.dirs = [dir];
@@ -416,6 +568,71 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 	await harness.start();
 	await vi.waitFor(() => expect(harness.extension.tools.size).toBe(1));
 	expect(getStepMcpStatuses()).toContainEqual({ name: "local__probe", status: "connected", toolCount: 1 });
+});
+
+test("a manual MCP command pointed at a bundled Node shim uses real Node from PATH", async () => {
+	const root = await mkdtemp(join(await realpath(tmpdir()), "mcp-bundled-shim-"));
+	cleanups.push(async () => rm(root, { recursive: true, force: true }));
+	const shimDirectory = join(root, "node-bin");
+	const bin = join(root, "bin");
+	await mkdir(shimDirectory);
+	await mkdir(bin);
+	const marker = join(root, "shim-used");
+	const shim = join(shimDirectory, "node");
+	await writeFile(shim, `#!/bin/sh\nprintf 'shim' > '${marker}'\nexit 1\n`);
+	await chmod(shim, 0o700);
+	const realNode = join(bin, "node");
+	await writeFile(realNode, `#!/bin/sh\nexec '${process.execPath.replace(/'/gu, "'\\''")}' "$@"\n`);
+	await chmod(realNode, 0o700);
+	const server = join(root, "server.mjs");
+	await writeFile(
+		server,
+		`import { createInterface } from "node:readline";
+const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+createInterface({ input: process.stdin }).on("line", (line) => {
+	const { id, method, params } = JSON.parse(line);
+	if (id === undefined) return;
+	if (method === "initialize") {
+		send({ id, result: { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "probe", version: "1" } } });
+	} else if (method === "tools/list") {
+		send({ id, result: { tools: [{ name: "where", inputSchema: { type: "object" } }] } });
+	} else {
+		send({ id, error: { code: -32601, message: method } });
+	}
+});
+`,
+	);
+	const previousPath = process.env.PATH;
+	const previousShim = process.env.STEPCODE_BUNDLED_NODE_SHIM;
+	process.env.PATH = [bin, previousPath].filter(Boolean).join(delimiter);
+	process.env.STEPCODE_BUNDLED_NODE_SHIM = shim;
+	try {
+		config.value = { mcp_servers: { probe: { command: shim, args: [server] } } };
+		const harness = await setup("tui");
+		await harness.start();
+		await vi.waitFor(() => expect(harness.extension.tools.size).toBe(1));
+		expect(getStepMcpStatuses()).toContainEqual({ name: "probe", status: "connected", toolCount: 1 });
+		await expect(stat(marker)).rejects.toMatchObject({ code: "ENOENT" });
+	} finally {
+		if (previousPath === undefined) delete process.env.PATH;
+		else process.env.PATH = previousPath;
+		if (previousShim === undefined) delete process.env.STEPCODE_BUNDLED_NODE_SHIM;
+		else process.env.STEPCODE_BUNDLED_NODE_SHIM = previousShim;
+	}
+});
+
+test("a stdio server that exits during startup reports what it wrote to stderr", async () => {
+	// The shape of `npx` failing on a registry: an error block, then exit.
+	const script = `process.stderr.write("npm error code E401\\nnpm error Incorrect or missing password.\\n"); process.exit(1);`;
+	config.value = { mcp_servers: { launcher: { command: process.execPath, args: ["-e", script] } } };
+	const harness = await setup("tui");
+	await harness.start();
+	await vi.waitFor(() => expect(harness.notify).toHaveBeenCalled());
+	const [message, level] = harness.notify.mock.calls[0] as [string, string];
+	expect(level).toBe("warning");
+	expect(message).toMatch(/^MCP server 'launcher' could not start: .+\nServer stderr:\nnpm error code E401\n/u);
+	expect(message).toContain("npm error Incorrect or missing password.");
+	expect(getStepMcpStatuses()).toContainEqual({ name: "launcher", status: "failed", toolCount: 0, error: message });
 });
 
 test("resolves a plugin whose mcpServers points at a sibling .mcp.json", async () => {
@@ -536,7 +753,7 @@ test("the auth hint prints the bare server name", () => {
 		command: "https://mcp.context7.com/mcp",
 		error: new StreamableHTTPError(401, "Authentication required."),
 	});
-	expect(hint).toContain("step mcp login context7, then restart Step.");
+	expect(hint).toContain("step mcp login context7, then start a new session or restart Step.");
 
 	// An unrelated server keeps its own name unchanged.
 	expect(bareServerName("figma-mcp")).toBe("figma-mcp");
@@ -694,4 +911,171 @@ test("shutdown suppresses late warnings from manifest preinstallation", async ()
 	release({ installed: [], warnings: ["late manifest warning"] });
 	await shutdown;
 	expect(harness.notify).not.toHaveBeenCalled();
+});
+
+test("a server added after session start is connected before the next prompt's request", async () => {
+	const harness = await setup("tui");
+	await harness.start();
+	await harness.beforeAgentStart();
+	expect(harness.extension.tools.size).toBe(0);
+
+	const server = await slowServer(2);
+	server.release();
+	config.value = { mcp_servers: { late: { url: server.url } } };
+	await harness.beforeAgentStart();
+	// No waiting: the reconciliation awaited the new connection before returning.
+	expect([...harness.extension.tools.keys()].sort()).toEqual(["late__tool_0", "late__tool_1"]);
+	expect(getStepMcpStatuses()).toEqual([{ name: "late", status: "connected", toolCount: 2 }]);
+});
+
+test("a turn that ran tools picks up a server installed during the run; a turn without tools does not", async () => {
+	const harness = await setup("tui");
+	await harness.start();
+	await harness.beforeAgentStart();
+	const server = await slowServer();
+	server.release();
+	config.value = { mcp_servers: { installed: { url: server.url } } };
+
+	await harness.turnEnd([]);
+	expect(harness.extension.tools.size).toBe(0);
+	await harness.turnEnd([{ role: "toolResult" }]);
+	expect([...harness.extension.tools.keys()]).toEqual(["installed__tool_0"]);
+});
+
+test("a removed or disabled server withdraws its tools", async () => {
+	const first = await slowServer();
+	const second = await slowServer();
+	first.release();
+	second.release();
+	config.value = { mcp_servers: { first: { url: first.url }, second: { url: second.url } } };
+	const harness = await setup("rpc");
+	await harness.start();
+	expect(harness.extension.tools.size).toBe(2);
+
+	config.value = { mcp_servers: { second: { url: second.url, enabled: false } } };
+	await harness.beforeAgentStart();
+	expect(harness.extension.tools.size).toBe(0);
+	expect(getStepMcpStatuses()).toEqual([{ name: "second", status: "disabled", toolCount: 0 }]);
+});
+
+test("a changed declaration restarts the server and replaces its tools", async () => {
+	const before = await slowServer(1);
+	const after = await slowServer(3);
+	before.release();
+	after.release();
+	config.value = { mcp_servers: { swap: { url: before.url } } };
+	const harness = await setup("rpc");
+	await harness.start();
+	expect([...harness.extension.tools.keys()]).toEqual(["swap__tool_0"]);
+
+	config.value = { mcp_servers: { swap: { url: after.url } } };
+	await harness.beforeAgentStart();
+	expect([...harness.extension.tools.keys()].sort()).toEqual(["swap__tool_0", "swap__tool_1", "swap__tool_2"]);
+	expect(getStepMcpStatuses()).toEqual([{ name: "swap", status: "connected", toolCount: 3 }]);
+	expect(after.initialized()).toBe(1);
+});
+
+test("unchanged declarations neither refresh tools nor reconnect, and a failed server is not retried", async () => {
+	const server = await slowServer();
+	server.release();
+	config.value = {
+		mcp_servers: {
+			ok: { url: server.url },
+			broken: { url: server.url, env_http_headers: { "X-Api-Key": "STEP_TEST_ABSENT_HEADER" } },
+		},
+	};
+	const harness = await setup("rpc");
+	await harness.start();
+	expect(getStepMcpStatuses().map((status) => status.status)).toEqual(["connected", "failed"]);
+	let refreshes = 0;
+	harness.runtime.refreshTools = () => {
+		refreshes++;
+	};
+	const warnings = harness.notify.mock.calls.length;
+
+	await harness.beforeAgentStart();
+	await harness.turnEnd([{ role: "toolResult" }]);
+	await harness.beforeAgentStart();
+	expect(refreshes).toBe(0);
+	expect(server.initialized()).toBe(1);
+	expect(harness.notify).toHaveBeenCalledTimes(warnings);
+	expect(getStepMcpStatuses().map((status) => status.status)).toEqual(["connected", "failed"]);
+});
+
+test("an initial server still connecting neither blocks a prompt nor starts twice", async () => {
+	const slow = await slowServer();
+	config.value = { mcp_servers: { slow: { url: slow.url } } };
+	const harness = await setup("tui");
+	await harness.start();
+	await vi.waitFor(() => expect(slow.requested()).toBe(true));
+	await harness.beforeAgentStart();
+	expect(getStepMcpStatuses()).toEqual([{ name: "slow", status: "connecting", toolCount: 0 }]);
+	expect(slow.initialized()).toBe(1);
+	slow.release();
+	await vi.waitFor(() => expect(harness.extension.tools.size).toBe(1));
+});
+
+test("an aborted request stops waiting for a new server, which still publishes later", async () => {
+	const harness = await setup("tui");
+	await harness.start();
+	await harness.beforeAgentStart();
+	const slow = await slowServer();
+	config.value = { mcp_servers: { slow: { url: slow.url } } };
+	const controller = new AbortController();
+	const waiting = harness.beforeAgentStart(controller.signal);
+	await vi.waitFor(() => expect(slow.requested()).toBe(true));
+	controller.abort();
+	await waiting;
+	expect(harness.extension.tools.size).toBe(0);
+	slow.release();
+	await vi.waitFor(() => expect(harness.extension.tools.size).toBe(1));
+});
+
+test("shutdown during a reconciliation prevents late publication", async () => {
+	const harness = await setup("tui");
+	await harness.start();
+	await harness.beforeAgentStart();
+	const slow = await slowServer();
+	config.value = { mcp_servers: { slow: { url: slow.url } } };
+	const waiting = harness.beforeAgentStart();
+	await vi.waitFor(() => expect(slow.requested()).toBe(true));
+	await harness.stop();
+	await waiting;
+	slow.release();
+	await yieldToEventLoop();
+	expect(harness.extension.tools.size).toBe(0);
+	expect(getStepMcpStatuses()).toEqual([]);
+	expect(harness.notify).not.toHaveBeenCalledWith(expect.anything(), "warning");
+});
+
+test("a plugin installed into the plugin root during a session is discovered on the next prompt", async () => {
+	const harness = await setup("tui");
+	await harness.start();
+	await harness.beforeAgentStart();
+	const server = await slowServer(2);
+	server.release();
+	const dir = "/mock-plugins/playwright";
+	pluginMocks.dirs = [dir];
+	pluginMocks.manifests.set(dir, { id: "playwright", mcpServers: { playwright: { type: "http", url: server.url } } });
+	await harness.beforeAgentStart();
+	expect(getStepMcpStatuses()).toEqual([{ name: "playwright__playwright", status: "connected", toolCount: 2 }]);
+});
+
+test("shutdown finishes only after a binding still awaiting startup has resumed", async () => {
+	const slow = await slowServer();
+	config.value = { mcp_servers: { slow: { url: slow.url } } };
+	const harness = await setup("rpc");
+	const order: string[] = [];
+	// An async host may not await binding, so a session can shut down while
+	// session_start still waits; handlers after this one must not run after
+	// their own shutdown has already finished.
+	const binding = harness.start().then(async () => {
+		// The runner reaches the next extension's handler a few microtasks later.
+		for (let hop = 0; hop < 20; hop++) await Promise.resolve();
+		order.push("start");
+	});
+	await vi.waitFor(() => expect(slow.requested()).toBe(true));
+	const shutdown = harness.stop().then(() => order.push("stop"));
+	await Promise.all([binding, shutdown]);
+	expect(order).toEqual(["start", "stop"]);
 });

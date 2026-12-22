@@ -25,7 +25,10 @@
 param(
   [string]$Version,
   [string]$InstallDir,
-  [string]$AgentDir
+  [string]$AgentDir,
+  # Remove the PATH entries a previous install added instead of installing. Handled
+  # before the release-base-URL guard: taking an entry back must work offline.
+  [switch]$Unregister
 )
 
 Set-StrictMode -Version Latest
@@ -431,6 +434,205 @@ function Get-MissingPathEntries {
   return $missing
 }
 
+function Test-RepoTrackedPath {
+  # True when $Path sits inside a repository working tree. A dev or test install
+  # must never reach the user's persistent PATH: those directories disappear with
+  # the checkout, and each distinct one accumulates another permanent entry.
+  param([Parameter(Mandatory = $true)][string]$Path)
+  $current = $Path
+  for ($depth = 0; $depth -lt 16; $depth++) {
+    if (-not $current) { break }
+    if (Test-Path -LiteralPath (Join-Path $current '.git')) { return $true }
+    $parent = [IO.Path]::GetDirectoryName($current)
+    if (-not $parent -or $parent -eq $current) { break }
+    $current = $parent
+  }
+  return $false
+}
+
+function Get-RefusedPathEntries {
+  # Return the subset of $Candidates that must NOT be persisted, split out so the
+  # refusal is testable in isolation from the registry write. A candidate is
+  # refused when it looks like a temporary or development location:
+  #   * under the process temp directory;
+  #   * inside a repository working tree (a .git ancestor);
+  #   * carrying a test-ish segment (test, tests, __tests__, test-workspace, tmp).
+  # Callers report refused entries as advisories and persist only the rest.
+  param([Parameter(Mandatory = $true)][string[]]$Candidates)
+
+  $tempRoots = @()
+  foreach ($candidateRoot in @([IO.Path]::GetTempPath(), $env:TEMP, $env:TMP)) {
+    if (-not $candidateRoot) { continue }
+    $tempRoots += $candidateRoot.Replace('/', '\').TrimEnd('\').ToLowerInvariant()
+  }
+  $testSegments = @('test', 'tests', '__tests__', 'test-workspace', 'tmp')
+
+  $refused = @()
+  foreach ($candidate in $Candidates) {
+    if (-not $candidate) { continue }
+    # Compare on the expanded, normalized form: a %TEMP%-relative entry must match
+    # the same rule as its literal equivalent.
+    $expanded = [Environment]::ExpandEnvironmentVariables($candidate).Trim().Trim('"')
+    $normalized = $expanded.Replace('/', '\').TrimEnd('\')
+    $lower = $normalized.ToLowerInvariant()
+
+    foreach ($root in $tempRoots) {
+      if ($lower -eq $root -or $lower.StartsWith($root + '\')) { $refused += $candidate; break }
+    }
+    if ($refused -contains $candidate) { continue }
+
+    $testish = $false
+    foreach ($segment in ($normalized -split '\\')) {
+      if ($testSegments -contains $segment.ToLowerInvariant()) { $testish = $true; break }
+    }
+    if ($testish) { $refused += $candidate; continue }
+
+    if (Test-RepoTrackedPath -Path $normalized) { $refused += $candidate; continue }
+  }
+  return $refused
+}
+
+function Read-PathOwnership {
+  # Return what this installer previously added to PATH:
+  #   Directories   -- the exact PATH strings it appended (REG_MULTI_SZ)
+  #   PathWasAbsent -- whether the Path value did not exist before that write
+  #                            (so removal can restore the original state instead of
+  #                            leaving '' behind, which some tools read as a PATH
+  #                            entry pointing at the working directory)
+  #   Exists        -- whether an ownership record was found at all
+  # A missing key or value is not an error: it is the normal state for an install
+  # made before ownership existed, and the caller degrades to an advisory.
+  param([string]$OwnershipKey = 'Software\StepCode\Command')
+  $record = @{ Directories = @(); PathWasAbsent = $false; Exists = $false }
+  try {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($OwnershipKey)
+    if ($null -eq $key) { return $record }
+    try {
+      $directories = $key.GetValue('Directories', $null)
+      if ($null -ne $directories) {
+        # A single REG_SZ value deserializes as string, not string[].
+        $record.Directories = @(if ($directories -is [string]) { $directories } else { $directories })
+        $record.Exists = $true
+      }
+      $absent = $key.GetValue('PathWasAbsent', 0)
+      if ($absent) { $record.PathWasAbsent = ([int]$absent -eq 1) }
+    } finally {
+      $key.Close()
+    }
+  } catch {
+    # A locked-down hive is treated as "no record"; the caller prints an advisory.
+  }
+  return $record
+}
+
+function Write-PathOwnership {
+  # Record (or extend) PATH ownership. Called only after a successful write, so the
+  # record never claims a directory that is not actually on PATH.
+  param(
+    [Parameter(Mandatory = $true)][string[]]$Directories,
+    [bool]$PathWasAbsent = $false,
+    [string]$OwnershipKey = 'Software\StepCode\Command'
+  )
+  if ($Directories.Count -eq 0) { return }
+  try {
+    $record = Read-PathOwnership -OwnershipKey $OwnershipKey
+    $merged = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($entry in $record.Directories) { if ($entry) { [void]$merged.Add($entry) } }
+    # Union, case-insensitively: two installs to two directories are both owned, and
+    # a re-run for the same directory does not duplicate the record.
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($entry in $merged) { [void]$seen.Add($entry.ToLowerInvariant()) }
+    foreach ($entry in $Directories) {
+      if ($entry -and $seen.Add($entry.ToLowerInvariant())) { [void]$merged.Add($entry) }
+    }
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($OwnershipKey)
+    if ($null -eq $key) { return }
+    try {
+      $key.SetValue('Directories', $merged.ToArray(), [Microsoft.Win32.RegistryValueKind]::MultiString)
+      # Sticky: once we know the value was absent, a later run must not clear it,
+      # otherwise removal would leave '' instead of restoring the original state.
+      $absent = $PathWasAbsent -or $record.PathWasAbsent
+      $key.SetValue('PathWasAbsent', [int]$absent, [Microsoft.Win32.RegistryValueKind]::DWord)
+    } finally {
+      $key.Close()
+    }
+  } catch {
+    # Ownership is bookkeeping for a later removal; failing to record it must never
+    # fail an otherwise successful install.
+  }
+}
+
+function Clear-PathOwnership {
+  param([string]$OwnershipKey = 'Software\StepCode\Command')
+  try {
+    [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($OwnershipKey, $false)
+  } catch {
+    # Best-effort: a leftover record is inert because the entries it named are gone.
+  }
+}
+
+function Remove-PathRegistration {
+  # Remove exactly the PATH entries this installer added, leaving everything else
+  # byte-identical. Deliberately conservative:
+  #   * only the first EXACT (case-sensitive) match of an owned directory is
+  #     removed -- user-made duplicates and differently-cased entries are not ours;
+  #   * empty segments are preserved, so the entry count never shrinks by accident;
+  #   * the value keeps the RegistryValueKind that was read;
+  #   * a value that did not exist before we wrote it is deleted, not emptied.
+  # Returns the removed directory list and whether the value was deleted.
+  param(
+    [string]$EnvironmentKey = 'Environment',
+    [string]$OwnershipKey = 'Software\StepCode\Command'
+  )
+  $result = @{ Removed = @(); DeletedValue = $false; Leftover = @() }
+  $record = Read-PathOwnership -OwnershipKey $OwnershipKey
+
+  $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($EnvironmentKey, $true)
+  if ($null -eq $key) {
+    Clear-PathOwnership -OwnershipKey $OwnershipKey
+    return $result
+  }
+  try {
+    $currentPath = $key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    if ($null -eq $currentPath) {
+      # Nothing on PATH and nothing to remove; drop a stale record.
+      Clear-PathOwnership -OwnershipKey $OwnershipKey
+      foreach ($entry in $record.Directories) { if ($entry) { $result.Leftover += $entry } }
+      return $result
+    }
+    $kind = $key.GetValueKind('Path')
+    $parts = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($entry in ([string]$currentPath).Split(';')) { [void]$parts.Add($entry) }
+
+    foreach ($owned in $record.Directories) {
+      if (-not $owned) { continue }
+      $index = $parts.IndexOf($owned)
+      if ($index -ge 0) {
+        $parts.RemoveAt($index)
+        $result.Removed += $owned
+      } else {
+        $result.Leftover += $owned
+      }
+    }
+
+    if ($result.Removed.Count -gt 0) {
+      $remaining = $parts.ToArray()
+      # Wrap in @() : under StrictMode a single surviving element is a bare string
+      # with no .Count.
+      if (@($remaining | Where-Object { $_ }).Count -eq 0 -and $record.PathWasAbsent) {
+        $key.DeleteValue('Path', $false)
+        $result.DeletedValue = $true
+      } else {
+        $key.SetValue('Path', ($remaining -join ';'), $kind)
+      }
+    }
+  } finally {
+    $key.Close()
+  }
+  Clear-PathOwnership -OwnershipKey $OwnershipKey
+  return $result
+}
+
 function Send-EnvironmentChangeBroadcast {
   # Broadcast WM_SETTINGCHANGE so Explorer and subsequently-launched processes
   # pick up the new PATH without a reboot. It does NOT refresh already-open
@@ -457,8 +659,34 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr hWnd, uint M
   }
 }
 
+function Write-PathAdvisory {
+  # The whole read/write block below exists to make `step` runnable in a new
+  # shell; when persistence is skipped for any reason the operator still needs to
+  # know what to add. Shared by the opt-out, the refused-candidate and the
+  # registry-failure paths so all three say the same thing.
+  param([Parameter(Mandatory = $true)][string[]]$Entries)
+  if ($Entries.Count -eq 0) { return }
+  $pathEntries = @($env:PATH -split ';' | Where-Object { $_ })
+  $missing = @($Entries | Where-Object { $pathEntries -notcontains $_ })
+  if ($missing.Count -eq 0) { return }
+  Write-Host ''
+  Write-Log 'note: add these directories to PATH for future sessions:'
+  foreach ($entry in $missing) {
+    Write-Host "  $entry"
+  }
+  Write-Log 'for the current PowerShell session:'
+  $pathCommand = '  $env:PATH = "' + (($missing -join ';') + ';$env:PATH"')
+  Write-Host $pathCommand
+}
+
 function Write-Result {
-  param([Parameter(Mandatory = $true)][string]$ResolvedVersion)
+  param(
+    [Parameter(Mandatory = $true)][string]$ResolvedVersion,
+    # Test seams: the repository's PowerShell suite points these at scratch keys so
+    # the real read/append/write runs without touching the user's environment.
+    [string]$EnvironmentKey = 'Environment',
+    [string]$OwnershipKey = 'Software\StepCode\Command'
+  )
   $binaryPath = Join-Path $InstallDir 'step.exe'
   Write-Host "  installed stepcode $ResolvedVersion to $binaryPath" -ForegroundColor Green
 
@@ -466,7 +694,39 @@ function Write-Result {
   # custom STEP_INSTALL_DIR / STEP_CODING_AGENT_DIR values), not hardcoded
   # defaults.
   $managedBin = Join-Path $AgentDir 'bin'
-  $candidates = @($InstallDir, $managedBin)
+  $requested = @($InstallDir, $managedBin)
+
+  # PATH registration belongs to a first install performed by the user. Callers
+  # that manage PATH themselves (package managers, CI, and Step's own
+  # self-update, which runs from wherever the current binary happens to live)
+  # must be able to opt out -- install.sh has honored STEP_NO_MODIFY_PATH since
+  # it gained persistence; Windows must behave identically. Checked before the
+  # registry is opened so an opted-out run cannot mutate PATH even partially.
+  if ($env:STEP_NO_MODIFY_PATH) {
+    Write-Log 'PATH was left unchanged (STEP_NO_MODIFY_PATH is set)'
+    Write-PathAdvisory -Entries $requested
+    return
+  }
+
+  # A temporary, repository or test directory on the persistent PATH breaks
+  # every subsequently launched process once it disappears, and each distinct
+  # one accumulates another permanent entry. Refuse to persist those and keep
+  # the rest.
+  $refused = @(Get-RefusedPathEntries -Candidates $requested)
+  if ($refused.Count -gt 0) {
+    $candidates = @($requested | Where-Object { $refused -notcontains $_ })
+    Write-Host ''
+    Write-Log 'refusing to add development or temporary directories to PATH:'
+    foreach ($entry in $refused) {
+      Write-Host "  $entry"
+    }
+  } else {
+    $candidates = $requested
+  }
+  if ($candidates.Count -eq 0) {
+    Write-PathAdvisory -Entries $refused
+    return
+  }
 
   try {
     # Persist PATH by writing HKCU\Environment directly. This is deliberate --
@@ -479,13 +739,18 @@ function Write-Result {
     # A direct registry read with DoNotExpandEnvironmentNames + write with
     # RegistryValueKind.ExpandString is the only route that both preserves
     # %VAR% references un-expanded and avoids the 1024-char truncation.
-    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($EnvironmentKey, $true)
     if ($null -eq $key) {
       # A pristine user profile may not have the Environment subkey yet.
-      $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+      $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($EnvironmentKey)
     }
     try {
-      $currentPath = $key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+      # A null default is how value absence is detected: GetValue(name, '') returns
+      # '' for a missing value, so it cannot distinguish "absent" from "empty".
+      $currentPath = $key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+      # The original state decides how removal restores it: a missing value must be
+      # deleted rather than emptied.
+      $pathWasAbsent = ($null -eq $currentPath)
       # Coalesce a missing/null value to '' BEFORE any string method (StrictMode).
       if ($null -eq $currentPath) { $currentPath = '' }
       $currentPath = [string]$currentPath
@@ -498,6 +763,11 @@ function Write-Result {
         # Write the original un-expanded PATH plus the new dirs as ExpandString
         # so any %VAR% entries survive.
         $key.SetValue('Path', $newPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+
+        # Record what this run appended so `-Unregister` can take exactly these
+        # entries back later. Only $missing is owned: a directory that was already
+        # on PATH before StepCode ran stays the user's.
+        Write-PathOwnership -Directories $missing -PathWasAbsent $pathWasAbsent -OwnershipKey $OwnershipKey
 
         # Update the current session too. Append (do not prepend) so a
         # pre-existing system `step` earlier on PATH is not shadowed. Guarded on
@@ -519,19 +789,46 @@ function Write-Result {
   } catch {
     # Locked-down HKCU (or any registry failure): degrade to the printed
     # advisory rather than failing the install.
-    $pathEntries = @($env:PATH -split ';' | Where-Object { $_ })
-    $missing = @($candidates | Where-Object { $pathEntries -notcontains $_ })
-    if ($missing.Count -gt 0) {
-      Write-Host ''
-      Write-Log 'note: add these directories to PATH for future sessions:'
-      foreach ($entry in $missing) {
-        Write-Host "  $entry"
-      }
-      Write-Log 'for the current PowerShell session:'
-      $pathCommand = '  $env:PATH = "' + (($missing -join ';') + ';$env:PATH"')
-      Write-Host $pathCommand
-    }
+    Write-PathAdvisory -Entries $candidates
   }
+}
+
+# Removal runs before the base-URL guard and before any download: taking an entry
+# back must work offline and against an unrendered template.
+if ($Unregister) {
+  $ownership = Read-PathOwnership
+  if (-not $ownership.Exists) {
+    # No ownership record: refuse. "The binary is gone" is not evidence that a
+    # matching PATH entry was ours -- it could be a directory the user added by
+    # hand, a renamed install, or another product's entry -- so guessing here would
+    # be the same unconditional-removal bug this switch exists to prevent.
+    Write-Log 'no StepCode PATH registration was recorded; nothing was removed'
+    Write-Log 'an install made before ownership tracking must be cleaned up by hand:'
+    Write-Host ''
+    Write-Log 'remove these entries from your user PATH if they are present and no longer wanted:'
+    foreach ($entry in @($InstallDir, (Join-Path $AgentDir 'bin'))) { Write-Host "  $entry" }
+    exit 1
+  }
+
+  $result = Remove-PathRegistration
+  if ($result.Removed.Count -gt 0) {
+    Send-EnvironmentChangeBroadcast
+    Write-Host ''
+    if ($result.DeletedValue) {
+      Write-Log 'removed from PATH (User); the value was absent before installation and was deleted again:'
+    } else {
+      Write-Log 'removed from your PATH (User):'
+    }
+    foreach ($entry in $result.Removed) { Write-Host "  $entry" }
+    Write-Log 'open a new shell to drop the change from your environment'
+  } else {
+    Write-Log 'no recorded StepCode PATH entries were present; nothing to remove'
+  }
+  if ($result.Leftover.Count -gt 0) {
+    Write-Log 'these recorded entries were no longer on PATH and were released:'
+    foreach ($entry in $result.Leftover) { Write-Host "  $entry" }
+  }
+  exit 0
 }
 
 # Detect an installer that was published without base-URL substitution. The

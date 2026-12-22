@@ -172,11 +172,6 @@
 					"minimum": 1,
 					"description": "Headroom kept free for the next response (default 16384). Under the v2 policy an explicit value only caps the trigger earlier; anything but a positive integer is ignored."
 				},
-				"keepRecentTokens": {
-					"type": "number",
-					"minimum": 0,
-					"description": "Recent tokens kept verbatim after compaction (default 20000; when unset, scales up to 12% of context window capped at 80000)."
-				},
 				"triggerPolicy": {
 					"anyOf": [
 						{
@@ -269,7 +264,7 @@
 				"summaryTargetTokens": {
 					"type": "integer",
 					"minimum": 1,
-					"description": "Prompt-level token target for the generated summary (default 16000, capped at half the model's output limit; not an HTTP max_tokens cap). An invalid value is ignored."
+					"description": "Prompt-level token target for the generated summary (default 16000, capped at half the model's output limit). The resolved prompt ceiling also caps the summary request's HTTP output budget. An invalid value is ignored."
 				},
 				"autoClm": {
 					"type": "object",
@@ -346,7 +341,7 @@
 				"reserveTokens": {
 					"type": "number",
 					"minimum": 0,
-					"description": "Tokens reserved for the prompt and the summary (default 16384)."
+					"description": "Headroom reserved when selecting branch history (default 16384); summary output uses the shared summary budget."
 				},
 				"skipPrompt": {
 					"type": "boolean",
@@ -378,6 +373,11 @@
 					"type": "number",
 					"minimum": 0,
 					"description": "Exponential backoff base in milliseconds (default 2000)."
+				},
+				"maxElapsedMs": {
+					"type": "number",
+					"minimum": 0,
+					"description": "Longest a run keeps retrying one request in all, in milliseconds (default 600000). While it lasts the attempt counts do not end the series; 0 restores count-only retries."
 				},
 				"provider": {
 					"type": "object",
@@ -675,6 +675,30 @@
 			},
 			"additionalProperties": false,
 			"description": "Image handling before a request is sent."
+		},
+		"notifications": {
+			"type": "object",
+			"properties": {
+				"turnComplete": {
+					"anyOf": [
+						{
+							"type": "string",
+							"const": "never"
+						},
+						{
+							"type": "string",
+							"const": "unfocused"
+						},
+						{
+							"type": "string",
+							"const": "always"
+						}
+					],
+					"description": "Desktop notification when the agent finishes a run: `\"unfocused\"` (default; only while the window is not focused), `\"always\"`, or `\"never\"` to turn it off. `\"unfocused\"` needs a host that reports focus; until it does, the terminal sends nothing."
+				}
+			},
+			"additionalProperties": false,
+			"description": "Desktop notifications for run outcomes."
 		},
 		"enabledModels": {
 			"type": "array",
@@ -993,6 +1017,48 @@
 			],
 			"description": "Initial approval tier: `ask`, `approve-for-me` (default), or `full-access`. Legacy spellings are accepted and mapped: `confirm`/`auto`/`bypass`/`strict`/`plan`/`read-only` mean `ask`, `approve` means `approve-for-me`, `full`/`fullaccess`/`yolo`/`never-ask` mean `full-access`. Matching ignores case and surrounding spaces. Full Access also needs `fullAccessAcknowledged` from its one-time prompt."
 		},
+		"toolSearchMode": {
+			"anyOf": [
+				{
+					"type": "string",
+					"const": "off"
+				},
+				{
+					"type": "string",
+					"const": "auto"
+				},
+				{
+					"type": "string",
+					"const": "local"
+				},
+				{
+					"type": "string",
+					"const": "native"
+				}
+			],
+			"description": "Deferred tool loading mode (default off). `auto` prefers provider-native deferred tools where supported and falls back to local; `local` hides deferred definitions behind LocalToolSearch + DeferredToolCall; `native` requires an Anthropic Messages provider."
+		},
+		"tool_search_mode": {
+			"anyOf": [
+				{
+					"type": "string",
+					"const": "off"
+				},
+				{
+					"type": "string",
+					"const": "auto"
+				},
+				{
+					"type": "string",
+					"const": "local"
+				},
+				{
+					"type": "string",
+					"const": "native"
+				}
+			],
+			"description": "Deferred tool loading mode (default off). `auto` prefers provider-native deferred tools where supported and falls back to local; `local` hides deferred definitions behind LocalToolSearch + DeferredToolCall; `native` requires an Anthropic Messages provider."
+		},
 		"permissionMode": {
 			"anyOf": [
 				{
@@ -1163,7 +1229,15 @@
 		},
 		"repeatToolCallGuard": {
 			"type": "boolean",
-			"description": "Notice and stop tool calls that keep returning identical output (default true)."
+			"description": "Notice repeated identical tool calls and outputs across turns, then ask before stopping in an interactive session (default true)."
+		},
+		"repeatReasoningGuard": {
+			"type": "boolean",
+			"description": "Notice an unchanged exact exposed-thinking fingerprint across turns, then ask before stopping in an interactive session (default false)."
+		},
+		"repeatSingleTurnGuard": {
+			"type": "boolean",
+			"description": "Notice repeated reasoning/text units, run-on output, or duplicate tool calls within one assistant response (default true)."
 		},
 		"subagentBackground": {
 			"type": "boolean",
@@ -1527,7 +1601,36 @@
 				},
 				"repeat_call_guard": {
 					"type": "boolean",
-					"description": "Notice and stop tool calls that keep returning identical output (default true)."
+					"description": "Notice repeated identical tool calls and outputs across turns, then ask before stopping in an interactive session (default true)."
+				},
+				"repeat_reasoning_guard": {
+					"type": "boolean",
+					"description": "Notice an unchanged exact exposed-thinking fingerprint across turns, then ask before stopping in an interactive session (default false)."
+				},
+				"repeat_single_turn_guard": {
+					"type": "boolean",
+					"description": "Notice repeated reasoning/text units, run-on output, or duplicate tool calls within one assistant response (default true)."
+				},
+				"tool_search_mode": {
+					"anyOf": [
+						{
+							"type": "string",
+							"const": "off"
+						},
+						{
+							"type": "string",
+							"const": "auto"
+						},
+						{
+							"type": "string",
+							"const": "local"
+						},
+						{
+							"type": "string",
+							"const": "native"
+						}
+					],
+					"description": "Deferred tool loading mode (default off). `auto` prefers provider-native deferred tools where supported and falls back to local; `local` hides deferred definitions behind LocalToolSearch + DeferredToolCall; `native` requires an Anthropic Messages provider."
 				}
 			},
 			"additionalProperties": false,
@@ -1565,6 +1668,112 @@
 			},
 			"additionalProperties": false,
 			"description": "Subagent concurrency and background lanes."
+		},
+		"acpAgents": {
+			"type": "object",
+			"patternProperties": {
+				"^.*$": {
+					"type": "object",
+					"required": [
+						"command"
+					],
+					"properties": {
+						"description": {
+							"type": "string",
+							"description": "Human-readable description shown in the subagent agent catalog."
+						},
+						"command": {
+							"type": "string",
+							"description": "Executable spawned for each delegated task."
+						},
+						"args": {
+							"type": "array",
+							"items": {
+								"type": "string"
+							},
+							"description": "Arguments passed to `command`."
+						},
+						"env": {
+							"type": "object",
+							"patternProperties": {
+								"^.*$": {
+									"type": "string"
+								}
+							},
+							"description": "Extra environment variables layered over the cleaned parent environment."
+						},
+						"permission": {
+							"anyOf": [
+								{
+									"type": "string",
+									"const": "allow"
+								},
+								{
+									"type": "string",
+									"const": "reject"
+								}
+							],
+							"description": "How child session/request_permission prompts are answered (default \"reject\")."
+						}
+					},
+					"additionalProperties": false,
+					"description": "One external ACP agent addressable through the subagent tool."
+				}
+			},
+			"description": "Flat alias of `[acp_agents]`; prefer the table."
+		},
+		"acp_agents": {
+			"type": "object",
+			"patternProperties": {
+				"^.*$": {
+					"type": "object",
+					"required": [
+						"command"
+					],
+					"properties": {
+						"description": {
+							"type": "string",
+							"description": "Human-readable description shown in the subagent agent catalog."
+						},
+						"command": {
+							"type": "string",
+							"description": "Executable spawned for each delegated task."
+						},
+						"args": {
+							"type": "array",
+							"items": {
+								"type": "string"
+							},
+							"description": "Arguments passed to `command`."
+						},
+						"env": {
+							"type": "object",
+							"patternProperties": {
+								"^.*$": {
+									"type": "string"
+								}
+							},
+							"description": "Extra environment variables layered over the cleaned parent environment."
+						},
+						"permission": {
+							"anyOf": [
+								{
+									"type": "string",
+									"const": "allow"
+								},
+								{
+									"type": "string",
+									"const": "reject"
+								}
+							],
+							"description": "How child session/request_permission prompts are answered (default \"reject\")."
+						}
+					},
+					"additionalProperties": false,
+					"description": "One external ACP agent addressable through the subagent tool."
+				}
+			},
+			"description": "External ACP agents addressable through the subagent tool, keyed by agent name."
 		},
 		"queueMode": {
 			"anyOf": [
@@ -1646,6 +1855,23 @@
 			"additionalProperties": false,
 			"description": "Product telemetry."
 		},
+		"plugins": {
+			"type": "object",
+			"patternProperties": {
+				"^.*$": {
+					"type": "object",
+					"properties": {
+						"enabled": {
+							"type": "boolean",
+							"description": "Set `false` to keep a plugin installed but inactive."
+						}
+					},
+					"additionalProperties": false,
+					"description": "One plugin's own settings."
+				}
+			},
+			"description": "Per-plugin settings keyed by plugin id; `enabled = false` disables it."
+		},
 		"mcp_servers": {
 			"type": "object",
 			"patternProperties": {
@@ -1670,6 +1896,11 @@
 						"url": {
 							"type": "string",
 							"description": "Endpoint for an HTTP or SSE server."
+						},
+						"transport": {
+							"type": "string",
+							"const": "sse",
+							"description": "Legacy Server-Sent Events transport for a URL declaration; omitted means Streamable HTTP."
 						},
 						"env": {
 							"type": "object",
@@ -1729,6 +1960,19 @@
 								"type": "string"
 							},
 							"description": "Never publish these tools."
+						},
+						"shared": {
+							"type": "boolean",
+							"description": "Share one process-wide connection across sessions (default true). `false` gives each session its own."
+						},
+						"always_load": {
+							"type": "boolean",
+							"description": "Keep this server's tools resident instead of deferred by tool search."
+						},
+						"stepcode_source": {
+							"type": "string",
+							"const": "market",
+							"description": "Internal source marker for the connector management projection; ignored by the MCP runtime."
 						},
 						"oauth": {
 							"type": "object",

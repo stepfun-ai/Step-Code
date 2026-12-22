@@ -612,7 +612,7 @@ describe("feedback submission metadata", () => {
 			comment: "identity",
 			storageRootDir: root,
 			uid: "uid-1",
-			username: "  account@example.test\n",
+			username: "  user@example.test\n",
 			endpoint: "https://feedback.test/feedback",
 			fetchImpl,
 			surface: "cli",
@@ -621,7 +621,7 @@ describe("feedback submission metadata", () => {
 		const submission = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body)) as {
 			context: Record<string, unknown>;
 		};
-		expect(submission.context).toMatchObject({ uid: "uid-1", username: "account@example.test" });
+		expect(submission.context).toMatchObject({ uid: "uid-1", username: "user@example.test" });
 		expect(submission.context.deviceId).toBeUndefined();
 		await expect(stat(resolveStepDeviceIdPath(root))).rejects.toMatchObject({ code: "ENOENT" });
 	});

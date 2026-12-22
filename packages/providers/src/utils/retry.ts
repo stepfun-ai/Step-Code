@@ -224,7 +224,9 @@ export async function retryAssistantCall(
  * overflow separately, then apply their own retry budget, backoff, and reporting
  * before restarting the assistant turn.
  */
-export function isRetryableAssistantError(message: AssistantMessage): boolean {
+export function isRetryableAssistantError(
+	message: Pick<AssistantMessage, "stopReason" | "errorKind" | "errorMessage">,
+): boolean {
 	if (message.stopReason !== "error") return false;
 	// A structured classification is authoritative; text matching only covers
 	// failures that reached us without a status or error code.

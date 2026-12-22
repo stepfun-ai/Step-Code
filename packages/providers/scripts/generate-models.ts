@@ -8,8 +8,10 @@ import {
 	getOpenRouterThinkingLevelMap,
 	type OpenRouterReasoningMetadata,
 } from "./openrouter-reasoning-options.ts";
+import { KIMI_ALWAYS_THINKING_MODELS, moonshotCompat, zaiCompat, zaiThinkingLevelMap } from "./vendor-wire-rules.ts";
 // StepFun-only build: the cloudflare provider/adapter was removed. Its base-URL
 // constants (and the cloudflare model-processing blocks that used them) are gone.
+import { isAnthropicAdaptiveThinkingModel } from "../src/models.ts";
 import type {
 	AnthropicMessagesCompat,
 	Api,
@@ -253,7 +255,6 @@ const NVIDIA_NIM_UNSUPPORTED_MODELS = new Set([
 	"sarvamai/sarvam-m",
 	"upstage/solar-10.7b-instruct",
 ]);
-const ZAI_TOOL_STREAM_UNSUPPORTED_MODELS = new Set(["glm-4.5", "glm-4.5-air", "glm-4.5-flash", "glm-4.5v"]);
 const OPENCODE_GO_GLM52_THINKING_LEVEL_MAP = {
 	off: null,
 	minimal: null,
@@ -553,24 +554,6 @@ function supportsOpenAiMax(model: Model<Api>): boolean {
 
 function isGoogleThinkingApi(model: Model<any>): boolean {
 	return model.api === "google-generative-ai" || model.api === "google-vertex";
-}
-
-function isAnthropicAdaptiveThinkingModel(modelId: string): boolean {
-	return (
-		modelId.includes("opus-4-6") ||
-		modelId.includes("opus-4.6") ||
-		modelId.includes("opus-4-7") ||
-		modelId.includes("opus-4.7") ||
-		modelId.includes("opus-4-8") ||
-		modelId.includes("opus-4.8") ||
-		modelId.includes("opus-5") ||
-		modelId.includes("opus.5") ||
-		modelId.includes("sonnet-4-6") ||
-		modelId.includes("sonnet-4.6") ||
-		modelId.includes("sonnet-5") ||
-		modelId.includes("sonnet.5") ||
-		modelId.includes("fable-5")
-	);
 }
 
 function isAnthropicTemperatureUnsupportedModel(modelId: string): boolean {
@@ -951,11 +934,8 @@ function applyThinkingLevelMetadata(model: Model<any>): void {
 	}
 	if (
 		(model.provider === "moonshotai" || model.provider === "moonshotai-cn") &&
-		(model.id === "kimi-k2.7-code" || model.id === "kimi-k2.7-code-highspeed")
+		KIMI_ALWAYS_THINKING_MODELS.has(model.id)
 	) {
-		// Kimi K2.7 Code is always-thinking. Official docs say
-		// `thinking: { type: "disabled" }` is rejected, and callers can omit
-		// the thinking parameter to use the enabled default.
 		mergeThinkingLevelMap(model, { off: null });
 	}
 	if (model.provider === "openrouter" && model.id.startsWith("inception/mercury-2")) {
@@ -1210,11 +1190,7 @@ function processZaiModels(data: ModelsDevCatalog): Model<Api>[] {
 			if (m.tool_call !== true) continue;
 			const supportsImage = m.modalities?.input?.includes("image");
 
-			const thinkingLevelMap = getEffortThinkingLevelMap(m.reasoning_options ?? []);
-			const isGlm52 = modelId === "glm-5.2" || modelId === "glm-5.2-highspeed";
-			if (thinkingLevelMap && isGlm52) {
-				thinkingLevelMap.off = "none";
-			}
+			const thinkingLevelMap = zaiThinkingLevelMap(modelId, m.reasoning_options ?? []);
 			const supportsReasoningEffort = thinkingLevelMap !== undefined;
 			const referenceCost = data.zai?.models[modelId]?.cost ?? m.cost;
 
@@ -1233,12 +1209,7 @@ function processZaiModels(data: ModelsDevCatalog): Model<Api>[] {
 					cacheRead: referenceCost?.cache_read || 0,
 					cacheWrite: referenceCost?.cache_write || 0,
 				},
-				compat: {
-					supportsDeveloperRole: false,
-					thinkingFormat: "zai",
-					...(supportsReasoningEffort ? { supportsReasoningEffort: true } : {}),
-					...(!ZAI_TOOL_STREAM_UNSUPPORTED_MODELS.has(modelId) ? { zaiToolStream: true } : {}),
-				},
+				compat: zaiCompat(modelId, supportsReasoningEffort),
 				contextWindow: m.limit?.context || 4096,
 				maxTokens: m.limit?.output || 4096,
 			});
@@ -2068,14 +2039,6 @@ async function loadModelsDevData(): Promise<Model<any>[]> {
 			{ key: "moonshotai", provider: "moonshotai", baseUrl: "https://api.moonshot.ai/v1" },
 			{ key: "moonshotai-cn", provider: "moonshotai-cn", baseUrl: "https://api.moonshot.cn/v1" },
 		] as const;
-		const moonshotCompat: OpenAICompletionsCompat = {
-			supportsStore: false,
-			supportsDeveloperRole: false,
-			supportsReasoningEffort: false,
-			maxTokensField: "max_tokens",
-			supportsStrictMode: false,
-			thinkingFormat: "deepseek",
-		};
 		const getMoonshotProviderModels = (key: "moonshotai" | "moonshotai-cn"): Record<string, ModelsDevModel> => {
 			const providerModels = data[key]?.models as Record<string, ModelsDevModel> | undefined;
 			return providerModels ? { ...providerModels } : {};
@@ -2090,13 +2053,8 @@ async function loadModelsDevData(): Promise<Model<any>[]> {
 				if (m.tool_call !== true) continue;
 
 				const isKimiK3 = modelId === "kimi-k3";
-				const compat = isKimiK3 ? { ...moonshotCompat } : moonshotCompat;
-				if (isKimiK3) {
-					compat.requiresReasoningContentOnAssistantMessages = true;
-					compat.deferredToolsMode = "kimi";
-					compat.thinkingFormat = "openai";
-					compat.supportsReasoningEffort = true;
-				}
+				// This catalog names its effort models explicitly; the presets read models.dev.
+				const compat = moonshotCompat(modelId, isKimiK3);
 				models.push({
 					id: modelId,
 					name: m.name || modelId,

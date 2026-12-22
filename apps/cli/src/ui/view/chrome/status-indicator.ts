@@ -123,6 +123,7 @@ const STEP_TOOL_VERBS: Readonly<Record<string, string>> = {
 	read_file: "Reading...",
 	write_file: "Writing...",
 	edit_file: "Editing...",
+	apply_patch: "Applying patch...",
 	search_files: "Searching...",
 	find_files: "Finding...",
 	list_directory: "Listing...",

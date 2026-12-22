@@ -30,7 +30,7 @@ export async function editInExternalEditor(options: ExternalEditorOptions): Prom
 				stdio: "inherit",
 				shell: process.platform === "win32",
 				// The editor is the user's program. Without this, an editor that is itself an Electron
-				// application (VS Code, and every other one) inherits the host's Node mode and starts
+				// application inherits the host's Node mode and starts
 				// as Node instead of as an application, then exits without showing the file.
 				env: childEnvironment(),
 			});

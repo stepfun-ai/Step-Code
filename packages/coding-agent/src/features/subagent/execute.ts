@@ -43,7 +43,7 @@ import {
 import { acquireWorkflowAdmission } from "../workflow/admission.ts";
 import type { WorkflowSemaphore } from "../workflow/budget.ts";
 import { truncateText } from "./lane-events.ts";
-import type { StepSubagentLaneRuntime } from "./lane-lifecycle.ts";
+import { getLiveSubagentSession, type StepSubagentLaneRuntime } from "./lane-lifecycle.ts";
 import { matchCatalogRoute, parseSubagentModelRoute, type SubagentModelRoute } from "./model-route.ts";
 import { finalRoster, liveRoster } from "./projection.ts";
 
@@ -88,7 +88,10 @@ function resultRecord(
 	task: string,
 	result: StepSubagentRunResult,
 	extra: Partial<
-		Pick<StepSubagentResultRecord, "agentSource" | "step" | "worktreePath" | "worktreeBranch" | "description">
+		Pick<
+			StepSubagentResultRecord,
+			"agentSource" | "agentColor" | "step" | "worktreePath" | "worktreeBranch" | "sessionId" | "description"
+		>
 	> = {},
 ): StepSubagentResultRecord {
 	const status = statusForResult(result);
@@ -104,10 +107,16 @@ function resultRecord(
 	};
 }
 
-function makeEmptyResult(agent: string, task: string, description?: string): StepSubagentResultRecord {
+function makeEmptyResult(
+	agent: string,
+	task: string,
+	description?: string,
+	agentColor?: string,
+): StepSubagentResultRecord {
 	return {
 		agent,
 		agentSource: "unknown",
+		...(agentColor === undefined ? {} : { agentColor }),
 		task,
 		...(description === undefined ? {} : { description }),
 		status: "queued",
@@ -200,6 +209,7 @@ function makeFailureResult(
 	message: string,
 	source: StepAgentConfig["source"] | "unknown" = "unknown",
 	description?: string,
+	agentColor?: string,
 ): StepSubagentResultRecord {
 	return resultRecord(
 		agent,
@@ -212,7 +222,7 @@ function makeFailureResult(
 			stopReason: "error",
 			errorMessage: message,
 		},
-		{ agentSource: source, description },
+		{ agentSource: source, ...(agentColor === undefined ? {} : { agentColor }), description },
 	);
 }
 
@@ -286,11 +296,26 @@ export type SubagentExecutionOptions = Required<
 		"agentDir" | "configDirName" | "includeBuiltinAgents" | "maxParallelTasks" | "maxConcurrency"
 	>
 > &
-	Pick<StepSubagentExtensionOptions, "maxConcurrencySettings"> & {
+	Pick<StepSubagentExtensionOptions, "maxConcurrencySettings" | "acpAgents"> & {
 		worktreeManager: StepWorktreeManager;
 		runner: StepSubagentRunner;
 		telemetry?: StepTelemetryReporter;
+		/** The session's registry of running tasks, so one task can be stopped alone. */
+		taskControl?: SubagentTaskControl;
 	};
+
+/**
+ * Per-task stop. Each running task registers its own controller under its
+ * child session id; aborting it stops that child only, while the call's own
+ * signal still stops every task.
+ */
+export interface SubagentTaskControl {
+	/** Register a running task; returns the function that unregisters it. */
+	register(sessionId: string, controller: AbortController): () => void;
+}
+
+/** The error a task stopped on its own reports, so the parent does not mistake it for a crash. */
+export const SUBAGENT_TASK_STOPPED_MESSAGE = "Stopped by the user from the app.";
 
 /** A validated, approved call: discovery ran, exactly one mode was selected, and project agents were confirmed. */
 export interface PreparedSubagentRun {
@@ -325,6 +350,7 @@ export async function prepareSubagentRun(
 		configDirName: options.configDirName,
 		includeBuiltin: options.includeBuiltinAgents,
 		scope,
+		acpAgents: options.acpAgents?.(),
 	});
 	const parallelInput = params.tasks;
 	const chainInput = params.chain;
@@ -391,7 +417,11 @@ export async function prepareSubagentRun(
 		ctx.model !== undefined ? { provider: ctx.model.provider, model: ctx.model.id } : undefined;
 	const catalog = availableModels(ctx);
 	for (const [index, task] of tasks.entries()) {
-		const declared = resolveStepAgent(discovery.agents, task.agent)?.model;
+		const definition = resolveStepAgent(discovery.agents, task.agent);
+		// External ACP agents own their model configuration; the parent's route
+		// catalog does not apply to them.
+		if (definition?.backend === "acp") continue;
+		const declared = definition?.model;
 		// An explicit call parameter wins over the definition's default, matching how
 		// the CLI's own `--model` behaves: the definition supplies a default, and a
 		// caller that names a route gets it.
@@ -476,7 +506,10 @@ export async function runPreparedSubagent(
 	const parallel = mode === "parallel" ? tasks : undefined;
 	const chain = mode === "chain" ? tasks : undefined;
 
-	const records = tasks.map((task) => makeEmptyResult(task.agent, task.task, task.description));
+	const records = tasks.map((task) => {
+		const definition = resolveStepAgent(discovery.agents, task.agent);
+		return makeEmptyResult(task.agent, task.task, task.description, definition?.color);
+	});
 	let lastFrameAt = 0;
 	let pendingFrame: ReturnType<typeof setTimeout> | undefined;
 	const execution = laneRuntime ? "background" : "blocking";
@@ -591,7 +624,11 @@ export async function runPreparedSubagent(
 						stopReason: "aborted",
 						errorMessage: error instanceof Error ? error.message : String(error),
 					},
-					{ agentSource: agent.source, description: task.description },
+					{
+						agentSource: agent.source,
+						...(agent.color === undefined ? {} : { agentColor: agent.color }),
+						description: task.description,
+					},
 				);
 				records[index] = aborted;
 				emit(mode);
@@ -610,12 +647,23 @@ export async function runPreparedSubagent(
 		records[index] = {
 			...records[index],
 			agentSource: agent.source,
+			...(agent.color === undefined ? {} : { agentColor: agent.color }),
 			sessionId,
 			status: "running",
 			startedAt: Date.now(),
 			updatedAt: Date.now(),
 		};
 		emit(mode);
+		// This task's own stop. The call's signal still stops every task; the
+		// registered controller lets the page stop this one child without
+		// touching its siblings in the same parallel call or lane.
+		const taskController = new AbortController();
+		const forwardAbort = (): void => taskController.abort();
+		if (signal?.aborted) taskController.abort();
+		else signal?.addEventListener("abort", forwardAbort, { once: true });
+		const unregisterTask = options.taskControl?.register(sessionId, taskController);
+		const taskSignal = taskController.signal;
+		const stoppedAlone = (): boolean => taskSignal.aborted && signal?.aborted !== true;
 		const baseCwd = path.resolve(ctx.cwd, task.cwd ?? ".");
 		let worktree: StepWorktreeLease | undefined;
 		let childCwd = baseCwd;
@@ -657,6 +705,8 @@ export async function runPreparedSubagent(
 				retainCompletedResponses(partial);
 				records[index] = resultRecord(agent.name, task.task, withSession(partial), {
 					agentSource: agent.source,
+					...(agent.color === undefined ? {} : { agentColor: agent.color }),
+					sessionId,
 					description: task.description,
 					worktreePath: worktree?.path,
 					worktreeBranch: worktree?.branch,
@@ -673,7 +723,7 @@ export async function runPreparedSubagent(
 				model: task.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined),
 				expectedModelRoute: task.authorizedRoute,
 				thinkingLevel: ctx.thinkingLevel,
-				signal,
+				signal: taskSignal,
 				onUpdate: update,
 				onNeedsInput: laneRuntime?.onNeedsInput,
 				onChildRespawn: laneRuntime?.onChildRespawn,
@@ -694,8 +744,19 @@ export async function runPreparedSubagent(
 					: {}),
 			});
 			retainCompletedResponses(child);
-			const completed = resultRecord(agent.name, task.task, withSession(child), {
+			// A parallel or chain lane never replies to one of its tasks, so a child
+			// stopped alone would only idle until the lane's TTL; end it now.
+			if (stoppedAlone() && laneRuntime?.keepAlive && mode !== "single") {
+				getLiveSubagentSession(sessionId)?.stop();
+			}
+			const settled =
+				child.stopReason === "aborted" && stoppedAlone()
+					? { ...child, errorMessage: SUBAGENT_TASK_STOPPED_MESSAGE }
+					: child;
+			const completed = resultRecord(agent.name, task.task, withSession(settled), {
 				agentSource: agent.source,
+				...(agent.color === undefined ? {} : { agentColor: agent.color }),
+				sessionId,
 				description: task.description,
 				worktreePath: worktree?.path,
 				worktreeBranch: worktree?.branch,
@@ -711,7 +772,7 @@ export async function runPreparedSubagent(
 			if (worktree && task.retainWorktree === false) await worktree.cleanup().catch(() => undefined);
 			const message = error instanceof Error ? error.message : String(error);
 			const failed = {
-				...makeFailureResult(agent.name, task.task, message, agent.source, task.description),
+				...makeFailureResult(agent.name, task.task, message, agent.source, task.description, agent.color),
 				sessionId,
 			};
 			records[index] = failed;
@@ -719,6 +780,8 @@ export async function runPreparedSubagent(
 			reportFinished(failed, index);
 			return failed;
 		} finally {
+			signal?.removeEventListener("abort", forwardAbort);
+			unregisterTask?.();
 			releaseSlot?.();
 		}
 	};

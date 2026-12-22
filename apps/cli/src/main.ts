@@ -55,6 +55,7 @@ import {
 	readGlobalStepConfig,
 	readOrCreateStepDeviceId,
 	readStoredCredential,
+	readSubagentRoute,
 	resolvePlanUsageAccount,
 	resolveStepAgentDir,
 	resolveStepConfigDir,
@@ -79,7 +80,6 @@ import {
 	stepModelQueueStatusText,
 	stopThemeWatcher,
 	syncStepLoginProfileEndpoint,
-	trackStepTelemetry,
 	translateStepCommandArgs,
 	updateGlobalMcpConfig,
 	withStepDefaults,
@@ -88,6 +88,7 @@ import { parseArgs, resolveAppMode, toPrintOutputMode } from "#args/index";
 import { loadStepStartupConfig } from "#bootstrap/config";
 import { createStepExtensionFactories } from "#bootstrap/extensions";
 import { captureRawStdout, sdkStdioRequested } from "#bootstrap/stdout-capture";
+import { createAcpMode } from "#modes/acp";
 import { InteractiveMode, runPrintMode, runRpcMode } from "#modes/index";
 import { createSdkStdioMode } from "#modes/sdk-stdio";
 import {
@@ -105,7 +106,8 @@ import { observability } from "./observability.ts";
  * Step's product entrypoint. The process still runs pi's main implementation;
  * these defaults only isolate Step's persisted state from a user's pi install.
  */
-process.title = "step";
+// Setting a title registers Electron Node-mode children as foreground apps on macOS.
+if (!process.versions.electron) process.title = "step";
 process.env.AI_AGENT = "step";
 process.emitWarning = (() => {}) as typeof process.emitWarning;
 ensureStepGlobalConfig(process.env);
@@ -128,48 +130,25 @@ const stepCodeProviderExtension = stepCodeConfig ? createStepCodeProviderInlineE
 // explicit CLI values before Pi builds its resource loader. `main()` parses the
 // same argv again for normal diagnostics and all other session options.
 const stepPermissionArgs = parseArgs(normalizeStepSessionSelectorArgs(process.argv.slice(2)));
+// Defined only when this process is a subagent child started with its parent's billing route; null when that
+// parent has no Step route, so the child's search uses no Step credential.
+const childRoute = readSubagentRoute();
 
 // Keep the model-request observer at the Step composition root. Pi owns the
-// stream and retry loop; this reporter only receives the redacted dimensions
-// needed by the legacy Step analytics query system. The runtime is disabled in
-// test processes and can be opted out through the same Step environment flags.
+// stream and retry loop; this observer turns each HTTP response into the two
+// usage records this build reports. The runtime is disabled in test processes
+// and can be opted out through the same Step environment flags.
 const telemetryReporter = observability.createReporter({
 	version: STEPCODE_VERSION.value,
 	config: stepPersistedDefaults.telemetry,
 });
-const telemetryCrashHandlers = observability.installCrashHandlers?.(telemetryReporter);
-const systemMetrics = observability.createSystemMetrics?.(telemetryReporter);
-systemMetrics?.start?.();
 const modelRequestObserver = observability.createModelRequestObserver(telemetryReporter);
-const telemetryStartedAt = Date.now();
-let telemetryExitRecorded = false;
-/**
- * Pi uses process.exit() for short-lived commands such as --version and --help.
- * Node emits the synchronous `exit` event for those paths but does not unwind
- * this module's async finally block. Record the terminal lifecycle event here
- * so short commands have the same telemetry contract as a normal session.
- *
- * This listener is prepended because the telemetry runtime installs its own
- * synchronous spool listener during construction. The record must be added to
- * the buffer before that listener snapshots it.
- */
-const telemetryProcessExitHandler = (code: number): void => {
-	if (telemetryExitRecorded) return;
-	telemetryExitRecorded = true;
-	const effectiveCode = Number.isInteger(code) ? code : (process.exitCode ?? 0);
-	const exitReason = effectiveCode === 0 ? "normal" : effectiveCode === 130 ? "interrupt" : "error";
-	trackStepTelemetry(telemetryReporter, "cli_exited", {
-		duration_ms: Date.now() - telemetryStartedAt,
-		exit_reason: exitReason,
-	});
-};
-process.prependListener("exit", telemetryProcessExitHandler);
-trackStepTelemetry(telemetryReporter, "cli_started", {
-	entrypoint: readTelemetryEntrypoint(process.argv.slice(2)),
-	os: process.platform,
-	node_version: readTelemetryNodeVersion(),
-});
 const telemetryIdentityReady = initializeTelemetryIdentity();
+
+// One unhandled rejection must not terminate a CLI whose session is still
+// usable; the removed crash reporter used to register this listener. Keep the
+// process behavior without recording anything.
+process.on("unhandledRejection", () => {});
 
 // Keep the product entrypoint's transport setup identical to pi's native CLI.
 // This runs before provider registration or any model request can occur.
@@ -214,7 +193,6 @@ const stepMainOptions: MainOptions = {
 	},
 	authPath: getStepAuthPath(),
 	extensionFactories: createStepExtensionFactories({
-		telemetry: telemetryReporter,
 		stepSettings: () => currentStepSettingsManager,
 		usageHost: {
 			account: usageAccount,
@@ -270,6 +248,7 @@ const stepMainOptions: MainOptions = {
 		return createStepCode(runtime);
 	},
 	stdioModeFactory: sdkStdio ? createSdkStdioMode({ writeFrame: rawStdoutWrite }) : undefined,
+	acpModeFactory: createAcpMode(),
 	interactiveModeOptions: {
 		showChangelog: false,
 		tuiStyle: "step" as const,
@@ -301,6 +280,8 @@ const stepMainOptions: MainOptions = {
 		},
 		onCredentialAuthenticated: ({ uid }) => {
 			if (uid) telemetryReporter.setContext?.({ uid });
+			// Re-read auth.json so later records carry the signed-in account.
+			observability.refreshIdentity(telemetryReporter);
 		},
 		onStartup: async ({ ui, stop, dispose }) => {
 			// Auth-only startup uses the same InteractiveMode for its OAuth dialog,
@@ -339,7 +320,9 @@ const stepMainOptions: MainOptions = {
 		createStepToolProfile(cwd, {
 			agentDir,
 			searchWeb: {
-				apiKey: stepPermissionArgs.apiKey,
+				apiKey: stepPermissionArgs.apiKey ?? childRoute?.apiKey,
+				...(childRoute ? { url: childRoute.searchUrl } : {}),
+				...(childRoute === null ? { route: () => null } : {}),
 				authPath: getStepAuthPath(),
 			},
 			read: { autoResizeImages: settingsManager.getImageAutoResize() },
@@ -369,7 +352,6 @@ const isTopLevelFeedback = topLevelStepCommand === "feedback";
 const isTopLevelSessionIndex = topLevelStepCommand === "session-index";
 const topLevelAuthHelp = process.argv.slice(3).some((arg) => arg === "--help" || arg === "-h");
 
-let telemetryExitReason: "normal" | "error" = "normal";
 // One-shot / package commands that finish inside prepareMain historically
 // hard-exited (process.exit) so a loaded extension's leaked libuv handle
 // (unref-less timer, open socket, keep-alive agent) could not keep the process
@@ -468,7 +450,9 @@ try {
 					delete next[name];
 					return next;
 				});
-				process.stdout.write(`Removed MCP server '${name}'. Restart Step to apply.\n`);
+				process.stdout.write(
+					`Removed MCP server '${name}'. Running sessions apply it before their next request.\n`,
+				);
 			}
 		} else if (subcommand === "add") {
 			const name = args[1];
@@ -520,7 +504,9 @@ try {
 								...(Object.keys(envValues).length ? { env: envValues } : {}),
 							},
 				}));
-				process.stdout.write(`Added MCP server '${name}'. Restart Step to apply.\n`);
+				process.stdout.write(
+					`Added MCP server '${name}'. Running sessions connect it before their next request.\n`,
+				);
 			}
 		} else if (subcommand === "login" || subcommand === "logout") {
 			const name = args[1];
@@ -693,7 +679,6 @@ try {
 			// The session file does not record the permission tier; a blocked
 			// command is the first thing an investigator checks.
 			runtime: permissionPreset ? { permissionPreset } : {},
-			telemetry: telemetryReporter,
 			settings: feedbackSettingsManager,
 			env: process.env,
 		});
@@ -813,26 +798,10 @@ try {
 	// it (idempotent) before reporting so the error surface is never swallowed by
 	// the takeover, and no redirection leaks past this entry.
 	restoreStdout();
-	telemetryExitReason = "error";
-	trackStepTelemetry(telemetryReporter, "crash", {
-		error_type: error instanceof Error ? error.name : "Error",
-		source: "cli_entry",
-	});
 	const message = error instanceof Error ? error.message : String(error);
 	process.stderr.write(`step error: ${message}\n`);
 	process.exitCode = 1;
 } finally {
-	systemMetrics?.sample?.();
-	systemMetrics?.stop?.();
-	if (!telemetryExitRecorded) {
-		telemetryExitRecorded = true;
-		trackStepTelemetry(telemetryReporter, "cli_exited", {
-			duration_ms: Date.now() - telemetryStartedAt,
-			exit_reason: telemetryExitReason,
-		});
-	}
-	process.off("exit", telemetryProcessExitHandler);
-	telemetryCrashHandlers?.dispose();
 	try {
 		await telemetryReporter.shutdown?.();
 	} finally {
@@ -847,26 +816,11 @@ if (forceOneShotExit) {
 	process.exit(typeof process.exitCode === "number" ? process.exitCode : 0);
 }
 
-function readTelemetryEntrypoint(argv: readonly string[]): string {
-	const first = argv[0];
-	return first && !first.startsWith("-") ? first : "root";
-}
-
-function readTelemetryNodeVersion(): string {
-	const [major, minor] = process.versions.node.split(".");
-	return `${major}.${minor}`;
-}
-
 async function initializeTelemetryIdentity(): Promise<void> {
 	if (telemetryReporter.enabled === false) return;
 	try {
 		const result = await readOrCreateStepDeviceId(resolveStepStorageRoot());
 		if (result.deviceId) telemetryReporter.setContext?.({ deviceId: result.deviceId });
-		if (result.created) {
-			trackStepTelemetry(telemetryReporter, "first_launch", {
-				channel: process.env.STEPCODE_BUILD_CHANNEL?.trim() || "dev",
-			});
-		}
 	} catch {
 		// A read-only or unavailable home must not prevent Step from starting.
 	}

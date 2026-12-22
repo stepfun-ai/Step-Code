@@ -97,7 +97,6 @@ describe("AgentSession CLM context integration", () => {
 				compaction: {
 					contextProjection: "clm-v1",
 					reserveTokens: 8192,
-					keepRecentTokens: 20000,
 					autoClm: { enabled: false },
 				},
 			},
@@ -360,7 +359,7 @@ describe("AgentSession CLM context integration", () => {
 			},
 		};
 		harness = await createHarness({
-			settings: { compaction: { contextProjection: "clm-v1", keepRecentTokens: 400 } },
+			settings: { compaction: { contextProjection: "clm-v1" } },
 			tools: [tool],
 		});
 		harnesses.push(harness);
@@ -378,16 +377,19 @@ describe("AgentSession CLM context integration", () => {
 		]);
 		await harness.session.prompt("organize");
 		expect(harness.session.getLiveContextStatus()!.revision).toBe(1);
-		let sawNote = false;
+		let summaryInput = "";
 		harness.setResponses([
 			(context) => {
-				sawNote ||= JSON.stringify(context.messages).includes("UNIQUE_PLAN_NOTE");
+				summaryInput ||= JSON.stringify(context.messages);
 				return fauxAssistantMessage("Handoff summary including UNIQUE_PLAN_NOTE");
 			},
-			fauxAssistantMessage("Turn prefix summary"),
 		]);
 		await harness.session.compact();
-		expect(sawNote).toBe(true);
+		// The summary is generated from the mirror's text, not from the canonical messages, or every
+		// accepted edit would be discarded at the next compaction.
+		expect(summaryInput).toContain("UNIQUE_PLAN_NOTE");
+		expect(summaryInput).toContain("edited retained detail");
+		expect(summaryInput).not.toContain("original retained detail");
 		let next: Context | undefined;
 		harness.setResponses([
 			(context) => {
@@ -396,7 +398,8 @@ describe("AgentSession CLM context integration", () => {
 			},
 		]);
 		await harness.session.prompt("continue after compact");
-		expect(JSON.stringify(next!.messages)).toContain("edited retained detail");
+		// Nothing is retained after a compaction, so the replaced text stays gone and the handoff is
+		// the only carrier of what the mirror recorded.
 		expect(JSON.stringify(next!.messages)).not.toContain("original retained detail");
 		expect(JSON.stringify(next!.messages)).toContain("UNIQUE_PLAN_NOTE");
 	});
@@ -494,7 +497,7 @@ describe("AgentSession CLM context integration", () => {
 
 	it("keeps the existing raw-history threshold policy in lightweight mode", async () => {
 		const h = await createHarness({
-			settings: { compaction: { contextProjection: "lightweight-v1", keepRecentTokens: 100, reserveTokens: 4096 } },
+			settings: { compaction: { contextProjection: "lightweight-v1", reserveTokens: 4096 } },
 			models: [{ id: "lightweight-threshold", contextWindow: 32000, maxTokens: 4096 }],
 		});
 		harnesses.push(h);

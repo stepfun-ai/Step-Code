@@ -51,12 +51,11 @@ automatic violet light/dark switching. Non-interactive
 `step --export` uses the same precedence as startup: explicit `--use-theme`,
 saved settings, then the Step product default.
 Every Step request names the product it came from in `x-step-client`:
-`stepcode-cli` (this build's default, `STEP_CLIENT`), or whatever a host sets —
-`stepcode-desktop` for the desktop app, `stepcode-web` for its web server.
+`stepcode-cli` (this build's default, `STEP_CLIENT`), or whatever an embedding host sets.
 It also sends that product's release version in `x-step-client-version`: the
 version embedded by the release build, or `STEPCODE_VERSION_OVERRIDE` when set.
 Source runs report the fallback development version. The server reads the two
-headers together, so each product's minimum version is configured separately.
+headers together, so each client's minimum version is configured separately.
 
 Every model request appends the same pair to the provider `User-Agent`:
 
@@ -65,8 +64,8 @@ stepcode (darwin 25.1.0; arm64) stepcode-cli/1.4.2
 ```
 
 The first token stays the runtime identity; `stepcode-cli/1.4.2` is the client
-product and release, so a provider-side log can tell a stale desktop build from
-a current CLI without reading Step's own headers. The model collection sets the
+product and release, so provider logs can attribute traffic to a specific
+client release without reading Step's own headers. The model collection sets the
 identity once at construction, so every request path — session turns,
 compaction, and other `completeSimple()` callers — reports it.
 
@@ -104,6 +103,10 @@ that override them:
 | `step_plan_oversea` | browser | `https://api.stepfun.ai/step_plan` | `https://platform.stepfun.ai` | `STEPCODE_STEP_PLAN_API_OVERSEA_URL`, `STEPCODE_DEVCENTER_AUTH_OVERSEA_URL` |
 | `platform_cn` | API key | `https://api.stepfun.com/v1` | `https://platform.stepfun.com/interface-key` | `STEPCODE_PLATFORM_API_URL`, `STEPCODE_PLATFORM_AUTH_URL` |
 | `platform_oversea` | API key | `https://api.stepfun.ai/v1` | `https://platform.stepfun.ai/interface-key` | `STEPCODE_PLATFORM_API_OVERSEA_URL`, `STEPCODE_DEVCENTER_AUTH_OVERSEA_URL` |
+
+Profile resolution reads the configured URL directly, without selecting an
+environment. Profile titles and API key links use the resolved developer-center
+base URL.
 
 The chosen profile is stored in `auth.json` next to the credential, and it is
 the single source of the region afterwards: login writes the profile base URL to
@@ -198,8 +201,102 @@ of the native `settings.json` schema while leaving default startup unchanged.
 Top-level `step feedback` and interactive `/feedback` use a Step-owned gate,
 configured by `feedbackEnabled` in the Step config and the legacy feedback
 opt-out environment variables. This gate is independent of Step telemetry:
-disabling analytics does not disable user feedback, while the optional
-`feedback_submitted` analytics event still follows the telemetry gate.
+disabling analytics does not disable user feedback. Submitting feedback produces
+no telemetry event.
+
+### Built-in plugins
+
+The built-in plugins are declared in [`plugins/`](../../../plugins) and embedded
+in the binary as `BUILTIN_MARKETPLACE_FILES` (`src/step/plugins.ts`); a test
+keeps the two copies byte-identical. The first start pre-installs StepPage
+(`PREINSTALLED_BUILTIN_PLUGINS`) into `~/.stepcode/plugins/steppage` and records
+it in `.stepcode-preinstalled`, so an uninstall is never undone. StepPage
+declares its MCP server and the `steppage-site` skill: build static files in the
+workspace and publish them with `page_deploy` (new site, update by site ID from
+the local folder the request names or else the live content, or preview only),
+so a prompt asking to put a page online matches the skill in the model's skill
+list, and `/skill:steppage-site` runs it explicitly.
+
+Each time Step prepares MCP servers — every session's MCP startup, host warm-up,
+and `step mcp prepare` after an install or update — `ensureBuiltinPluginsInstalled`
+(concurrent callers share one pass) also brings each installed built-in plugin to
+this build's files. The plugin
+directory carries `.stepcode-builtin.json` with a fingerprint of the files
+written and their list; a matching fingerprint writes nothing. Files are
+replaced through a temporary sibling, and a file the previous build listed but
+this one no longer ships is removed. A directory without that marker is
+refreshed only when it is exactly what an older build pre-installed (only
+`step.plugin.json`, with the same id, MCP servers and provisioning), so a
+user's own plugin under the same name is left alone. A missing directory is
+never recreated, and a failed refresh leaves the files as they were and reports
+a warning.
+
+### Usage telemetry
+
+Step reports two events through the Step telemetry runtime
+(`src/step/telemetry-runtime.ts`), and nothing else. The observability provider
+in `src/step/usage-telemetry.ts` drops every other `track()` call; embedding
+hosts reuse that provider.
+
+| Event | When | Main fields |
+| --- | --- | --- |
+| `device_daily_active` | A model HTTP response (error statuses included, with or without `x-trace-id`) to a request made through the session's stream function, at most once per process, UTC+8 day, and user type. Selecting a model without sending a request does not count, nor does a request that never gets a response, a `/btw` side question (it calls the model registry directly), or an extension provider that never invokes `onResponse` / `onErrorResponse` | `user_type` (`internal` / `external` / `third_party`), `provider_kind`, `provider`, `model`, `local_day`, `client`, `opened_at` |
+| `session_trace_recorded` | Every model HTTP response carrying an `x-trace-id` header, including error responses and attempts the provider retries | `session_id`, `trace_id`, `user_type`, `provider_kind`, `provider`, `model`, `status_code`, `attempt` (response count within one provider call; session-level auto-retries each start at 1), `local_day`, `client` |
+
+`provider_kind` is `internal` for a configured internal gateway, the Step login
+profile id (`step_plan`, `step_plan_oversea`, `platform_cn`, `platform_oversea`)
+for a Step endpoint matching a login profile, or the configured provider id
+otherwise (including a Step host on a path no profile uses); endpoint
+addresses are never sent. A device that uses several kinds of endpoint in one
+day reports one `device_daily_active` record per user type, so a daily-active
+count de-duplicates by device id. Each record carries the `provider` and
+`model` of the first counted response of that day and type; later responses of
+the same type do not update it.
+Envelopes carry the device id, the `auth.json` Step `uid` when present (not when
+the process runs on `--api-key` or `STEP_API_KEY`, which is a different
+credential), and the session id for trace records. `opened_at` is the process start time, so a launch
+whose first request comes later still reports the time the app was opened; the field is
+omitted when the process started on an earlier UTC+8 day, and the collector then
+uses the record time. Prompts, responses, tool arguments, and API keys
+are never reported.
+
+Reporting is off unless a collector is configured (there is no built-in
+default), and then nothing is sent or spooled. The configuration is one YAML document, identical for test and release
+builds:
+
+```yaml
+enabled: true
+endpoint: https://collector.example.com/api/v1/events
+internalProviderHosts:
+  - gateway.example.com
+```
+
+The file is `config/usage-telemetry.yaml`. The public tree ships it with every
+key commented out, so a build from it reports nothing. Build steps read it (or
+the file named by `STEPCODE_USAGE_TELEMETRY_CONFIG` to override it for one
+build) and embed the result: `scripts/build-binaries.sh` for CLI binaries and
+`scripts/build-coding-agent-bundle.mjs` for the coding-agent bundle. A malformed
+known field fails the build instead of shipping a release that sends nothing;
+unknown keys are passed through so a newer file needs no loader change.
+
+Precedence, highest first:
+
+| Source | Applies to |
+| --- | --- |
+| `STEPCODE_TELEMETRY_ENDPOINT`, `STEPCODE_INTERNAL_PROVIDER_HOSTS` | Explicit operator override, any build |
+| `STEPCODE_USAGE_TELEMETRY` (JSON) or `STEPCODE_USAGE_TELEMETRY_CONFIG` (YAML or JSON file) | Running an installed build without rebuilding |
+| `config.toml` `[telemetry] endpoint` | Release builds only; wins over the embedded config |
+| The embedded config from the YAML above | Every channel, so local, test, and release report to the same collector |
+| `STEPCODE_BUILD_INTERNAL_PROVIDER_HOSTS` | Legacy single-value build variable, still honored |
+
+A source run has no embedded build config, so it must load the YAML explicitly:
+
+```bash
+STEPCODE_USAGE_TELEMETRY="$(node scripts/load-usage-telemetry-config.mjs)" pnpm step ...
+```
+
+Opting out: `enabled: false` in the config, `STEPCODE_DISABLE_TELEMETRY`, or
+`config.toml` `[telemetry] enabled = false`.
 
 The Step entrypoint mirrors stderr to
 `<storage-root>/logs/dev-YYYY-MM-DD.log` without changing the original stderr
@@ -241,7 +338,7 @@ turn (`src/step/model-queue.ts`, installed through the generic
 
 **Switch.** There is no client switch. The client always speaks the protocol
 on Step's API hosts, and whether a request waits is the server's decision alone,
-for every host alike (the CLI, the desktop app, the web app and subagent
+for every host alike (the CLI, embedded SDK hosts, and subagent
 children). The server tells StepCode clients apart by `x-step-client` and
 `x-step-client-version`.
 
@@ -250,7 +347,7 @@ mode (interactive, `-p`, `--mode json`, `--mode rpc`, and the subagent children
 that run those modes). `createStepAgentSession()` and
 `createStepAgentSessionServices()` install it by default for embedded hosts.
 
-**Which requests.** Every model request sent to one of Step's two API hosts
+**Which requests.** Every model request sent to one of Step's API hosts
 (conversation turns, compaction and branch summaries, subagent children, and
 `/btw` side questions),
 whatever the provider (the official `step` provider or a user's own provider
@@ -266,7 +363,10 @@ Both control requests name the place by the `X-StepCode-Queue-ID` header (no
 query parameter, no body) and carry the model request's own headers minus those
 describing its body, so its credentials authorize them.
 
-The endpoints are fixed, not configurable. A request to any other host (for
+The queue is served from the resolved business environment's Step API hosts:
+production uses the two in the table above, and a build pointed at another
+environment waits in line on that environment's hosts. The hosts are never taken
+from a provider's configured base URL, so a request to any other host (for
 example an endpoint override through `STEP_BASE_URL`) is sent as it is, with no
 header and no queue.
 
@@ -309,7 +409,7 @@ header and no queue.
   saw, so a host without the queue never gets a cancel. The stopped call awaits
   the cancel for at most 1s, and a queued call is a registered request teardown
   until it settles, so disposing the session (every exit path: `-p`/json
-  signals, rpc shutdown, the TUI, a desktop session closing) waits for it before
+  signals, rpc shutdown, the TUI, or SDK session disposal) waits for it before
   the process exits. A request to a control endpoint is never wrapped or
   queued, and keeps the queue id it names.
 - Any other response, including an ordinary 429, goes back to the existing retry
@@ -342,9 +442,21 @@ Set `timeout_ms` explicitly to choose a foreground timeout between 1,000 and
 600,000 milliseconds. An explicit value takes precedence over an embedded
 host's existing `commandTimeoutMs` context override, which takes precedence
 over the 120-second default. For a server, watcher, or longer job, use
-`run_in_background: true`, inspect the returned log path, and stop the process
-with the returned command when it is no longer needed. Background execution
-keeps its session-bound lifecycle and ignores the foreground timeout fields.
+`run_in_background: true`, which returns a pid and a log path, and stop the
+process with the returned command when it is no longer needed. Background
+execution keeps its session-bound lifecycle and ignores the foreground timeout
+fields.
+
+When a background command exits, the session receives one
+`background-command-completion` message carrying that command's label, exit
+status (or terminating signal), working directory, log path, and the trailing
+lines of its log, and it says the notice is the command's result. The message
+opens a turn while the session is idle, up to three consecutive
+completion-driven turns; past that it arrives as context, and a message the user
+wrote restores the allowance. This is why the tool returns "you are notified
+when it exits" instead of asking for a log poll: `bash_list` reports running
+commands, not progress, and re-reading the log to wait for completion duplicates
+a fact the session now delivers.
 The separate native `bash` tool retains its optional timeout contract.
 
 On Linux, timeout and abort cleanup snapshots the command's current descendants
@@ -423,10 +535,127 @@ editor refocus/disposal callback is cancelled before mounting. This prevents
 an orphaned promise, overlay, or timeout. Ordinary dismissal still allows the
 refocused editor to open the next dialog.
 
+### One call, several files (`apply_patch`)
+
+`apply_patch` changes several files, or several separate places in one file, with
+one call. Its input is the Codex / DeepSeek Harness patch envelope:
+`*** Begin Patch`, then `*** Add File:`, `*** Update File:` (optionally followed
+by `*** Move to:`), `*** Delete File:` sections, then `*** End Patch`. A hunk is
+` ` unchanged, `-` removed and `+` added lines, optionally anchored by an `@@`
+line naming the enclosing function or class; `*** End of File` pins a hunk to
+the last lines of the file. Step's provider speaks chat completions, so the
+patch travels as one JSON string parameter rather than a grammar-constrained
+freeform tool as in Codex.
+
+The whole patch is checked before the first write: every hunk must match, every
+added file must not exist, every updated or deleted file must exist, and no two
+sections may name one file. A patch that fails any check writes nothing. Files
+are read inside `withFileMutationQueues`, which holds the mutation slot of every
+named path for the whole change, so what was checked is what is written.
+
+Matching rules and what they preserve:
+
+- A hunk's unchanged and removed lines match exactly first, then ignoring
+  trailing whitespace, then ignoring indentation. Unchanged lines are written
+  back with the file's own bytes, so a lenient match never rewrites a line the
+  patch calls unchanged.
+- A hunk that matches more than one place is refused rather than resolved to the
+  first: it is a change the model could not aim.
+- Hunks are placed in order against the text as it was; a hunk that only matches
+  before the previous one is refused.
+- Untouched lines keep their own line terminator, so a file with mixed endings
+  stays that way. Added lines take the file's detected ending, and a file that
+  ended with a newline still does.
+
+Once writing starts it is not rolled back. A failure in the middle returns an
+error that names the files already written and the one it could not write, so
+the model can inspect and repair rather than assume. The result records one
+entry per operation in `details.operations` (`kind`, `path`, `destination`,
+`status`, and `change` in the same format `write_file` records), so a host can
+present and revert a patch file by file.
+
+A move is two file changes, and its records say so: the source's `change` ends
+at the empty file (it is gone from that path) and the destination's
+`destinationChange` starts from it (`created: true`). Undoing the call therefore
+restores the old text at the source and deletes the destination. A move whose
+patch leaves the text unchanged is still written (status `written`, not
+`unchanged`): the file changed location, and `unchanged` would report a move
+that did not happen.
+
+### Change records (`write_file`, `edit_file`)
+
+`edit_file` returns the same `details.patch` as `edit`. `write_file` returns the
+same change record as `write` (`writeChangeDetails`, see the
+[SDK guide](sdk.md)): a unified `patch` from the replaced text to the written
+text, `created` for a new file, `previous` with the overwritten file's line
+ending and BOM, or `untracked` (`too_large`, `binary`) instead of a patch,
+alongside its own `changed`, `bytesWritten` and `charsWritten`. A no-op write
+(`changed: false`) records no patch. Hosts use these records for change
+summaries, undo and per-turn file versions; sessions recorded before this
+`write_file` record carry no patch, and such writes stay untracked.
+
+### Stale-read protection (`read_file`, `write_file`, `edit_file`)
+
+Each tool profile keeps, per session (`sessionManager.getSessionId()`), the
+SHA-256 of every local file the session last read with `read_file` (the whole
+file, even for a line range) or wrote with `write_file` / `edit_file`, keyed by
+real path. `write_file` refuses to replace a file whose current bytes differ
+from that record ("changed since this session last read it ... Re-read it with
+read_file before writing."), so a full-content write built from an old read
+cannot discard another session's or an editor's change. A file the session
+never read or wrote is written as before; a deleted file may be recreated.
+`edit_file` never refuses on the ledger alone (its matcher fails on its own
+when the text moved), but advances the record only from the version the session
+knew, so a later stale `write_file` is still refused; when an edit lands over an
+unseen disk change, its success message reminds the model to re-read before
+context-dependent edits, and when an edit misses, the error reports whether the
+file was never read or changed on disk since the last read alongside bounded
+closest-line diagnostics. Content written by a `run_command` of the same session
+also counts as a change. Remote `read` operations and images are not recorded.
+
+### Controlled `edit_file` matching and miss diagnostics
+
+`edit_file` (`src/step/edit-match.ts`) normalizes common cross-harness argument
+aliases (`file_path`, `old_string`/`old_str`/`oldText`,
+`new_string`/`new_str`/`newText`, `replaceAll`) before validation without
+dropping unknown keys, strips a leading UTF-8 BOM before matching (preserving it
+on write), matches on an LF view while mapping offsets back to raw bytes so CRLF
+and mixed line endings in untouched regions stay intact (explicit `\r`-only
+edits still match raw bytes directly), and falls back strictly in order only
+when earlier tiers find zero matches: exact match, typographic quote/dash/space
+normalization (adapting straight replacement quotes to curly quotes when the
+matched region uses curly quotes exclusively), `\uXXXX` vs literal Unicode
+escape swapping, and line-level trailing-whitespace trimming (indentation stays
+strict). Its TUI preview uses the same matcher (`computeStepEditPreview`,
+including `replace_all`) and clears pre-execution previews on pre-write errors
+so only the settled error renders. Zero-match errors preserve the leading `No
+matches for search string in <path>.` line and add bounded recovery clues:
+ledger state (unread/stale), accidental `read_file` line-number prefixes,
+replacement text already present, indentation/tab-vs-space differences, or up to
+12 closest numbered lines. Missing local paths (`ENOENT`) suggest a same-stem
+sibling file or missing working-directory segment when one exists.
+
+The check and the write run inside `withFileMutationQueue`, which serializes
+mutations of one real path within the process only. A write from another
+StepCode process (a second Host, a CLI) is caught by the same hash check when it
+landed before this check; one landing between this check and this write is not
+detected. The record is held in memory, so a session reopened in a new process
+has none until it reads or writes the file again.
+
+All local writes of `write`, `edit`, `write_file`, `edit_file`, and
+turn revert go through `writeFileAtomic`: a temporary file in the same
+directory, flushed and renamed over the target (the real file behind a
+symlink, with its permission bits). A failure such as ENOSPC leaves the
+original intact. Hard-linked files, non-regular files, directories that refuse
+new files (EACCES/EPERM) and a Windows rename refused with EPERM/EBUSY are
+written in place instead.
+
 ### Fused commands (`then_run`)
 
 `edit_file` and `write_file` accept an optional `then_run` shell command. After
-an edit succeeds (including a no-op), the command uses the same execution path
+the change lands — for `write_file` including a write that leaves the file
+identical, and for `edit_file` only a real change, because an edit whose search
+and replacement are the same text is refused — the command uses the same execution path
 as `run_command` without `cwd`: the initial working directory, the host's
 configured timeout or the default 120 seconds, and the same output cap and
 full-output retention. Use a separate `run_command` when a check needs custom
@@ -483,13 +712,17 @@ for path rules and retention responsibilities.
   permission policy, and the model is instructed to keep commands read-only
   while planning.
 - The default system prompt carries no planning method. When the mode changes,
-  the next turn appends one hidden `step-plan-mode` message: a
+  one hidden `step-plan-mode` message is recorded in the session: a
   `<collaboration_mode>` block with the plan method and the plan path on entry,
-  and a short Default block after a plan cycle ends. An unchanged mode is never
-  repeated, so the system prompt, tool block, and earlier history stay
-  byte-identical. If compaction summarizes the block away, or the mode changes
-  mid-run, the `context` hook adds it to that request only, without writing
-  history. See [plan approval](../../../docs/plan-approval.md#mode-announcements).
+  and a short Default block after a plan cycle ends. It is written when the mode
+  changes — immediately between turns, when the running turn ends otherwise — so a
+  reopened session replays the block where the first process showed it instead of
+  repeating it at the new tail. A request keeps a recorded block exactly where the
+  session put it; the `context` hook only adds one the request cannot carry yet (a
+  block that arrived after the request was built, or one compaction summarized
+  away), without writing history. An unchanged mode is never repeated, so the
+  system prompt, tool block, and earlier history stay byte-identical. See
+  [plan approval](../../../docs/plan-approval.md#mode-announcements).
 - `exit_plan_mode` submits the written proposal for review, requiring a readable,
   nonempty regular plan file. In the TUI, the user can approve execution or
   provide refinement notes; dismissal keeps planning active and ends the turn.
@@ -507,10 +740,13 @@ for path rules and retention responsibilities.
   descriptions, active labels, owners, metadata, and dependencies. Invalid dependency IDs,
   self-links, and dependency cycles reject the update before changing state.
   Status changes remain explicit; dependencies do not schedule or complete work.
-- `task_list` reports only unfinished blockers that still exist; `task_get`
-  returns the full stored dependency lists. `/todos` shows every task with its
-  status, owner, and open blockers and belongs to the task extension, not the
-  planning extension.
+- `task_list` reports each task's description (bounded to 400 characters,
+  marked with an ellipsis when cut) alongside status, owner, and the unfinished
+  blockers that still exist, so one call is enough to choose or resume work;
+  `task_get` is for metadata, both dependency directions, and a description the
+  list truncated, not for re-reading a task the list already described. `/todos`
+  shows every task with its status, owner, and open blockers and belongs to the
+  task extension, not the planning extension.
 - For a different user request, the first `task_create` supplies `newPlan`, a
   nonempty plan title. This archives the current checklist, including unfinished
   tasks, and starts an independent active plan. Subsequent creates omit

@@ -225,6 +225,36 @@ export function syncStepLoginProfileEndpoint(
 	env.STEP_LOGIN_PROFILE_AUTH_URL = profile.authBaseUrl;
 }
 
+/** The cloud sign-in used by `step login`. */
+async function requestStepBrowserCredential(
+	profile: StepLoginProfile,
+	options: {
+		readonly signal: AbortSignal;
+		readonly env?: Record<string, string | undefined>;
+		readonly onAuthUrl: (url: string) => void;
+	},
+): Promise<Awaited<ReturnType<typeof loginStepOAuth>>> {
+	// The full OAuth credential, not a narrowed view: the interactive flow reads
+	// the account session (`login`, `loginError`) the backend returned with it.
+	return loginStepOAuth(
+		{
+			signal: options.signal,
+			onAuth: ({ url }) => options.onAuthUrl(url),
+			onDeviceCode: () => {},
+			// Cloud login never prompts for a callback URL or opens a local port.
+			onPrompt: async () => "",
+			onSelect: async () => undefined,
+		},
+		{
+			apiBaseUrl: profile.baseUrl,
+			authBaseUrl: profile.authBaseUrl,
+			env: options.env ?? process.env,
+			loginProfile: profile.id,
+			client: defaultStepCliClientInfo(resolveStepCodeVersion(options.env).value),
+		},
+	);
+}
+
 export async function runStepLogin(options: RunStepLoginOptions = {}): Promise<StepLoginOutcome> {
 	const authPath = options.authPath ?? "auth.json";
 	const profiles = resolveStepLoginProfiles(options.env);
@@ -335,28 +365,16 @@ export async function runStepLogin(options: RunStepLoginOptions = {}): Promise<S
 		const controller = new AbortController();
 		browserAbort = controller;
 		try {
-			const credential = await loginStepOAuth(
-				{
-					signal: controller.signal,
-					onAuth: ({ url }) => {
-						// Show the URL before launching anything: if the launcher hangs or
-						// the host has no browser, the user still has something to copy.
-						dispatch({ type: "browserOpened", authUrl: url });
-						if (!options.noBrowser) openBrowser(url);
-					},
-					onDeviceCode: () => {},
-					// Cloud login never prompts for a callback URL or opens a local port.
-					onPrompt: async () => "",
-					onSelect: async () => undefined,
+			const credential = await requestStepBrowserCredential(profile, {
+				signal: controller.signal,
+				env: options.env,
+				onAuthUrl: (url) => {
+					// Show the URL before launching anything: if the launcher hangs or
+					// the host has no browser, the user still has something to copy.
+					dispatch({ type: "browserOpened", authUrl: url });
+					if (!options.noBrowser) openBrowser(url);
 				},
-				{
-					apiBaseUrl: profile.baseUrl,
-					authBaseUrl: profile.authBaseUrl,
-					env: options.env ?? process.env,
-					loginProfile: choice,
-					client: defaultStepCliClientInfo(resolveStepCodeVersion(options.env).value),
-				},
-			);
+			});
 			dispatch({
 				type: "credential",
 				apiKey: credential.access,

@@ -20,6 +20,7 @@ import { dirname, join, resolve } from "node:path";
 import type { StepCliLoginState } from "@step-harness/providers/step-provider";
 import { refreshStepLoginState, StepLoginRefreshError } from "@step-harness/providers/step-provider";
 import { acquireSettingsLockSync } from "../core/settings-manager.ts";
+import { resolveStepBusinessUrl } from "./business-environments.ts";
 import { resolveStepConfigRoot } from "./environment.ts";
 import { resolveStepLoginProfiles, type StepLoginProfileId } from "./onboarding.ts";
 
@@ -57,6 +58,13 @@ export interface StepLoginState {
 	readonly refreshExpiresAt?: number;
 }
 
+/** What an unredeemable session leaves behind; holds no credential. */
+interface StepLoginExpiredMarker {
+	readonly version: number;
+	/** Unix seconds when the session was retired. */
+	readonly expiredAt: number;
+}
+
 /** Where the session lives. Overridable so hosts can isolate their resources. */
 export function getStepLoginStatePath(env: Record<string, string | undefined> = process.env): string {
 	const explicit = env.STEPCODE_LOGIN_STATE_PATH?.trim();
@@ -87,7 +95,35 @@ export function readStepLoginState(env: Record<string, string | undefined> = pro
 	return parseStepLoginState(parsed);
 }
 
-function parseStepLoginState(value: unknown): StepLoginState | undefined {
+/**
+ * Whether the stored session was retired because it could no longer be renewed.
+ *
+ * When `getStepLoginToken` drops an unredeemable session it leaves
+ * `{ version, expiredAt }` in its place instead of deleting the file. That shape
+ * has no tokens, so `readStepLoginState` reads it as "no session", but status
+ * reports can still say `expired` rather than `missing`: the user signed in and
+ * has to sign in again, which is a different message from never having signed
+ * in. A new sign-in overwrites the file and a sign-out removes it.
+ */
+export function readStepLoginExpiredAt(env: Record<string, string | undefined> = process.env): number | undefined {
+	const path = getStepLoginStatePath(env);
+	if (!existsSync(path)) return undefined;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
+	} catch {
+		return undefined;
+	}
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+	if (parseStepLoginState(parsed)) return undefined;
+	return readTimestamp((parsed as Record<string, unknown>).expiredAt);
+}
+
+/**
+ * Read the stored shape, strictly: a document from another machine is validated by its owner rather than by a copy of
+ * it. A session written by a newer release is not read as an older one.
+ */
+export function parseStepLoginState(value: unknown): StepLoginState | undefined {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
 	const record = value as Record<string, unknown>;
 	// A newer shape must not be read as an older one: the required fields below
@@ -185,7 +221,10 @@ export async function saveStepLoginState(
 }
 
 /** Write without locking; callers must already hold the lock. */
-async function writeLoginStateFile(state: StepLoginState, env: Record<string, string | undefined>): Promise<void> {
+async function writeLoginStateFile(
+	state: StepLoginState | StepLoginExpiredMarker,
+	env: Record<string, string | undefined>,
+): Promise<void> {
 	const path = getStepLoginStatePath(env);
 	await mkdir(dirname(path), { recursive: true });
 	// A fixed name would let two concurrent writers in one process share a
@@ -252,7 +291,11 @@ async function discardQuietly(env: Record<string, string | undefined>, expectedR
 }
 
 /**
- * Delete the session, but only while it is still the one that was examined.
+ * Retire the session, but only while it is still the one that was examined.
+ *
+ * The tokens are replaced by an `expiredAt` marker (see
+ * `readStepLoginExpiredAt`) rather than the file being deleted, so a status
+ * check afterwards reports `expired` instead of `missing`.
  *
  * A sign-in with another account, or a sign-out, can land while a refresh is in
  * flight. Deleting unconditionally would then remove a session the user just
@@ -276,7 +319,7 @@ async function discardLoginState(
 	try {
 		const latest = readStepLoginState(env);
 		if (!latest || latest.refreshToken !== expectedRefreshToken) return false;
-		await rm(path, { force: true });
+		await writeLoginStateFile({ version: LOGIN_STATE_VERSION, expiredAt: Math.floor(Date.now() / 1000) }, env);
 		return true;
 	} finally {
 		release();
@@ -287,6 +330,8 @@ export type StepLoginTokenOutcome =
 	| {
 			readonly status: "ready";
 			readonly accessToken: string;
+			/** Long-lived; account calls rebuild the `Oasis-Token` value from both halves. Never log or forward it. */
+			readonly refreshToken: string;
 			readonly deviceId: string;
 			readonly appId: string;
 			readonly profile: StepLoginProfileId;
@@ -301,10 +346,25 @@ export interface StepLoginTokenOptions {
 	readonly env?: Record<string, string | undefined>;
 	readonly signal?: AbortSignal;
 	readonly fetch?: typeof fetch;
+	/**
+	 * Refresh even when the stored access token has time left: the server has
+	 * just refused it. The refused token is never handed back.
+	 */
+	readonly forceRefresh?: boolean;
+}
+
+const EXPIRED_REASON = "the account session has expired";
+
+/** No usable session on disk: `expired` when one was retired, else `missing`. */
+function noSession(env: Record<string, string | undefined>): StepLoginTokenOutcome {
+	return readStepLoginExpiredAt(env) === undefined
+		? { status: "missing" }
+		: { status: "expired", reason: EXPIRED_REASON };
 }
 
 /**
- * Return a usable access token, refreshing it first when it is close to expiry.
+ * Return a usable access token, refreshing it first when it is close to expiry
+ * (or always, with `forceRefresh`).
  *
  * This is the entry point for anything that needs an identity: the web and
  * desktop hosts, and account lookups. Callers get an explicit outcome instead
@@ -314,16 +374,19 @@ export interface StepLoginTokenOptions {
 export async function getStepLoginToken(options: StepLoginTokenOptions = {}): Promise<StepLoginTokenOutcome> {
 	const env = options.env ?? process.env;
 	const current = readStepLoginState(env);
-	if (!current) return { status: "missing" };
+	if (!current) return noSession(env);
 	// A refresh token past its own expiry cannot be renewed at all, so there is
 	// nothing to wait for: drop it now rather than let every caller rediscover it.
 	if (isRefreshTokenExpired(current, Date.now())) {
 		// Whether the file could actually be removed, the session is finished: the
 		// caller gets an explicit outcome instead of an exception.
 		await discardQuietly(env, current.refreshToken);
-		return { status: "expired", reason: "the account session has expired" };
+		return { status: "expired", reason: EXPIRED_REASON };
 	}
-	if (!needsRefresh(current, Date.now())) return ready(current);
+	const forced = options.forceRefresh === true;
+	if (!forced && !needsRefresh(current, Date.now())) return ready(current);
+	// After a refused token only a different one is worth handing back.
+	const renewedElsewhere = (latest: StepLoginState): boolean => latest.accessToken !== current.accessToken;
 
 	try {
 		const result = await refreshAndCommit(env, options);
@@ -332,9 +395,13 @@ export async function getStepLoginToken(options: StepLoginTokenOptions = {}): Pr
 			return { status: "expired", reason: "the account session is no longer signed in" };
 		}
 		const latest = result.state ?? readStepLoginState(env);
-		if (!latest) return { status: "missing" };
-		if (isRefreshTokenExpired(latest, Date.now()))
-			return { status: "expired", reason: "the account session has expired" };
+		if (!latest) return noSession(env);
+		if (isRefreshTokenExpired(latest, Date.now())) return { status: "expired", reason: EXPIRED_REASON };
+		if (forced) {
+			return renewedElsewhere(latest)
+				? ready(latest)
+				: { status: "unavailable", reason: "another process is refreshing the session" };
+		}
 		if (!needsRefresh(latest, Date.now())) return ready(latest);
 		// Another process is mid-refresh. The stored token may still be valid
 		// inside the refresh margin, and handing it back beats reporting no
@@ -346,13 +413,31 @@ export async function getStepLoginToken(options: StepLoginTokenOptions = {}): Pr
 		// valid for a while inside the refresh margin, and handing that back is
 		// strictly better than reporting no identity at all.
 		const latest = readStepLoginState(env);
+		if (forced) {
+			return latest && renewedElsewhere(latest) ? ready(latest) : { status: "unavailable", reason: describe(error) };
+		}
 		if (latest && latest.accessExpiresAt > Math.floor(Date.now() / 1000)) return ready(latest);
 		return { status: "unavailable", reason: describe(error) };
 	}
 }
 
+export type StepLoginReadyToken = Extract<StepLoginTokenOutcome, { readonly status: "ready" }>;
+
 function describe(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Whether a usable account session is stored, read from disk alone (no network, no renewal).
+ *
+ * Usable means present, not retired as unredeemable, and its refresh token not past its own expiry: such a
+ * session can still be renewed, so the account counts as signed in even while its access token is expired.
+ * A host that ties the official providers to the account session asks this; whether a renewal actually
+ * succeeds is answered later by `getStepLoginToken`, at the call that needs it.
+ */
+export function hasLiveStepLoginSession(env: Record<string, string | undefined> = process.env): boolean {
+	const state = readStepLoginState(env);
+	return state !== undefined && !isRefreshTokenExpired(state, Date.now());
 }
 
 function isRefreshTokenExpired(state: StepLoginState, nowMs: number): boolean {
@@ -368,6 +453,7 @@ function ready(state: StepLoginState): StepLoginTokenOutcome {
 	return {
 		status: "ready",
 		accessToken: state.accessToken,
+		refreshToken: state.refreshToken,
 		deviceId: state.deviceId,
 		appId: state.appId,
 		profile: state.profile,
@@ -418,7 +504,7 @@ async function refreshAndCommit(
 	let refreshed: StepCliLoginState;
 	try {
 		refreshed = await refreshStepLoginState({
-			authBaseUrl: resolveAuthBaseUrl(before.profile, env),
+			authBaseUrl: resolveStepLoginAuthBaseUrl(before.profile, env),
 			state: {
 				accessToken: before.accessToken,
 				refreshToken: before.refreshToken,
@@ -478,9 +564,12 @@ async function refreshAndCommit(
 }
 
 /** The developer center that issued the session is the one that refreshes it. */
-function resolveAuthBaseUrl(profile: StepLoginProfileId, env: Record<string, string | undefined>): string {
+export function resolveStepLoginAuthBaseUrl(
+	profile: StepLoginProfileId,
+	env: Record<string, string | undefined>,
+): string {
 	const resolved = resolveStepLoginProfiles(env).find((candidate) => candidate.id === profile);
-	return resolved?.authBaseUrl ?? "https://platform.stepfun.com";
+	return resolved?.authBaseUrl ?? resolveStepBusinessUrl("STEPCODE_DEVCENTER_AUTH_CN_URL", env).replace(/\/+$/u, "");
 }
 
 /**

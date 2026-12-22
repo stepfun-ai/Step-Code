@@ -1,6 +1,6 @@
 # Compaction summary overflow recovery
 
-Conversation-history summaries and split-turn prefix summaries can recover when the provider rejects the summary request for context overflow. The first request keeps the existing prompt, serialization, output-token limit, reasoning settings, and routing options. Summary requests continue to use `cacheRetention: "none"`.
+Conversation-history summaries and split-turn prefix summaries can recover when the provider rejects the summary request for context overflow. The first request keeps the existing prompt, serialization, output-token limit, reasoning settings, and routing options. Input reductions do not change the selected summary output cap. Summary requests continue to use `cacheRetention: "none"`.
 
 After a classified overflow error, the next requests target 70%, 50%, then 35% of the **original rejected request's estimated input size**. The estimate uses the serialized text actually sent, including the system prompt, conversation tags, summarization instructions, custom focus, and any previous summary. Each reduction must produce a strictly smaller request within its target. The percentages are not compounded, and there are at most three reductions.
 

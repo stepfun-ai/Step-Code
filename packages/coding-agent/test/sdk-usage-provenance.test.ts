@@ -117,8 +117,11 @@ describe("step.usage_provenance written by the session", () => {
 	it("records a reply with its timing, its message and the provider's own retries", async () => {
 		const entries = await run([
 			(options) => {
-				// One failed response the provider retried past, then the answer.
-				void options?.onResponse?.({ status: 200, headers: {} }, model);
+				// Two error responses the provider retried past, then the answer. The
+				// gateway names each response; one sends no trace id at all.
+				void options?.onErrorResponse?.({ status: 502, headers: { "x-trace-id": "trace-a" } }, model);
+				void options?.onErrorResponse?.({ status: 502, headers: {} }, model);
+				void options?.onResponse?.({ status: 200, headers: { "X-Trace-Id": "trace-b" } }, model);
 				return reply("hello");
 			},
 		]);
@@ -131,7 +134,8 @@ describe("step.usage_provenance written by the session", () => {
 			outcome: "ok",
 			statusCode: 200,
 			attempt: 1,
-			transportAttempts: 1,
+			transportAttempts: 3,
+			traceIds: ["trace-a", "trace-b"],
 		});
 		expect(typeof records[0]?.durationMs).toBe("number");
 		expect(records[0]?.retryOfRequestId).toBeUndefined();

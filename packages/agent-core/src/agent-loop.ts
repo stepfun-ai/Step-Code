@@ -532,6 +532,10 @@ async function failToolCallsFromTruncatedMessage(
 /**
  * Execute tool calls from an assistant message.
  */
+function findToolByName(tools: readonly AgentTool<any>[] | undefined, name: string): AgentTool<any> | undefined {
+	return tools?.find((tool) => tool.name === name || tool.aliases?.includes(name));
+}
+
 async function executeToolCalls(
 	currentContext: AgentContext,
 	assistantMessage: AssistantMessage,
@@ -541,7 +545,7 @@ async function executeToolCalls(
 ): Promise<ExecutedToolCallBatch> {
 	const toolCalls = assistantMessage.content.filter((c) => c.type === "toolCall");
 	const hasSequentialToolCall = toolCalls.some(
-		(tc) => currentContext.tools?.find((t) => t.name === tc.name)?.executionMode === "sequential",
+		(tc) => findToolByName(currentContext.tools, tc.name)?.executionMode === "sequential",
 	);
 	if (config.toolExecution === "sequential" || hasSequentialToolCall) {
 		return executeToolCallsSequential(currentContext, assistantMessage, toolCalls, config, signal, emit);
@@ -582,9 +586,7 @@ async function executeToolCallsSequential(
 					// The call never ran, so it is reported as an error, but not as a
 					// policy denial: no `terminate`, so callers that map terminating
 					// blocks to exit codes do not count the barrier as a failure.
-					result: createErrorToolResult(
-						"This tool call was skipped because an earlier control tool ended the turn.",
-					),
+					result: createErrorToolResult("This tool call was skipped because a control tool ended the turn."),
 					isError: true,
 					notExecuted: { kind: "not_run", reason: "skipped_after_stop" },
 				}
@@ -637,6 +639,7 @@ async function executeToolCallsParallel(
 	emit: AgentEventSink,
 ): Promise<ExecutedToolCallBatch> {
 	const finalizedCalls: FinalizedToolCallEntry[] = [];
+	let stopTurn = false;
 
 	for (const toolCall of toolCalls) {
 		await emit({
@@ -647,7 +650,9 @@ async function executeToolCallsParallel(
 			at: Date.now(),
 		});
 
-		const preparation = await prepareToolCall(currentContext, assistantMessage, toolCall, config, signal);
+		const preparation: PreparedToolCall | ImmediateToolCallOutcome = stopTurn
+			? skippedAfterStopOutcome()
+			: await prepareToolCall(currentContext, assistantMessage, toolCall, config, signal);
 		if (preparation.kind === "immediate") {
 			const finalized = {
 				toolCall,
@@ -657,6 +662,7 @@ async function executeToolCallsParallel(
 			} satisfies FinalizedToolCallOutcome;
 			await emitToolExecutionEnd(finalized, config, signal, emit);
 			finalizedCalls.push(finalized);
+			stopTurn ||= preparation.result.stopTurn === true;
 			if (signal?.aborted) {
 				break;
 			}
@@ -664,6 +670,17 @@ async function executeToolCallsParallel(
 		}
 
 		finalizedCalls.push(async () => {
+			if (stopTurn) {
+				const skipped = skippedAfterStopOutcome();
+				const finalized = {
+					toolCall,
+					result: skipped.result,
+					isError: skipped.isError,
+					notExecuted: skipped.notExecuted,
+				} satisfies FinalizedToolCallOutcome;
+				await emitToolExecutionEnd(finalized, config, signal, emit);
+				return finalized;
+			}
 			const executed = await executePreparedToolCall(preparation, assistantMessage, config, signal, emit);
 			const finalized = await finalizeExecutedToolCall(
 				currentContext,
@@ -755,7 +772,7 @@ async function prepareToolCall(
 	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
 ): Promise<PreparedToolCall | ImmediateToolCallOutcome> {
-	const tool = currentContext.tools?.find((t) => t.name === toolCall.name);
+	const tool = findToolByName(currentContext.tools, toolCall.name);
 	if (!tool) {
 		return notExecutedOutcome(`Tool ${toolCall.name} not found`, { kind: "not_run", reason: "tool_not_found" });
 	}
@@ -795,6 +812,9 @@ async function prepareToolCall(
 			if (beforeResult.terminate === true) {
 				outcome.result.terminate = true;
 			}
+			if (beforeResult.stopTurn === true) {
+				outcome.result.stopTurn = true;
+			}
 			return outcome;
 		}
 	}
@@ -811,6 +831,13 @@ async function prepareToolCall(
 
 function notExecutedOutcome(message: string, notExecuted: ToolNotExecuted): ImmediateToolCallOutcome {
 	return { kind: "immediate", result: createErrorToolResult(message), isError: true, notExecuted };
+}
+
+function skippedAfterStopOutcome(): ImmediateToolCallOutcome {
+	return notExecutedOutcome("This tool call was skipped because a control tool ended the turn.", {
+		kind: "not_run",
+		reason: "skipped_after_stop",
+	});
 }
 
 function errorText(error: unknown): string {
@@ -1058,6 +1085,8 @@ function createToolResultMessage(finalized: FinalizedToolCallOutcome): ToolResul
 		details: finalized.result.details,
 		usage: finalized.result.usage,
 		...(finalized.result.addedToolNames?.length ? { addedToolNames: finalized.result.addedToolNames } : {}),
+		...(finalized.result.toolReferences?.length ? { toolReferences: finalized.result.toolReferences } : {}),
+		...(finalized.toolCall.modelCallWrapper ? { modelCallWrapper: finalized.toolCall.modelCallWrapper } : {}),
 		isError: finalized.isError,
 		timestamp: Date.now(),
 	};

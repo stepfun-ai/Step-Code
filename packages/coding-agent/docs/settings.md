@@ -127,9 +127,8 @@ anthropicExtraUsage = false
 | `compaction.tokenLimit` | number | - | Absolute trigger ceiling; can only trigger earlier |
 | `compaction.triggerPolicy` | string | `"v2"` | `"legacy"` restores the previous `contextWindow - reserveTokens` trigger and checkpoints |
 | `compaction.reserveTokens` | number | `16384` | Legacy trigger headroom; under v2 an explicit value also caps the trigger at `contextWindow - reserveTokens` |
-| `compaction.keepRecentTokens` | number | `20000` | Recent tokens to keep verbatim (floor; when unset, scales up to 12% of the context window, capped at 80k) |
-| `compaction.thinkingLevel` | string | `"low"` | Thinking-level ceiling for summarization requests (never climbs above the ceiling); `"inherit"` keeps the session level |
-| `compaction.summaryTargetTokens` | number | `16000` | Prompt-level token target for the summary (capped at half the model's output limit; not an HTTP `max_tokens` cap) |
+| `compaction.thinkingLevel` | string | `"low"` | Thinking-level ceiling for standalone/cold summarization requests and branch summaries (never climbs above the ceiling); `"inherit"` keeps the session level. Warm prefix replay keeps the cached live request's level to preserve prompt cache hits |
+| `compaction.summaryTargetTokens` | number | `16000` | Prompt-level token target for the summary (capped at half the model's output limit); its resolved ceiling also caps the HTTP output budget |
 | `compaction.contextProjection` | string | `"off"` | `off` selects native compaction, `lightweight-v1` selects deterministic projection, `clm-v1` opts into CLM |
 | `compaction.autoClm.enabled` | boolean | `true` | Attempt bounded CLM maintenance before native compaction |
 
@@ -137,27 +136,33 @@ anthropicExtraUsage = false
 [compaction]
 enabled = true
 triggerRatio = 0.9
-keepRecentTokens = 20000
 thinkingLevel = "low"
 summaryTargetTokens = 16000
 ```
 
-Compaction summaries use the provider's normal model/output and remaining-context
-budget. `compaction.reserveTokens` does not set a separate summary output cap.
+Compaction summaries send an explicit HTTP output cap derived from the summary
+length budget (32K tokens by default), shared by reasoning and the summary body.
+The provider then clamps that cap to the remaining context. `compaction.reserveTokens`
+does not set the summary output cap.
 
-Reasoning shares that output cap with the summary body, so the session's thinking
-level is capped by `compaction.thinkingLevel` rather than passed through (never
-climbing above the ceiling). `compaction.summaryTargetTokens` sets a prompt-level
-length target rather than an HTTP `max_tokens` cap. A summary that still hits the
-output limit retries with reasoning removed (when enabled) and then with a
-tightened prompt target before it fails.
+Reasoning shares that output cap with the summary body, so for standalone/cold
+summarization requests (overflow recovery, expired cache windows, warm fallback,
+and branch summaries) the session's thinking level is capped by
+`compaction.thinkingLevel` rather than passed through (never climbing above the
+ceiling). Warm prefix replay preserves the cached live request's thinking level
+so reasoning providers do not break the prefix prompt cache. `compaction.summaryTargetTokens`
+sets the prompt-level length target and therefore the resolved HTTP cap. A summary
+that still hits the output limit retries with reasoning removed (when enabled) and
+then with a tightened prompt target before it fails.
 
 ### Branch Summary
 
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
-| `branchSummary.reserveTokens` | number | `16384` | Headroom left when selecting branch history; output is sized by the provider |
+| `branchSummary.reserveTokens` | number | `16384` | Headroom left when selecting branch history; the summary output cap comes from the shared summary budget |
 | `branchSummary.skipPrompt` | boolean | `false` | Skip "Summarize branch?" prompt on `/tree` navigation (defaults to no summary) |
+
+Branch summaries use the shared explicit output cap. A length-stop is reported as an error; branch summarization does not run the compaction thinking-off and tight-target recovery sequence.
 
 ### Retry
 
@@ -228,6 +233,24 @@ The same three values are also accepted as `subagentBackground`,
 root, which is the shape the older StepCode JSON config used. Prefer the
 `[subagent]` table.
 
+### External ACP agents
+
+| Setting | Type | Default | Description |
+|---------|------|---------|-------------|
+| `acp_agents` | table | `{}` | External ACP agents keyed by agent name; each entry has `command`, optional `args`, `env`, `description`, and `permission` (`"reject"` default or `"allow"`). A trusted project's entries over the global ones. Also accepted as the flat JSON alias `acpAgents` |
+| `acpAgents` | table | - | Flat alias of `acp_agents`; prefer `[acp_agents]` |
+
+```toml
+[acp_agents.opencode]
+description = "Delegate to OpenCode over ACP"
+command = "/path/to/opencode"
+args = ["acp"]
+permission = "allow"
+```
+
+Each delegated task starts a fresh child ACP agent process and keeps the child's own
+model configuration. See [ACP support](../../docs/acp.md) for the full contract.
+
 ### Subagent models
 
 A `subagent` call may name the model its child runs on through an optional `model` parameter, written as `provider/modelId` or as a bare model id on the calling session's provider. `tasks` and `chain` entries take the same field.
@@ -267,11 +290,45 @@ preset = "approve-for-me"
 |---------|------|---------|-------------|
 | `feedbackEnabled` | boolean | `true` | Allow the feedback submission flow. `[feedback] enabled` is the older spelling |
 
-### Repeated tool calls
+### Repeat guards
 
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
-| `repeatToolCallGuard` | boolean | `true` | Notice and stop a run that keeps issuing the same tool calls and getting identical output. `[tools] repeat_call_guard` is the same setting; see [repeated tool calls](../../../docs/step-configuration.md#repeated-tool-calls) |
+| `repeatToolCallGuard` | boolean | `true` | Detect the same tool-call batch returning identical output across turns. `[tools] repeat_call_guard` is the same setting |
+| `repeatReasoningGuard` | boolean | `false` | Detect an unchanged exact exposed-thinking fingerprint across turns. `[tools] repeat_reasoning_guard` is the same setting |
+| `repeatSingleTurnGuard` | boolean | `true` | Detect repeated reasoning/text units, run-on output, or duplicate tool calls within one assistant response. `[tools] repeat_single_turn_guard` is the same setting |
+
+The three switches are independent: `repeat_call_guard = false` disables only
+the cross-turn tool-call detector. In an interactive session, detection asks
+before stopping the task. Without a UI, the tool guard refuses once and stops if
+the batch repeats, the reasoning guard stops only on explicit `no_progress`, and
+the single-response guard stops directly. Stop is persisted with the session
+branch and resumes only after a real user message or `/goal resume`; retries,
+compaction, and automatic continuation do not clear it. See
+[repeat guards](../../../docs/step-configuration.md#repeat-guards) for the
+detection and recovery contract.
+
+### Tool search
+
+| Setting | Type | Default | Description |
+|---------|------|---------|-------------|
+| `toolSearchMode` | string | `"off"` | Deferred tool loading mode: `"off"`, `"auto"`, `"local"`, or `"native"`. `[tools] tool_search_mode` is the same setting; `--toolsearch-mode` overrides it for one launch |
+| `tool_search_mode` | string | `"off"` | Flat alias of `toolSearchMode`; prefer `[tools] tool_search_mode` |
+
+`off` sends the full active tool catalog, exactly as before. `local` keeps
+deferred tool schemas out of the request, exposes `LocalToolSearch` and
+`DeferredToolCall`, and expands the matched definitions into `<functions>` text
+at the search result. `auto` picks `native` for an Anthropic Messages model
+that declares `supportsToolReferences` and `local` for every other tool-calling
+provider. `native` requires such a provider and fails the request before sending
+otherwise (it also needs the provider's native deferred-tool support). MCP
+server tools are deferred by default; `always_load = true` on a server keeps its
+tools resident. Applies to new sessions and sessions restored after a reload.
+
+```toml
+[tools]
+tool_search_mode = "off"
+```
 
 ### Search
 
@@ -299,6 +356,20 @@ value is treated as `auto` rather than disabling search.
 [telemetry]
 enabled = false
 ```
+
+### Plugins
+
+| Setting | Type | Default | Description |
+|---------|------|---------|-------------|
+| `plugins.<id>.enabled` | boolean | `true` | Set `false` to keep a plugin installed but inactive. Keyed by plugin id |
+
+```toml
+[plugins.step-skills]
+enabled = false
+```
+
+A plugin's own gate wins over its individual contribution preferences, so a
+disabled plugin contributes no servers, tools, or skills.
 
 ### MCP servers
 
@@ -342,6 +413,14 @@ current spelling.
 | `steeringMode` | string | `"one-at-a-time"` | How steering messages are sent: `"all"` or `"one-at-a-time"` |
 | `followUpMode` | string | `"one-at-a-time"` | How follow-up messages are sent: `"all"` or `"one-at-a-time"` |
 | `transport` | string | `"auto"` | Preferred transport for providers that support multiple transports: `"sse"`, `"websocket"`, `"websocket-cached"`, or `"auto"` |
+
+### Notifications
+
+| Setting | Type | Default | Description |
+|---------|------|---------|-------------|
+| `notifications.turnComplete` | string | `"unfocused"` | System notification when a run settles, after retries and compaction: `"unfocused"` only while the window lacks focus, `"always"` after every run, `"never"` off |
+
+`/settings` writes this key. A run stopped with Esc is not announced, and one that ended without a usable answer is announced as `Run failed: <reason>`. `"unfocused"` needs a host that reports focus: the state starts unknown, so the terminal stays quiet until it reports focus once, and a terminal that never does can use `"always"`. See [run-complete notifications](../../../docs/step-configuration.md#run-complete-notifications).
 
 ### Terminal & Images
 
@@ -481,7 +560,6 @@ packages = ["step-skills"]
 [compaction]
 enabled = true
 triggerRatio = 0.9
-keepRecentTokens = 20000
 
 [retry]
 enabled = true

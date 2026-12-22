@@ -126,9 +126,9 @@ In parallel mode, tool completion events follow tool completion order, but persi
 
 The mode can be set globally via `toolExecution` in the agent config, or per-tool via `executionMode` on `AgentTool`. If any tool call in a batch targets a tool with `executionMode: "sequential"`, the entire batch executes sequentially regardless of the global setting.
 
-The `beforeToolCall` hook runs after `tool_execution_start` and validated argument parsing. It can block execution and attach `terminate: true` to the blocked result. The `afterToolCall` hook runs after tool execution finishes and before `tool_execution_end` and final tool result message events are emitted.
+The `beforeToolCall` hook runs after `tool_execution_start` and validated argument parsing. It can block execution and attach `terminate: true` or the stronger batch-wide `stopTurn: true` to the blocked result. The `afterToolCall` hook runs after tool execution finishes and before `tool_execution_end` and final tool result message events are emitted.
 
-Tools, blocked `beforeToolCall` results, and `afterToolCall` overrides can return `terminate: true` to hint that the automatic follow-up LLM call should be skipped. The loop only stops early when every finalized tool result in that batch sets `terminate: true`. Mixed batches continue normally.
+Tools, blocked `beforeToolCall` results, and `afterToolCall` overrides can return `terminate: true` to hint that the automatic follow-up LLM call should be skipped. The loop only stops early when every finalized tool result in that batch sets `terminate: true`. A single `stopTurn: true` result stops the follow-up regardless of its siblings; a blocked policy stop during parallel preflight also skips siblings that were prepared but had not started.
 
 Tool timing and outcomes:
 
@@ -248,6 +248,11 @@ const agent = new Agent({
   // Dynamic API key resolution (for expiring OAuth tokens)
   getApiKey: async (provider) => refreshToken(),
 
+  // Request-local provider projection diagnostics (before dispatch)
+  onRequestDiagnostics: (diagnostics, model) => {
+    // Observability only; failures are isolated from the request.
+  },
+
   // Tool execution mode: "parallel" (default) or "sequential"
   toolExecution: "parallel",
 
@@ -282,6 +287,11 @@ const agent = new Agent({
   },
 });
 ```
+
+`onRequestDiagnostics` is forwarded to the provider stream options. Providers
+call it before dispatch when request projection omits content that the active
+model cannot accept. The callback is observational: synchronous throws and
+asynchronous rejections are isolated, and dispatch does not wait for it.
 
 ## Agent State
 

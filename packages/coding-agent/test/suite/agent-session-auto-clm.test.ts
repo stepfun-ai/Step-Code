@@ -54,7 +54,6 @@ async function setup(
 				...(options.triggerPolicy === undefined ? {} : { triggerPolicy: options.triggerPolicy }),
 				enabled: options.native ?? true,
 				reserveTokens: options.contextWindow ? 2048 : 8192,
-				keepRecentTokens: options.contextWindow ? 4000 : 20000,
 				autoClm: {
 					...(options.alignNativeThreshold ? {} : { softThresholdRatio: 0.6 }),
 					...(options.auto === undefined ? {} : { enabled: options.auto }),
@@ -420,6 +419,40 @@ describe("automatic CLM maintenance", () => {
 			await prompt;
 		}
 	});
+	it("does not start a maintenance request when task stop arrives during authentication", async () => {
+		const h = await setup();
+		let releaseAuth!: () => void;
+		let enteredAuth!: () => void;
+		const entered = new Promise<void>((resolve) => {
+			enteredAuth = resolve;
+		});
+		const pendingAuth = new Promise<void>((resolve) => {
+			releaseAuth = resolve;
+		});
+		const authSession = h.session as unknown as {
+			_getSummarizationRequestAuth: () => Promise<{ model: (typeof h.models)[0] }>;
+		};
+		authSession._getSummarizationRequestAuth = async () => {
+			enteredAuth();
+			await pendingAuth;
+			return { model: h.models[0] };
+		};
+		const prompt = h.session.prompt("ordinary task");
+		await entered;
+		h.session.stopTask("single_turn_loop");
+		releaseAuth();
+		await prompt;
+
+		expect(h.faux.state.callCount).toBe(0);
+		expect(h.session.isTaskStopped()).toBe(true);
+		expect(h.eventsOfType("auto_clm_end").at(-1)?.result).toMatchObject({
+			attempted: true,
+			requests: 0,
+			reason: "interrupted",
+			fallback: false,
+		});
+	});
+
 	it("falls back once when a model makes no context edit", async () => {
 		const h = await setup();
 		h.setResponses([
@@ -430,7 +463,11 @@ describe("automatic CLM maintenance", () => {
 		]);
 		await h.session.prompt("ordinary task");
 		expect(h.eventsOfType("compaction_start")).toHaveLength(1);
-		expect(h.session.getLiveContextStatus()!.revision).toBeGreaterThanOrEqual(1);
+		// The fallback compacts natively, which keeps nothing: there is no retained span for the
+		// mirror to carry, so no live-context checkpoint accompanies the compaction.
+		const compaction = h.sessionManager.getEntries().find((entry) => entry.type === "compaction");
+		expect(compaction).toBeDefined();
+		expect((compaction!.details as { liveContext?: unknown } | undefined)?.liveContext).toBeUndefined();
 	});
 	it("does not activate a cosmetic edit that cannot save enough context", async () => {
 		const h = await setup();

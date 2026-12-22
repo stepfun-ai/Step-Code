@@ -234,6 +234,87 @@ describe("SettingsManager", () => {
 			]);
 			expect(manager.drainErrors()).toEqual([]);
 		});
+
+		it("reports a write it had to skip because the file could not be read", async () => {
+			// Saving would clobber a file the manager could not parse, so it skips the
+			// write. Returning normally would report success to a caller that changed a
+			// setting and leave the UI reloading the old value with no explanation.
+			writeFileSync(join(agentDir, "settings.json"), "{ invalid global json");
+			const manager = SettingsManager.create(projectDir, agentDir);
+			manager.drainErrors();
+
+			manager.setTheme("solarized-light");
+			await manager.flush();
+
+			expect(manager.drainErrors().map((entry) => entry.error.message)).toEqual([
+				expect.stringContaining("were not saved because the file could not be read"),
+			]);
+		});
+
+		it("reports a skipped project write too, not only a global one", async () => {
+			// The project scope takes the same path and used to return silently.
+			writeFileSync(join(projectDir, ".pi", "settings.json"), "{ invalid project json");
+			const manager = SettingsManager.create(projectDir, agentDir);
+			manager.drainErrors();
+
+			manager.setProjectSkillPaths(["a"]);
+			await manager.flush();
+
+			expect(manager.drainErrors().map((entry) => `${entry.scope}: ${entry.error.message}`)).toEqual([
+				expect.stringContaining("project: Settings were not saved because the file could not be read"),
+			]);
+		});
+
+		it("reports one skipped write per scope per load, not one per setter", async () => {
+			// A long-lived session writes settings often (permission, model,
+			// changelog version). Repeating the same unreadable-file error for each
+			// buries the first report that actually explains the problem.
+			writeFileSync(join(agentDir, "settings.json"), "{ invalid global json");
+			const manager = SettingsManager.create(projectDir, agentDir);
+			manager.drainErrors();
+
+			manager.setTheme("solarized-light");
+			manager.setTheme("tokyo-night");
+			await manager.flush();
+
+			expect(manager.drainErrors()).toHaveLength(1);
+		});
+
+		it("reports the skipped write again after the caller drains", async () => {
+			// A caller that has been told about a skipped write and then tries another
+			// one must hear about the second too. The marker has to clear with the
+			// buffer, or `drainErrors()` returns empty and the second failure looks
+			// like success — the very bug this reporting exists to prevent.
+			writeFileSync(join(agentDir, "settings.json"), "{ invalid global json");
+			const manager = SettingsManager.create(projectDir, agentDir);
+			manager.drainErrors();
+
+			manager.setTheme("solarized-light");
+			await manager.flush();
+			expect(manager.drainErrors()).toHaveLength(1);
+
+			manager.setTheme("tokyo-night");
+			await manager.flush();
+			expect(manager.drainErrors()).toHaveLength(1);
+		});
+
+		it("reports the skipped write again after a reload", async () => {
+			// A reload reads the files again, so a scope that failed before may be
+			// readable now; the reminder has to be reportable for the new state.
+			writeFileSync(join(agentDir, "settings.json"), "{ invalid global json");
+			const manager = SettingsManager.create(projectDir, agentDir);
+			manager.drainErrors();
+
+			manager.setTheme("solarized-light");
+			await manager.flush();
+			expect(manager.drainErrors()).toHaveLength(1);
+
+			await manager.reload();
+			manager.drainErrors();
+			manager.setTheme("tokyo-night");
+			await manager.flush();
+			expect(manager.drainErrors()).toHaveLength(1);
+		});
 	});
 
 	describe("project trust", () => {
@@ -379,6 +460,41 @@ describe("SettingsManager", () => {
 			expect(SettingsManager.inMemory({ terminal: { showTerminalProgress: true } }).getShowTerminalProgress()).toBe(
 				true,
 			);
+		});
+	});
+
+	describe("notifications", () => {
+		it("defaults to unfocused: a settled run is announced while the person is elsewhere", () => {
+			expect(SettingsManager.inMemory().getTurnCompleteNotification()).toBe("unfocused");
+		});
+
+		it("returns the configured mode and falls back on an unknown one", () => {
+			expect(
+				SettingsManager.inMemory({ notifications: { turnComplete: "never" } }).getTurnCompleteNotification(),
+			).toBe("never");
+			expect(
+				SettingsManager.inMemory({ notifications: { turnComplete: "always" } }).getTurnCompleteNotification(),
+			).toBe("always");
+			// A hand-edited file can hold anything; the getter keeps its default
+			// instead of handing an unexpected value to the host.
+			expect(
+				SettingsManager.inMemory({
+					notifications: { turnComplete: "sometimes" as never },
+				}).getTurnCompleteNotification(),
+			).toBe("unfocused");
+		});
+
+		it("writes the project table without touching other settings", async () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ theme: "dark" }));
+			const manager = SettingsManager.create(projectDir, agentDir);
+
+			manager.setTurnCompleteNotification("always");
+			await manager.flush();
+
+			const written = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8"));
+			expect(written.notifications).toEqual({ turnComplete: "always" });
+			expect(written.theme).toBe("dark");
+			expect(manager.getTurnCompleteNotification()).toBe("always");
 		});
 	});
 

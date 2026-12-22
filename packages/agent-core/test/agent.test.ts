@@ -1,6 +1,6 @@
 import { type AssistantMessage, type AssistantMessageEvent, EventStream } from "@step-harness/providers/compat";
 import { Type } from "typebox";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
 	Agent,
 	type AgentEvent,
@@ -1188,5 +1188,25 @@ describe("Agent", () => {
 
 		await agent.prompt("hello again");
 		expect(receivedSessionId).toBe("session-def");
+	});
+
+	it("forwards request diagnostics to streamFunction options", async () => {
+		let received: unknown;
+		const onRequestDiagnostics = vi.fn();
+		const agent = new Agent({
+			onRequestDiagnostics,
+			streamFn: (_model, _context, options) => {
+				received = options?.onRequestDiagnostics;
+				const stream = new MockAssistantStream();
+				queueMicrotask(() => {
+					const message = createAssistantMessage("ok");
+					stream.push({ type: "done", reason: "stop", message });
+				});
+				return stream;
+			},
+		});
+
+		await agent.prompt("hello");
+		expect(received).toBe(onRequestDiagnostics);
 	});
 });

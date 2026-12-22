@@ -20,6 +20,7 @@ export interface RemoteMcpToolInvocation {
 	toolName: string;
 	arguments: Record<string, unknown>;
 	headers?: Record<string, string>;
+	fetch?: typeof fetch;
 	timeoutMs?: number;
 	signal?: AbortSignal;
 }
@@ -37,6 +38,7 @@ export async function invokeRemoteMcpTool(input: RemoteMcpToolInvocation): Promi
 	const signal = input.signal ? AbortSignal.any([input.signal, timeoutSignal]) : timeoutSignal;
 	const transport = new StreamableHTTPClientTransport(new URL(input.serverUrl), {
 		requestInit: input.headers ? { headers: input.headers } : undefined,
+		fetch: input.fetch,
 	});
 	const client = new Client({ name: "stepcode", version: STEPCODE_VERSION.value }, { capabilities: {} });
 	const closeClient = async () => {

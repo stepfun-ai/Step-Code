@@ -489,7 +489,7 @@ describe("StepCode config compatibility", () => {
 		expect(restartedManager.getStepSettings().fullAccessAcknowledged).toBe(false);
 	});
 
-	test("defaults omitted vision metadata to image input and honors an explicit opt-out", async () => {
+	test("defaults omitted vision metadata to text input and honors explicit capabilities", async () => {
 		const root = await mkdtemp(join(tmpdir(), "stepcode-config-"));
 		roots.push(root);
 		const configPath = join(root, "config.json");
@@ -505,6 +505,9 @@ describe("StepCode config compatibility", () => {
 							{ id: "opted-out", supportsVision: false },
 							{ id: "declared", supportsVision: true },
 							{ id: "explicit", input: ["text"] },
+							{ id: "explicit-vision", input: ["text", "image"] },
+							{ id: "discovered-vision", enable_vision_input: true },
+							{ id: "discovered-text", enable_vision_input: false },
 						],
 					},
 				},
@@ -514,10 +517,13 @@ describe("StepCode config compatibility", () => {
 		const config = await loadStepCodeConfig({ STEPCODE_CONFIG_PATH: configPath }, root);
 		const models = config?.providers[0]?.config.models ?? [];
 		const inputOf = (id: string) => models.find((model) => model.id === id)?.input;
-		expect(inputOf("omitted")).toEqual(["text", "image"]);
+		expect(inputOf("omitted")).toEqual(["text"]);
 		expect(inputOf("opted-out")).toEqual(["text"]);
 		expect(inputOf("declared")).toEqual(["text", "image"]);
 		expect(inputOf("explicit")).toEqual(["text"]);
+		expect(inputOf("explicit-vision")).toEqual(["text", "image"]);
+		expect(inputOf("discovered-vision")).toEqual(["text", "image"]);
+		expect(inputOf("discovered-text")).toEqual(["text"]);
 	});
 });
 

@@ -17,10 +17,11 @@ const guardPath = "scripts/check-public-boundary.mjs";
 const publicGuardPaths = new Set([guardPath, "scripts/check-no-observability.mjs"]);
 
 const FORBIDDEN_PATHS = [
-	/^\.gitlab-ci\.yml$/u,
+	/^\.gitlab-ci(?:\.[^/]+)?\.yml$/u,
 	/^\.gitlab\//u,
 	/^docs\/exec-plans\//u,
 	/^docs\/improvement-plan\.md$/u,
+	/^docs\/internal-[^/]+\.md$/u,
 	/^infra\/release\/next-version\.mjs$/u,
 	/^infra\/release\/tag-release\.mjs$/u,
 	/^scripts\/publish-model-catalog\.mjs$/u,
@@ -33,7 +34,8 @@ const FORBIDDEN_PATHS = [
 const FORBIDDEN_TEXT = [
 	{ label: "self-hosted source control", pattern: /(?:git@|https?:\/\/|ssh:\/\/git@)gitlab\.(?!com(?:[\/:]|$))/iu },
 	{ label: "private infrastructure hostname", pattern: /https?:\/\/(?:[^/\s]+\.)+\b(?:internal|corp|local)(?:[/:]|$)/iu },
-	{ label: "GitLab API variable", pattern: /\b(?:CI_API_V4_URL|CI_PROJECT_ID)\b/u },
+	{ label: "GitLab API variable", pattern: /\b(?:CI_API_V4_URL|CI_PROJECT_ID|CI_JOB_TOKEN)\b/u },
+	{ label: "GitLab token or header", pattern: /\bglpat-|\bPRIVATE-TOKEN\b/u },
 	{ label: "private object-store variable", pattern: /\bSTEP_TOS_[A-Z0-9_]+\b/u },
 	{ label: "private object-store SDK", pattern: /@volcengine\/tos-sdk/u },
 ];
@@ -75,8 +77,7 @@ function runReal() {
 		// A deleted tracked path is already absent from the public working tree;
 		// do not turn an intentional deletion into a false-positive read error.
 		if (!existsSync(absolutePath)) continue;
-		let text;
-		text = readFileSync(absolutePath, "utf8");
+		const text = readFileSync(absolutePath, "utf8");
 		violations.push(...analyzeTrackedFile(repoPath, text));
 	}
 	if (violations.length > 0) {
@@ -101,9 +102,12 @@ function runSelfTest() {
 		expectClean(exemptPath, "https://gitlab.example.invalid CI_PROJECT_ID");
 	}
 	expectViolation(".gitlab-ci.yml", "stages: [.pre]");
+	expectViolation(".gitlab-ci.release.yml", "stages: [verify]");
 	expectViolation("docs/improvement-plan.md", "internal planning notes");
+	expectViolation("docs/internal-notes.md", "internal notes");
 	expectViolation("docs/public.md", "https://gitlab.example.invalid/example/project");
 	expectViolation("infra/release/private.mjs", "process.env.CI_API_V4_URL");
+	expectViolation("scripts/private.mjs", "process.env.CI_JOB_TOKEN");
 	expectViolation("scripts/private.mjs", "STEP_TOS_BUCKET");
 	expectViolation("scripts/private.mjs", "@volcengine/tos-sdk");
 

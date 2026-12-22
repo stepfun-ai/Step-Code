@@ -16,11 +16,11 @@
 
 import { parseAuthBaseUrl, type StepCliLoginState } from "./login-client.ts";
 
-/** Route prefix the gateway serves passport under, for both regions. */
-const PASSPORT_PATH_PREFIX = "/passport";
+/** Route prefix both regional gateways serve passport under. */
+const PASSPORT_PATH_PREFIX = "/ucenter/passport";
 
 /** Connect-RPC procedure the developer center's login page calls. */
-const PASSPORT_REFRESH_PATH = `${PASSPORT_PATH_PREFIX}/proto.api.passport.v1.PassportService/RefreshToken`;
+const PASSPORT_REFRESH_PATH = `${PASSPORT_PATH_PREFIX}/step.openapi.ucenter_passport_api.PassportService/RefreshToken`;
 
 /** Access-token lifetime the server reports when it omits `expires_in`. */
 const DEFAULT_ACCESS_TOKEN_TTL_SEC = 30 * 60;

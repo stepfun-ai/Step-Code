@@ -32,6 +32,19 @@ function getEnv(): NodeJS.ProcessEnv {
 	}
 }
 
+/**
+ * `getEnv()`, with git's repository-redirect variables stripped for a `git` child.
+ *
+ * The package manager acts on checkouts it names itself (`reset --hard`,
+ * `clean -fdx`, `pull` in an installed package). Inheriting `GIT_DIR` from a
+ * hook makes those act on the outer repository instead: the rewind lands there,
+ * and `clean -fdx` deletes that tree's files. Non-git children (npm) keep the
+ * environment untouched.
+ */
+export function gitAwareEnv(command: string): NodeJS.ProcessEnv {
+	return command === "git" ? childEnvironment(gitRunEnv()) : getEnv();
+}
+
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { Readable } from "node:stream";
 import { childEnvironment, SkillIgnoreMatcher } from "@step-harness/agent-core";
@@ -40,6 +53,7 @@ import { gt, maxSatisfying, rcompare, satisfies, valid, validRange } from "semve
 import { CONFIG_DIR_NAME } from "../config.ts";
 import { spawnProcess, spawnProcessSync } from "../utils/child-process.ts";
 import { type GitSource, parseGitUrl } from "../utils/git.ts";
+import { gitRunEnv } from "../utils/git-env.ts";
 import { canonicalizePath, isLocalPath, markPathIgnoredByCloudSync, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
 import { isStdoutTakenOver } from "./output-guard.ts";
@@ -2600,7 +2614,7 @@ export class DefaultPackageManager implements PackageManager {
 	}
 
 	private spawnCommand(command: string, args: string[], options?: { cwd?: string }): ChildProcess {
-		const env = getEnv();
+		const env = gitAwareEnv(command);
 		return spawnProcess(command, args, {
 			cwd: options?.cwd,
 			stdio: isStdoutTakenOver() ? ["ignore", 2, 2] : "inherit",
@@ -2613,7 +2627,7 @@ export class DefaultPackageManager implements PackageManager {
 		args: string[],
 		options?: { cwd?: string; env?: Record<string, string> },
 	): ChildProcessByStdio<null, Readable, Readable> {
-		const baseEnv = getEnv();
+		const baseEnv = gitAwareEnv(command);
 		const env = options?.env ? { ...baseEnv, ...options.env } : baseEnv;
 		return spawnProcess(command, args, {
 			cwd: options?.cwd,

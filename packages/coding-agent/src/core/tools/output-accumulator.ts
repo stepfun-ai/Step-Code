@@ -1,7 +1,5 @@
-import { randomBytes } from "node:crypto";
 import { createWriteStream, type WriteStream } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { spoolFilePath } from "./spool-files.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, type TruncationResult, truncateTail } from "./truncate.ts";
 
 export interface OutputAccumulatorOptions {
@@ -14,11 +12,6 @@ export interface OutputSnapshot {
 	content: string;
 	truncation: TruncationResult;
 	fullOutputPath?: string;
-}
-
-function defaultTempFilePath(prefix: string): string {
-	const id = randomBytes(8).toString("hex");
-	return join(tmpdir(), `${prefix}-${id}.log`);
 }
 
 function byteLength(text: string): number {
@@ -218,7 +211,7 @@ export class OutputAccumulator {
 		if (this.tempFilePath || this.storageError) {
 			return;
 		}
-		const filePath = defaultTempFilePath(this.tempFilePrefix);
+		const filePath = spoolFilePath(this.tempFilePrefix);
 		let stream: WriteStream;
 		try {
 			stream = createWriteStream(filePath);

@@ -7,6 +7,7 @@ import {
 	type StepQueueClosedReason,
 	stepModelQueueClosedMessage,
 	stepModelQueueStatusText,
+	stepQueueEndpoints,
 } from "../src/step/model-queue.ts";
 
 const PLAN = "https://api.example.test/step_plan/v1";
@@ -221,7 +222,7 @@ test("knows Step's own two API hosts by default", async () => {
 	);
 	await wrapped("https://api.stepfun.com/step_plan/v1/chat/completions", { method: "POST", body: BODY });
 	await wrapped("https://api.stepfun.ai/v1/chat/completions", { method: "POST", body: BODY });
-	await wrapped("https://staging.example.test/step_plan/v1/chat/completions", { method: "POST", body: BODY });
+	await wrapped("https://staging.test.com/step_plan/v1/chat/completions", { method: "POST", body: BODY });
 	assert.deepEqual(seen, [
 		"id POST https://api.stepfun.com/step_plan/v1/chat/completions",
 		"id GET https://api.stepfun.com/stepcode/v1/queue",
@@ -229,8 +230,86 @@ test("knows Step's own two API hosts by default", async () => {
 		"id POST https://api.stepfun.ai/v1/chat/completions",
 		"id GET https://api.stepfun.ai/stepcode/v1/queue",
 		"id POST https://api.stepfun.ai/v1/chat/completions",
-		"plain POST https://staging.example.test/step_plan/v1/chat/completions",
+		"plain POST https://staging.test.com/step_plan/v1/chat/completions",
 	]);
+});
+
+test("the queue lives on production's Step API hosts by default", () => {
+	assert.deepEqual(stepQueueEndpoints({}), {
+		"api.stepfun.com": "https://api.stepfun.com/stepcode/v1/queue",
+		"api.stepfun.ai": "https://api.stepfun.ai/stepcode/v1/queue",
+	});
+});
+
+test("custom environment overrides move the queue to those override hosts", () => {
+	assert.deepEqual(
+		stepQueueEndpoints({
+			STEPCODE_STEP_PLAN_API_URL: "https://custom-api.test.com/step_plan",
+			STEPCODE_STEP_PLAN_API_OVERSEA_URL: "https://custom-api-global.test.com/step_plan",
+			STEPCODE_PLATFORM_API_URL: "https://custom-api.test.com/v1",
+			STEPCODE_PLATFORM_API_OVERSEA_URL: "https://custom-api-global.test.com/v1",
+		}),
+		{
+			"custom-api.test.com": "https://custom-api.test.com/stepcode/v1/queue",
+			"custom-api-global.test.com": "https://custom-api-global.test.com/stepcode/v1/queue",
+		},
+	);
+});
+
+test("a malformed or non-https override names no queue host", () => {
+	assert.deepEqual(
+		stepQueueEndpoints({
+			STEPCODE_STEP_PLAN_API_URL: "not a url",
+			STEPCODE_STEP_PLAN_API_OVERSEA_URL: "http://plain.example/step_plan",
+			STEPCODE_PLATFORM_API_URL: "not a url",
+			STEPCODE_PLATFORM_API_OVERSEA_URL: "http://plain.example/v1",
+		}),
+		{},
+	);
+});
+
+test("with custom environment overrides a request to the custom gateway waits in line there", async () => {
+	const overrides = {
+		STEPCODE_STEP_PLAN_API_URL: "https://custom-api.test.com/step_plan",
+		STEPCODE_STEP_PLAN_API_OVERSEA_URL: "https://custom-api-global.test.com/step_plan",
+		STEPCODE_PLATFORM_API_URL: "https://custom-api.test.com/v1",
+		STEPCODE_PLATFORM_API_OVERSEA_URL: "https://custom-api-global.test.com/v1",
+	};
+	const saved = Object.fromEntries(Object.keys(overrides).map((key) => [key, process.env[key]]));
+	Object.assign(process.env, overrides);
+	try {
+		const calls: string[] = [];
+		const replies = [queued(1, 1000), status("ready"), ok()];
+		const wrapped = createStepModelQueueFactory({ queueId: () => "q-custom", sleep: async () => {} })({
+			signal: new AbortController().signal,
+			fetch: async (input: string | URL | Request, init?: RequestInit) => {
+				const request = new Request(input, init);
+				calls.push(`${request.method} ${request.url} ${request.headers.get("x-stepcode-queue-id")}`);
+				const reply = replies.shift();
+				if (!reply) throw new Error(`unexpected ${request.method} ${request.url}`);
+				return reply;
+			},
+			holdIdleWatchdog: () => () => {},
+			reportQueue: () => {},
+			registerTeardown: () => {},
+		} as unknown as ModelFetchRequest);
+		assert.ok(wrapped);
+		const response = await wrapped("https://custom-api.test.com/step_plan/v1/chat/completions", {
+			method: "POST",
+			body: BODY,
+		});
+		assert.equal(response.status, 200);
+		assert.deepEqual(calls, [
+			"POST https://custom-api.test.com/step_plan/v1/chat/completions q-custom",
+			"GET https://custom-api.test.com/stepcode/v1/queue q-custom",
+			"POST https://custom-api.test.com/step_plan/v1/chat/completions q-custom",
+		]);
+	} finally {
+		for (const [key, value] of Object.entries(saved)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	}
 });
 
 test("never wraps the queue control endpoints: they go out as they are", async () => {

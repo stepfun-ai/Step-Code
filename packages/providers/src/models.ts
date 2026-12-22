@@ -914,15 +914,58 @@ export function calculateCost<TApi extends Api>(model: Model<TApi>, usage: Usage
 
 const EXTENDED_THINKING_LEVELS: ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
+/**
+ * Levels a reasoning model only offers when its `thinkingLevelMap` maps them.
+ * `minimal` is opt-in like the extended levels: few endpoints accept it, and an
+ * unmapped level is sent verbatim, so offering it by default lets a user pick a
+ * value the provider may reject.
+ */
+const OPT_IN_THINKING_LEVELS: ReadonlySet<ModelThinkingLevel> = new Set(["minimal", "xhigh", "max"]);
+
 export function getSupportedThinkingLevels<TApi extends Api>(model: Model<TApi>): ModelThinkingLevel[] {
 	if (!model.reasoning) return ["off"];
 
 	return EXTENDED_THINKING_LEVELS.filter((level) => {
 		const mapped = model.thinkingLevelMap?.[level];
 		if (mapped === null) return false;
-		if (level === "xhigh" || level === "max") return mapped !== undefined;
+		if (OPT_IN_THINKING_LEVELS.has(level)) return mapped !== undefined;
 		return true;
 	});
+}
+
+/**
+ * Whether an `anthropic-messages` model id names a Claude release that takes
+ * adaptive thinking (`thinking.type: "adaptive"` plus `output_config.effort`)
+ * instead of the legacy `thinking: {type: "enabled", budget_tokens}` payload.
+ * An upstream that wants adaptive rejects the budget form with a 400, so this
+ * decides `compat.forceAdaptiveThinking` wherever a model id is all we have.
+ *
+ * Matching is on the family-and-version fragment rather than the whole id, so a
+ * gateway's prefixes and suffixes (`claude-opus-4-6-aipc`,
+ * `claude-fable-5-1:huayi-vertex`) resolve like the bare id. Both separators
+ * Anthropic's gateways use are accepted (`opus-4-7`, `opus-4.7`).
+ *
+ * `packages/providers/scripts/generate-models.ts` stamps the built-in catalog
+ * with this; the model settings page applies it to a model the user types. Keep
+ * it the only definition, so a hand-added id and its catalog twin agree.
+ */
+export function isAnthropicAdaptiveThinkingModel(modelId: string): boolean {
+	const id = modelId.toLowerCase();
+	return (
+		id.includes("opus-4-6") ||
+		id.includes("opus-4.6") ||
+		id.includes("opus-4-7") ||
+		id.includes("opus-4.7") ||
+		id.includes("opus-4-8") ||
+		id.includes("opus-4.8") ||
+		id.includes("opus-5") ||
+		id.includes("opus.5") ||
+		id.includes("sonnet-4-6") ||
+		id.includes("sonnet-4.6") ||
+		id.includes("sonnet-5") ||
+		id.includes("sonnet.5") ||
+		id.includes("fable-5")
+	);
 }
 
 export function clampThinkingLevel<TApi extends Api>(

@@ -160,6 +160,7 @@ export function registerPlanModeTools(pi: ExtensionAPI, planMode: StepPlanModeCo
 	pi.registerTool({
 		name: "exit_plan_mode",
 		label: "Exit plan mode",
+		searchHint: "present plan for approval and start coding (plan mode only)",
 		// The plan body owns its own framing: the Step shell's default body pass
 		// strips blank rows and clips to a five-line budget behind ctrl+o.
 		renderShell: "self",

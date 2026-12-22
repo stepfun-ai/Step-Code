@@ -8,14 +8,18 @@
 
 import type { Dirent } from "node:fs";
 import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
-import { readdir } from "node:fs/promises";
+import { readdir, stat } from "node:fs/promises";
 import { basename, isAbsolute, join, relative } from "node:path";
+import { imageAttachmentStoreForAgentDir } from "../core/attachments/image-store.ts";
+import type { SessionIndex } from "../core/session-index/types.ts";
 import {
 	getDefaultSessionDir,
 	type NewSessionOptions,
 	parseSessionEntries,
+	readSessionListInfo,
 	type SessionHeader,
 	type SessionInfo,
+	type SessionListInfo,
 	type SessionListProgress,
 	SessionManager,
 } from "../core/session-manager.ts";
@@ -137,6 +141,8 @@ export function wrapStepSessionManager(
 	});
 	stepSessionManagerMetadata.set(wrapped, metadata);
 	stepSessionManagerWrappers.set(manager, wrapped);
+	// Step sessions keep images out of history: in `<agentDir>/attachments`, read back per request.
+	if (!manager.getImageAttachmentStore()) manager.setImageAttachmentStore(imageAttachmentStoreForAgentDir(agentDir));
 	return wrapped;
 }
 
@@ -356,6 +362,172 @@ export function listAllStepSessions(
 	return options.recursive === true || (options.recursive !== false && isNativeStepRoot)
 		? listStepSessionRoot(root, options.onProgress)
 		: SessionManager.listAll(root, options.onProgress);
+}
+
+/** Files read at once while a cache refreshes; bounds the transient memory of a cold listing. */
+const SESSION_LIST_CACHE_CONCURRENCY = 4;
+
+/**
+ * One file's row as another source (the session index) last read it, with the
+ * file's byte size and integer-millisecond mtime at that read.
+ */
+export interface StepSessionListSeed {
+	readonly path: string;
+	readonly size: number;
+	readonly mtimeMs: number;
+	readonly info: SessionListInfo;
+}
+
+/** Rows per index page while collecting a seed. */
+const SEED_PAGE_SIZE = 1000;
+
+/**
+ * Every row the session index holds, child-agent sessions included, as seeds
+ * for {@link createStepSessionListCache}. Undefined when the index is degraded:
+ * its fallback scans every file per call, which is the cost the seed avoids.
+ * Rows still being indexed carry no fingerprint and are left out.
+ */
+export async function readSessionIndexListSeed(
+	index: Pick<SessionIndex, "listSessions" | "status">,
+	signal?: AbortSignal,
+): Promise<StepSessionListSeed[] | undefined> {
+	if ((await index.status()).state === "degraded") return undefined;
+	const seeds: StepSessionListSeed[] = [];
+	let cursor: string | undefined;
+	do {
+		if (signal?.aborted) return undefined;
+		const page = await index.listSessions({ limit: SEED_PAGE_SIZE, cursor, includeChildAgents: true }, signal);
+		for (const { source, ...info } of page.sessions) {
+			if (source) seeds.push({ path: info.path, size: source.size, mtimeMs: source.mtimeMs, info });
+		}
+		cursor = page.nextCursor;
+	} while (cursor);
+	return seeds;
+}
+
+/** The rows {@link listAllStepSessions} returns, kept between calls. */
+export interface StepSessionListCache {
+	/**
+	 * Every session below the root, newest first, without `allMessagesText`. A
+	 * file is read again only when its size or modification time changed. A
+	 * call made while a refresh runs gets the next refresh, so it never misses a
+	 * file written before it was made, and calls arriving together share it.
+	 */
+	list(): Promise<SessionListInfo[]>;
+	/** Drop every cached row; the next `list` reads every file again. */
+	clear(): void;
+}
+
+/**
+ * A session listing for a long-lived host. `listAllStepSessions` parses every
+ * file in full on each call and keeps each transcript's text until the call
+ * returns, so a host that lists on every refresh holds about the whole history
+ * in memory each time. This cache rereads only changed files, one parsed line
+ * at a time, a few files at once. Same root and layout as `listAllStepSessions`.
+ */
+export function createStepSessionListCache(
+	options: Pick<StepSessionQueryOptions, "agentDir" | "sessionDir" | "cwd" | "recursive"> & {
+		/**
+		 * Rows read earlier, e.g. from the session index, offered to the first
+		 * refresh only. A file still uses its seed only while its size and mtime
+		 * equal the seed's, so a stale seed costs a read, never a wrong row.
+		 * A seed that fails or resolves undefined is ignored.
+		 */
+		seed?: () => Promise<Iterable<StepSessionListSeed> | undefined>;
+	} = {},
+): StepSessionListCache {
+	const rows = new Map<string, { readonly key: string; readonly info: SessionListInfo | null }>();
+	let seed = options.seed;
+	let running: Promise<SessionListInfo[]> | undefined;
+	let queued: Promise<SessionListInfo[]> | undefined;
+
+	const files = async (): Promise<string[]> => {
+		const root = resolveStepSessionRoot(options);
+		const defaultRoot = join(resolveAgentDir(options.agentDir), "sessions");
+		const nested =
+			options.recursive === true || (options.recursive !== false && resolvePath(root) === resolvePath(defaultRoot));
+		const directories = nested ? await subdirectories(root) : [root];
+		const lists = await Promise.all(directories.map(sessionFilesIn));
+		return lists.flat();
+	};
+
+	const refresh = async (): Promise<SessionListInfo[]> => {
+		const seeding = seed?.().catch(() => undefined);
+		seed = undefined;
+		const [paths, seeded] = await Promise.all([files(), seeding]);
+		const seeds = new Map<string, { readonly key: string; readonly info: SessionListInfo }>();
+		for (const row of seeded ?? []) seeds.set(row.path, { key: `${row.size}:${row.mtimeMs}`, info: row.info });
+		const present = new Set(paths);
+		for (const path of rows.keys()) if (!present.has(path)) rows.delete(path);
+		let next = 0;
+		const worker = async (): Promise<void> => {
+			while (next < paths.length) {
+				const path = paths[next++];
+				let key: string;
+				try {
+					// Whole milliseconds, as the session index records them, so its rows can match.
+					const stats = await stat(path, { bigint: true });
+					key = `${stats.size}:${stats.mtimeMs}`;
+				} catch {
+					rows.delete(path);
+					continue;
+				}
+				if (rows.get(path)?.key === key) continue;
+				const seeded = seeds.get(path);
+				rows.set(path, { key, info: seeded?.key === key ? seeded.info : await readSessionListInfo(path) });
+			}
+		};
+		await Promise.all(Array.from({ length: SESSION_LIST_CACHE_CONCURRENCY }, worker));
+		return paths
+			.flatMap((path) => {
+				const info = rows.get(path)?.info;
+				return info ? [info] : [];
+			})
+			.sort((a, b) => b.modified.getTime() - a.modified.getTime());
+	};
+
+	const start = (): Promise<SessionListInfo[]> => {
+		const current = refresh().finally(() => {
+			if (running === current) running = undefined;
+		});
+		running = current;
+		return current;
+	};
+
+	return {
+		list() {
+			if (!running && !queued) return start();
+			queued ??= (running ?? Promise.resolve([]))
+				.catch(() => undefined)
+				.then(() => {
+					queued = undefined;
+					return start();
+				});
+			return queued;
+		},
+		clear() {
+			rows.clear();
+		},
+	};
+}
+
+async function subdirectories(root: string): Promise<string[]> {
+	try {
+		const entries = await readdir(root, { withFileTypes: true });
+		return entries
+			.filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
+			.map((entry) => join(root, entry.name));
+	} catch {
+		return [];
+	}
+}
+
+async function sessionFilesIn(directory: string): Promise<string[]> {
+	try {
+		return (await readdir(directory)).filter((name) => name.endsWith(".jsonl")).map((name) => join(directory, name));
+	} catch {
+		return [];
+	}
 }
 
 /** Continue the most recent session for a cwd in Step's native per-cwd layout. */

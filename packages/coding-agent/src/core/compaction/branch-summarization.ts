@@ -17,7 +17,7 @@ import {
 } from "../messages.ts";
 import type { ReadonlySessionManager, SessionEntry } from "../session-manager.ts";
 import { completeSummarization, estimateTokens, getSummarizationFailure } from "./compaction.ts";
-import { readSavedRetainedUserMessages } from "./retained-evidence.ts";
+import { resolveSummaryLengthBudget } from "./summary-policy.ts";
 import {
 	computeFileLists,
 	createFileOps,
@@ -162,20 +162,20 @@ function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
 			return entry.message;
 
 		case "custom_message":
-			return createCustomMessage(entry.customType, entry.content, entry.display, entry.details, entry.timestamp);
+			return createCustomMessage(
+				entry.customType,
+				entry.content,
+				entry.display,
+				entry.details,
+				entry.timestamp,
+				entry.id,
+			);
 
 		case "branch_summary":
 			return createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp);
 
-		case "compaction": {
-			const retainedUserMessages = entry.fromHook ? undefined : readSavedRetainedUserMessages(entry.details);
-			return createCompactionSummaryMessage(
-				entry.summary,
-				entry.tokensBefore,
-				entry.timestamp,
-				retainedUserMessages && retainedUserMessages.length > 0 ? retainedUserMessages : undefined,
-			);
-		}
+		case "compaction":
+			return createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp);
 
 		// These don't contribute to conversation content
 		case "thinking_level_change":
@@ -355,14 +355,21 @@ export async function generateBranchSummary(
 	// without running through agent state/events. Retried via completeSummarization
 	// so transient stream drops reuse the configured retry policy.
 	const context = { systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, messages: summarizationMessages };
-	const requestOptions: SimpleStreamOptions = { apiKey, headers, env, signal };
+	const maxTokens = resolveSummaryLengthBudget(model, undefined).requestMaxTokens;
+	const requestOptions: SimpleStreamOptions = {
+		apiKey,
+		headers,
+		env,
+		signal,
+		maxTokens,
+	};
 	const response = await completeSummarization(model, context, requestOptions, streamFn, retry, callbacks);
 
 	// Check if aborted or errored
 	if (response.stopReason === "aborted") {
 		return { aborted: true };
 	}
-	const failure = getSummarizationFailure(response, "Branch summarization");
+	const failure = getSummarizationFailure(response, "Branch summarization", maxTokens);
 	if (failure) {
 		return { error: failure };
 	}

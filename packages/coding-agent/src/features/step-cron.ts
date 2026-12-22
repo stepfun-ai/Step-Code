@@ -22,6 +22,7 @@ import type {
 	ExtensionContext,
 	ExtensionFactory,
 } from "../core/extensions/types.ts";
+import type { StepPermissionMode } from "../step/permissions.ts";
 import type { StepTelemetryProperties, StepTelemetryReporter } from "../step/telemetry.ts";
 import { CronExecutionScope, renderCronExecution } from "./cron-execution.ts";
 
@@ -48,6 +49,35 @@ export const CRON_MAX_TITLE_LENGTH = 200;
 const MAX_PROMPT_LENGTH = CRON_MAX_PROMPT_LENGTH;
 const MAX_CRON_LENGTH = 200;
 const MAX_LOCK_AGE_MS = 60_000;
+
+/**
+ * Session-local event bus channel carrying `{ jobs: number }`, the cron jobs
+ * this session's scheduler holds (session and durable), whenever that count
+ * changes. A host that closes idle sessions keeps one with jobs open: jobs fire
+ * only while their session runs.
+ */
+export const STEP_CRON_JOBS_CHANNEL = "step:cron-jobs";
+/** Event-bus channel: a task this session owns changed state or expiry (`CronTaskChangedEvent`). */
+export const STEP_CRON_TASK_CHANGED_CHANNEL = "step:cron-task-changed";
+/** Event-bus channel: an occurrence was delivered into this session and its run starts (`CronFiredEvent`). */
+export const STEP_CRON_FIRED_CHANNEL = "step:cron-fired";
+
+/** Payload of `STEP_CRON_TASK_CHANGED_CHANNEL`. */
+export interface CronTaskChangedEvent extends CronTaskChange {
+	/** The session that owns the task, when it is known. */
+	readonly sessionId: string | undefined;
+}
+
+/** Payload of `STEP_CRON_FIRED_CHANNEL`. */
+export interface CronFiredEvent {
+	readonly taskId: string;
+	/** The planned firing time; for a manual test run, when it was requested. */
+	readonly scheduledAt: number;
+	readonly firedAt: number;
+	/** A test run the person asked for, not a planned occurrence. */
+	readonly manual: boolean;
+	readonly sessionId: string | undefined;
+}
 
 type TimerHandle = ReturnType<typeof setInterval>;
 
@@ -149,7 +179,7 @@ export interface CronUpdatePatch {
 	prompt?: string;
 	title?: string;
 	inputs?: { skills?: string[] };
-	model?: { provider: string; modelId?: string; thinkingLevel?: string };
+	model?: { provider: string; modelId?: string; thinkingLevel?: string } | null;
 	permissionPreset?: string | null;
 	fullAccessAcknowledged?: boolean | null;
 	delivery?: { lark?: { target: string; format?: "markdown" | "text" } };
@@ -536,6 +566,19 @@ export interface StepCronRuntimeOptions {
 	sendMessage?: (message: CronDelivery) => void;
 	telemetry?: StepTelemetryReporter;
 	warn?: (message: string) => void;
+	/** Called with the number of jobs held whenever it changes. */
+	onJobCount?: (count: number) => void;
+	/**
+	 * Called when a job's occurrence falls due and is delivered into the session,
+	 * before the run starts: `scheduledAt` is the planned firing time, `manual` a
+	 * test run that is not a planned occurrence.
+	 */
+	onFired?: (job: CronJob, scheduledAt: number, manual: boolean) => void;
+	/**
+	 * Called after a stored change to one of this host's tasks moved its state
+	 * (including deletion) or its expiry. Creation is not reported.
+	 */
+	onTaskChanged?: (change: CronTaskChange) => void;
 	/**
 	 * Which records this host delivers and may change.
 	 *
@@ -607,8 +650,16 @@ export class StepCronRuntime {
 	private readonly maxJobs: number;
 	private readonly ownsJob: (job: CronJob) => boolean;
 	private readonly sendMessage: (message: CronDelivery) => void;
+	private readonly onFired: StepCronRuntimeOptions["onFired"];
+	private readonly onTaskChanged: StepCronRuntimeOptions["onTaskChanged"];
+	/** Set while a person's request (update, pause, delete) is being applied. */
+	private changeByUser = false;
+	/** Nesting of `withLatestJobs`; only the outermost call reports task changes. */
+	private changeDepth = 0;
 	private readonly telemetry?: StepTelemetryReporter;
 	private readonly warn: (message: string) => void;
+	private readonly onJobCount?: (count: number) => void;
+	private reportedJobCount = 0;
 	private readonly jobs = new Map<string, CronJob>();
 	private readonly deferred = new Set<string>();
 	private readonly pendingMissed = new Set<string>();
@@ -636,8 +687,11 @@ export class StepCronRuntime {
 		this.maxJobs = options.maxJobs ?? DEFAULT_MAX_JOBS;
 		this.ownsJob = options.ownsJob ?? (() => true);
 		this.sendMessage = options.sendMessage ?? (() => {});
+		this.onFired = options.onFired;
+		this.onTaskChanged = options.onTaskChanged;
 		this.telemetry = options.telemetry;
 		this.warn = options.warn ?? ((message) => console.warn(`[step-cron] ${message}`));
+		this.onJobCount = options.onJobCount;
 	}
 
 	start(cwd: string, trusted: boolean): void {
@@ -655,6 +709,7 @@ export class StepCronRuntime {
 			}
 		}
 		if (this.interval === undefined) this.interval = this.startInterval(() => this.tick(), TICK_INTERVAL_MS);
+		this.reportJobCount();
 	}
 
 	setContext(cwd: string): void {
@@ -774,11 +829,12 @@ export class StepCronRuntime {
 			return { ...next };
 		});
 		this.emit("cron_scheduled", { recurring });
+		this.reportJobCount();
 		return { job, nextFireAt: job.nextFireAt };
 	}
 
 	update(id: string, patch: CronUpdatePatch): CronJob {
-		const job = this.withLatestJobs(() => {
+		const job = this.withUserChange(() => {
 			const current = this.readableJob(id, "update");
 			const next: CronJob = { ...current };
 			if (patch.cron !== undefined) {
@@ -794,7 +850,13 @@ export class StepCronRuntime {
 			}
 			if (patch.title !== undefined) next.title = patch.title.slice(0, CRON_MAX_TITLE_LENGTH);
 			if (patch.inputs !== undefined) next.inputs = { skills: [...(patch.inputs.skills ?? [])] };
-			if (patch.model !== undefined) next.model = { ...patch.model };
+			// `null` clears the field, like `permissionPreset` below. Spreading null
+			// produced `{}`, which the record validator rejects — the whole task then
+			// vanished on the next restart.
+			if (patch.model !== undefined) {
+				if (patch.model === null) delete next.model;
+				else next.model = { ...patch.model };
+			}
 			if (patch.permissionPreset !== undefined) {
 				if (patch.permissionPreset === null) delete next.permissionPreset;
 				else next.permissionPreset = patch.permissionPreset;
@@ -928,6 +990,7 @@ export class StepCronRuntime {
 
 	list(): CronJob[] {
 		this.refreshDurableNow();
+		this.reportJobCount();
 		return [...this.jobs.values()]
 			.filter((job) => this.ownsJob(job))
 			.sort((left, right) => left.nextFireAt - right.nextFireAt || left.id.localeCompare(right.id))
@@ -935,7 +998,7 @@ export class StepCronRuntime {
 	}
 
 	delete(id: string): boolean {
-		const found = this.withLatestJobs(() => {
+		const found = this.withUserChange(() => {
 			const job = this.jobs.get(id);
 			if (!job) return false;
 			// This session's own task, or one nothing can ever run again. A record
@@ -953,6 +1016,7 @@ export class StepCronRuntime {
 			return true;
 		});
 		this.emit("cron_deleted", { found });
+		this.reportJobCount();
 		return found;
 	}
 
@@ -1011,6 +1075,8 @@ export class StepCronRuntime {
 				"storage",
 				`Unable to update cron storage: ${error instanceof Error ? error.message : String(error)}`,
 			);
+		} finally {
+			this.reportJobCount();
 		}
 	}
 
@@ -1031,6 +1097,7 @@ export class StepCronRuntime {
 		this.recoveryPending = false;
 		this.trusted = false;
 		this.durableRefreshAt = Number.NEGATIVE_INFINITY;
+		this.reportJobCount();
 	}
 
 	private loadDurable(trusted: boolean): void {
@@ -1213,6 +1280,7 @@ export class StepCronRuntime {
 	}
 
 	private fire(job: CronJob, now: number, manual = false): void {
+		const scheduledAt = job.nextFireAt;
 		const expires = this.expirationOf(job);
 		const expired = expires !== undefined && now >= expires;
 		let nextFireAt: number | undefined;
@@ -1234,6 +1302,11 @@ export class StepCronRuntime {
 			}
 			this.reportFailure(`delivery:${job.id}`, `Unable to deliver cron ${job.id}: ${message}`);
 			return;
+		}
+		try {
+			this.onFired?.(job, manual ? now : scheduledAt, manual);
+		} catch {
+			// Reporting a delivered occurrence must not turn it into a failed delivery.
 		}
 		this.failures.delete(`delivery:${job.id}`);
 		this.deferred.delete(job.id);
@@ -1333,18 +1406,41 @@ export class StepCronRuntime {
 		for (const id of this.pendingMissed) if (!this.jobs.has(id)) this.pendingMissed.delete(id);
 	}
 
+	/** A change a person asked for: its state and expiry changes are reported with reason `user`. */
+	private withUserChange<T>(mutate: () => T): T {
+		const previous = this.changeByUser;
+		this.changeByUser = true;
+		try {
+			return this.withLatestJobs(mutate);
+		} finally {
+			this.changeByUser = previous;
+		}
+	}
+
 	private withLatestJobs<T>(mutate: () => T): T {
 		const previousJobs = new Map<string, CronJob>([...this.jobs].map(([id, job]) => [id, { ...job }]));
 		const previousDeferred = new Set(this.deferred);
 		const previousMissed = new Set(this.pendingMissed);
+		const outermost = this.changeDepth === 0;
+		this.changeDepth++;
+		// Taken after the stored records are merged in, so only this call's own
+		// change is compared, never one another process saved meanwhile.
+		let before: Map<string, CronTaskState> | undefined;
+		const run = (): T => {
+			if (outermost && this.onTaskChanged) before = this.taskStates();
+			return mutate();
+		};
 		try {
-			if (!this.currentStore) return mutate();
 			let result!: T;
-			this.currentStore.update((stored) => {
-				this.syncDurable(stored);
-				result = mutate();
-				return [...this.jobs.values()].filter((job) => job.durable);
-			});
+			if (!this.currentStore) result = run();
+			else {
+				this.currentStore.update((stored) => {
+					this.syncDurable(stored);
+					result = run();
+					return [...this.jobs.values()].filter((job) => job.durable);
+				});
+			}
+			if (before) this.reportTaskChanges(before);
 			return result;
 		} catch (error) {
 			this.jobs.clear();
@@ -1354,7 +1450,86 @@ export class StepCronRuntime {
 			this.pendingMissed.clear();
 			for (const id of previousMissed) this.pendingMissed.add(id);
 			throw error;
+		} finally {
+			this.changeDepth--;
 		}
+	}
+
+	/** State and expiry of the tasks this host owns. */
+	private taskStates(): Map<string, CronTaskState> {
+		const states = new Map<string, CronTaskState>();
+		for (const job of this.jobs.values()) {
+			if (!this.ownsJob(job)) continue;
+			states.set(job.id, {
+				job: { ...job },
+				state: job.status ?? (job.enabled === false ? "paused" : "enabled"),
+				expiresAt: job.expiresAt,
+			});
+		}
+		return states;
+	}
+
+	/** Report what a stored change did to each task that existed before it. */
+	private reportTaskChanges(before: ReadonlyMap<string, CronTaskState>): void {
+		const report = this.onTaskChanged;
+		if (!report) return;
+		const now = this.readNow();
+		const changes: CronTaskChange[] = [];
+		for (const [id, previous] of before) {
+			const current = this.jobs.get(id);
+			if (!current) {
+				// Records without a status are removed when they finish or expire; only
+				// a removal nobody explains by that is a deletion.
+				const expires = this.expirationOf(previous.job);
+				const state: CronTaskStateValue = this.changeByUser
+					? "deleted"
+					: expires !== undefined && expires <= now
+						? "expired"
+						: !previous.job.recurring
+							? "completed"
+							: "deleted";
+				if (previous.state === state) continue;
+				changes.push(this.stateChange(previous.job, state, now));
+				continue;
+			}
+			const state = current.status ?? (current.enabled === false ? "paused" : "enabled");
+			if (state !== previous.state) changes.push(this.stateChange(current, state, now));
+			if (current.expiresAt !== previous.expiresAt) {
+				changes.push({
+					job: { ...current },
+					field: "expires_at",
+					value: current.expiresAt ?? null,
+					reason: this.changeByUser ? "user" : "unknown",
+					effectiveAt: now,
+				});
+			}
+		}
+		for (const change of changes) {
+			try {
+				report(change);
+			} catch {
+				// Reporting must not undo a change that is already stored.
+			}
+		}
+	}
+
+	private stateChange(job: CronJob, state: CronTaskStateValue, now: number): CronTaskChange {
+		const expires = this.expirationOf(job);
+		return {
+			job: { ...job },
+			field: "state",
+			value: state,
+			reason:
+				state === "expired"
+					? "expired"
+					: state === "completed"
+						? "completed"
+						: this.changeByUser
+							? "user"
+							: "unknown",
+			// An expiry noticed late took effect when the task actually ran out.
+			effectiveAt: state === "expired" && expires !== undefined ? Math.min(expires, now) : now,
+		};
 	}
 
 	private resolveStoragePath(): string | undefined {
@@ -1390,6 +1565,22 @@ export class StepCronRuntime {
 		}
 		const minute = new Date(timestamp).getMinutes();
 		return minute === 0 || minute === 30 ? Math.max(base + 1, timestamp - Math.round(fraction * 90_000)) : timestamp;
+	}
+
+	private reportJobCount(): void {
+		// Only this host's own jobs keep a session alive. `this.jobs` also holds
+		// records other conversations own (they are loaded so they can be written
+		// back unchanged), and counting those let a neighbor's task pin a session
+		// open forever when its host closes idle ones.
+		let count = 0;
+		for (const job of this.jobs.values()) if (this.ownsJob(job)) count++;
+		if (count === this.reportedJobCount) return;
+		this.reportedJobCount = count;
+		try {
+			this.onJobCount?.(count);
+		} catch {
+			// A listener never changes scheduler behavior.
+		}
 	}
 
 	private reportFailure(key: string, message: string): void {
@@ -1460,6 +1651,21 @@ export interface StepCronExtensionOptions {
 	 * ability to schedule work altogether.
 	 */
 	requireApproval?: boolean;
+	/**
+	 * The session's permission mode (`auto` / `confirm`), read when a task is
+	 * changed.
+	 *
+	 * Without it this gate was a third permission system of its own: it asked on
+	 * every scheduled-task change no matter which preset the session ran under, so
+	 * a session set to Full Access still stopped for approval — and a task firing
+	 * unattended could sit on that dialog until its run timed out. A host that
+	 * passes this lets the preset decide, exactly as it decides for every tool
+	 * call: `auto` proceeds, `confirm` asks.
+	 *
+	 * Absent (a CLI, a test host) keeps the old always-ask behaviour, so a host
+	 * that has not opted in cannot lose the gate.
+	 */
+	permissionMode?: () => StepPermissionMode | undefined;
 	/** Register `cron_update`; off for the CLI so its tool surface stays unchanged. */
 	allowUpdate?: boolean;
 	runtime?: CronRuntimeLike;
@@ -1586,11 +1792,17 @@ async function requireCronApproval(
 	action: "create" | "update" | "delete",
 	detail: string,
 ): Promise<void> {
+	// The title follows the broker's convention, `Approve <toolName> [<callId>]`:
+	// the host derives the grant key by stripping `Approve ` / `Dangerous ` and a
+	// trailing call id. A free-form title ("Approve scheduled task update?") kept
+	// its question mark and reached the card as a mixed-language
+	// "是否允许调用 scheduled task update？？".
+	//
 	// `once` marks the dialog as a decision about one scheduled task, so a
 	// standing "allow for this session" cannot silently cover every later
 	// scheduled-task change in the conversation.
 	const approved = await ctx.ui.confirm(
-		`Approve scheduled task ${action}?`,
+		`Approve cron_${action}`,
 		`${detail}\n\nAgent-created scheduled-task changes require your approval.`,
 		{ once: true },
 	);
@@ -1609,7 +1821,15 @@ export function createStepCronExtension(options: StepCronExtensionOptions = {}):
 		 */
 		const approve = (ctx: ExtensionContext, action: "create" | "update" | "delete", detail: string) => {
 			if (!options.requireApproval) return;
+			// No dialog surface is a refusal whatever the preset says: an automatic
+			// mode on a host that cannot ask would otherwise create durable tasks
+			// nobody agreed to. Checked before the mode, so a host that reports both
+			// "auto" and "no UI" cannot slip past it.
 			if (!ctx.hasUI) throw new Error(`Cron ${action} requires user approval, but this host has no dialog surface`);
+			// Otherwise the session's preset decides, as it does for every tool call:
+			// an automatic mode proceeds, a confirming one asks. A host that does not
+			// report a mode keeps the gate (see `permissionMode`).
+			if (options.permissionMode?.() === "auto") return;
 			return requireCronApproval(ctx, action, detail);
 		};
 		const executionScope = options.executionScope ?? new CronExecutionScope();
@@ -1636,10 +1856,12 @@ export function createStepCronExtension(options: StepCronExtensionOptions = {}):
 			executionScope.assertCanMutate(sessionId);
 		};
 		let currentContext: ExtensionContext | undefined;
+		const currentSessionId = () => withLiveContext(currentContext, (ctx) => ctx.sessionManager.getSessionId());
 		const runtime =
 			options.runtime ??
 			new StepCronRuntime({
 				telemetry: options.telemetry,
+				onJobCount: (count) => pi.events?.emit(STEP_CRON_JOBS_CHANNEL, { jobs: count }),
 				// A task belongs to the session that created it.
 				//
 				// Durable records live in the project folder, so every session opened
@@ -1679,6 +1901,19 @@ export function createStepCronExtension(options: StepCronExtensionOptions = {}):
 				warn: (message) => {
 					withLiveContext(currentContext, (ctx) => ctx.ui.notify(message, "warning"));
 				},
+				onTaskChanged: (change) =>
+					pi.events?.emit(STEP_CRON_TASK_CHANGED_CHANNEL, {
+						...change,
+						sessionId: currentSessionId(),
+					} satisfies CronTaskChangedEvent),
+				onFired: (job, scheduledAt, manual) =>
+					pi.events?.emit(STEP_CRON_FIRED_CHANNEL, {
+						taskId: job.id,
+						scheduledAt,
+						firedAt: Date.now(),
+						manual,
+						sessionId: currentSessionId(),
+					} satisfies CronFiredEvent),
 				sendMessage: (delivery) => {
 					if (delivery.kind === "missed") {
 						const jobs = delivery.jobs ?? [];
@@ -1788,6 +2023,8 @@ export function createStepCronExtension(options: StepCronExtensionOptions = {}):
 		pi.registerTool({
 			name: "cron_create",
 			label: "Create cron job",
+			shouldDefer: true,
+			searchHint: "create a scheduled cron job",
 			description: `Schedule a five-field local-time cron job (up to 50 jobs). Jobs fire only while StepCode is running and idle, after pending user input. Durable jobs (durable:true) persist under .stepcode/cron and belong to the conversation that created them: they keep firing after a restart of that same conversation (--resume / --continue) and stay invisible to other conversations in the same folder. Session jobs die with the process. Recurring jobs (recurring:true, default) expire after seven days as a runaway guard. Invalid expressions are rejected before the tool records anything.
 
 When NOT to use: cron_create is for calendar or expression-based triggers that repeat or must survive a restart. For fanning work out to many subagents on schedule, cron_create only injects a follow-up prompt on trigger; the subsequent turn is where you would call workflow (with its own opt-in). For a multi-turn objective that should persist without a fixed calendar, use create_goal instead.
@@ -1826,6 +2063,8 @@ Scheduling: recurring jobs get a stable task-ID offset of up to 30 minutes late,
 		pi.registerTool({
 			name: "cron_list",
 			label: "List cron jobs",
+			shouldDefer: true,
+			searchHint: "list active cron jobs",
 			description: "List scheduled cron jobs and their next fire times.",
 			promptSnippet: "List scheduled cron jobs",
 			parameters: Type.Object({}),
@@ -1838,6 +2077,8 @@ Scheduling: recurring jobs get a stable task-ID offset of up to 30 minutes late,
 		pi.registerTool({
 			name: "cron_delete",
 			label: "Delete cron job",
+			shouldDefer: true,
+			searchHint: "cancel a scheduled cron job",
 			description: "Delete a scheduled cron job by id.",
 			promptSnippet: "Delete a scheduled cron job",
 			parameters: CronDeleteParams,
@@ -1854,6 +2095,8 @@ Scheduling: recurring jobs get a stable task-ID offset of up to 30 minutes late,
 			pi.registerTool({
 				name: "cron_update",
 				label: "Update cron job",
+				shouldDefer: true,
+				searchHint: "update a scheduled cron job",
 				description: "Update a scheduled cron job: title, expression, prompt, skills, enabled/paused, or expiry.",
 				promptSnippet: "Update a scheduled cron job",
 				parameters: CronUpdateParams,
@@ -1913,3 +2156,22 @@ export const stepCronExtensionInline = {
 	factory: createStepCronExtension(),
 	hidden: true,
 } as const;
+
+type CronTaskStateValue = CronJobStatus | "deleted";
+
+interface CronTaskState {
+	job: CronJob;
+	state: CronTaskStateValue;
+	expiresAt: number | undefined;
+}
+
+/** One reported change to a task: its state (deletion included) or its expiry. */
+export interface CronTaskChange {
+	readonly job: CronJob;
+	readonly field: "state" | "expires_at";
+	/** The new state, the new expiry, or null when the task no longer expires. */
+	readonly value: string | number | null;
+	readonly reason: "user" | "expired" | "completed" | "unknown";
+	/** When the change took effect. */
+	readonly effectiveAt: number;
+}

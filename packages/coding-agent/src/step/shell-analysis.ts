@@ -19,16 +19,85 @@ export type ShellWord =
 	| { assignmentTarget: string; requiresAssignmentContext: boolean; assignmentCommand?: string }
 	| undefined;
 
+/**
+ * Directory changes in effect for a command, outermost first: each entry is a
+ * literal `cd`/`pushd` operand (possibly `~`-relative), or `undefined` when the
+ * new directory cannot be known statically (`cd "$DIR"`, `cd -`, `popd`).
+ */
+export type ShellDirectoryChain = readonly (string | undefined)[];
+
+/**
+ * A path-like word as far as static inspection can see it: the literal value,
+ * or for a dynamic word (expansion, filename glob) only its static leading text.
+ */
+export interface ShellPathWord {
+	value?: string;
+	prefix?: string;
+}
+
+/** An output redirection that can create or modify the named file. */
+export interface ShellWrite {
+	target: ShellPathWord;
+	cd?: ShellDirectoryChain;
+}
+
 export interface ShellInvocation {
 	words: ShellWord[];
 	input?: ShellInput;
 	pipelineInput?: ShellInvocation;
+	/** Static leading text of dynamic words, parallel to `words`; present only when one has any. */
+	staticPrefixes?: (string | undefined)[];
+	/** Literal directory changes that precede this command in the same shell; omitted when none. */
+	cd?: ShellDirectoryChain;
 }
 
 export interface ShellInspection {
 	commands: ShellInvocation[];
 	arrayVariables: Set<string>;
+	/**
+	 * Output redirections (`>`, `>>`, `>|`, `&>`, `&>>`, `<>`, `N>`, `>&file`),
+	 * including those on compound commands and name-less commands (`> file`).
+	 * Descriptor duplication (`2>&1`, `>&2`) is not a write. This is static
+	 * inspection: a target built at run time is reported only by its prefix.
+	 */
+	writes: ShellWrite[];
 	unresolved?: string;
+}
+
+const WRITE_REDIRECT_OPERATORS = new Set([">", ">>", ">|", "&>", "&>>", "<>"]);
+
+/** Static text that still names a location: the leading text up to the first filename-expansion character. */
+function staticPathPrefix(prefix: string): string | undefined {
+	const cut = prefix.search(/[*?[]/u);
+	const value = cut < 0 ? prefix : prefix.slice(0, cut);
+	return value.length > 0 ? value : undefined;
+}
+
+function pathWord(word: InspectedWord): ShellPathWord {
+	if (word.value !== undefined) return { value: word.value };
+	const prefix = staticPathPrefix(word.prefix);
+	return prefix === undefined ? {} : { prefix };
+}
+
+/** The directory a `cd`/`pushd`/`popd` invocation moves to, or `undefined` when unknown. */
+function directoryChange(words: readonly ShellWord[]): { changes: boolean; directory?: string } {
+	const name = words[0];
+	if (name === "popd") return { changes: true };
+	if (name !== "cd" && name !== "pushd") return { changes: false };
+	let index = 1;
+	while (index < words.length) {
+		const word = words[index];
+		if (word === "--") {
+			index += 1;
+			break;
+		}
+		if (typeof word !== "string" || !/^-[LPe@]+$/u.test(word)) break;
+		index += 1;
+	}
+	if (index >= words.length) return name === "cd" ? { changes: true, directory: "~" } : { changes: true };
+	const operand = words[index];
+	if (typeof operand !== "string" || operand === "-" || /^[+-]\d/u.test(operand)) return { changes: true };
+	return { changes: true, directory: operand };
 }
 
 const MAX_SOURCE_LENGTH = 128_000;
@@ -74,8 +143,30 @@ function unsupportedNode(_node: never): never {
 /** Preserve shell syntax roles without evaluating variables, programs, or command-specific options. */
 export function inspectShellScript(source: string): ShellInspection {
 	const arrayVariables = new Set<string>();
-	const result: ShellInspection = { commands: [], arrayVariables };
+	const result: ShellInspection = { commands: [], arrayVariables, writes: [] };
 	let visited = 0;
+	// Directory changes of the current shell context. Subshells, pipeline
+	// elements, and substitutions restore it; branches keep the change of the
+	// last branch that made one, so a conditional `cd` is assumed to run.
+	let directory: ShellDirectoryChain = [];
+	const isolated = <T>(visit: () => T): T => {
+		const saved = directory;
+		try {
+			return visit();
+		} finally {
+			directory = saved;
+		}
+	};
+	const branches = (visits: readonly (() => void)[]): void => {
+		const start = directory;
+		let changed = start;
+		for (const visit of visits) {
+			directory = start;
+			visit();
+			if (directory !== start) changed = directory;
+		}
+		directory = changed;
+	};
 	let parsedLength = 0;
 	const heredocs = new Map<string, Redirect[]>();
 	const untrustedRedirects = new Set<Redirect>();
@@ -142,8 +233,10 @@ export function inspectShellScript(source: string): ShellInspection {
 				case "ProcessSubstitution": {
 					const closing = part.text.startsWith("`") ? "`" : part.text.startsWith("${") ? "}" : ")";
 					if (!part.text.endsWith(closing)) unknown("Nested shell boundary could not be verified");
-					if (part.script) visitScript(part.script, ownerSource, depth + 1);
-					else unknown("Nested shell syntax could not be fully parsed");
+					if (part.script) {
+						const script = part.script;
+						isolated(() => visitScript(script, ownerSource, depth + 1));
+					} else unknown("Nested shell syntax could not be fully parsed");
 					maySplit = !quoted;
 					break;
 				}
@@ -258,8 +351,10 @@ export function inspectShellScript(source: string): ShellInspection {
 				if (expression.parts) visitParts(expression.parts, ownerSource, depth + 1);
 				break;
 			case "ArithmeticCommandExpansion":
-				if (expression.script) visitScript(expression.script, ownerSource, depth + 1);
-				else unknown("Nested shell arithmetic could not be fully parsed");
+				if (expression.script) {
+					const script = expression.script;
+					isolated(() => visitScript(script, ownerSource, depth + 1));
+				} else unknown("Nested shell arithmetic could not be fully parsed");
 				break;
 			default:
 				unsupportedNode(expression);
@@ -325,8 +420,17 @@ export function inspectShellScript(source: string): ShellInspection {
 				text = redirect.body ? visitWord(redirect.body, ownerSource, depth + 1, true) : redirect.content;
 				if (text !== undefined && redirect.operator === "<<-") text = text.replace(/^\t+/gm, "");
 			} else if (redirect.target) {
-				const value = visitWord(redirect.target, ownerSource, depth + 1, redirect.operator === "<<<");
+				const target = inspectWord(redirect.target, ownerSource, depth + 1, redirect.operator === "<<<");
+				const value = target.value;
 				if (redirect.operator === "<<<" && value !== undefined) text = `${value}\n`;
+				// `>&word` writes a file unless the word names a descriptor (`>&2`, `>&2-`, `>&-`).
+				const writes =
+					WRITE_REDIRECT_OPERATORS.has(redirect.operator) ||
+					(redirect.operator === ">&" && !/^(?:\d+-?|-)$/u.test(value ?? target.prefix));
+				if (writes) {
+					const path = pathWord(target);
+					result.writes.push(directory.length > 0 ? { target: path, cd: directory } : { target: path });
+				}
 			}
 			if (
 				(redirect.fileDescriptor === undefined || redirect.fileDescriptor === 0) &&
@@ -352,9 +456,12 @@ export function inspectShellScript(source: string): ShellInspection {
 				for (const assignment of node.prefix) visitAssignment(assignment, ownerSource, depth + 1);
 				const directInput = visitRedirects(node.redirects, ownerSource, depth + 1, input);
 				if (!node.name) return undefined;
-				const words = [node.name, ...node.suffix].map((word): ShellWord => {
+				const staticPrefixes: (string | undefined)[] = [];
+				const words = [node.name, ...node.suffix].map((word, index): ShellWord => {
 					const inspected = inspectWord(word, ownerSource, depth + 1);
 					if (inspected.value !== undefined) return inspected.value;
+					const prefix = staticPathPrefix(inspected.prefix);
+					if (prefix !== undefined) staticPrefixes[index] = prefix;
 					const assignment = /^([A-Za-z_][A-Za-z0-9_]*)\+?=/u.exec(inspected.prefix);
 					if (!assignment) return undefined;
 					return {
@@ -385,6 +492,12 @@ export function inspectShellScript(source: string): ShellInspection {
 				const invocation: ShellInvocation = { words };
 				if (directInput) invocation.input = directInput;
 				if (pipelineInput) invocation.pipelineInput = pipelineInput;
+				if (staticPrefixes.length > 0) {
+					invocation.staticPrefixes = Array.from({ length: words.length }, (_, index) => staticPrefixes[index]);
+				}
+				if (directory.length > 0) invocation.cd = directory;
+				const change = directoryChange(words);
+				if (change.changes) directory = [...directory, change.directory];
 				result.commands.push(invocation);
 				return invocation;
 			}
@@ -398,14 +511,12 @@ export function inspectShellScript(source: string): ShellInspection {
 				);
 			case "Pipeline": {
 				let previous = pipelineInput;
+				// Each element of a multi-command pipeline runs in its own subshell.
+				const subshell = node.commands.length > 1;
 				for (let index = 0; index < node.commands.length; index += 1) {
-					previous = visitNode(
-						node.commands[index]!,
-						ownerSource,
-						depth + 1,
-						index === 0 ? input : undefined,
-						previous,
-					) ?? {
+					const visitElement = () =>
+						visitNode(node.commands[index]!, ownerSource, depth + 1, index === 0 ? input : undefined, previous);
+					previous = (subshell ? isolated(visitElement) : visitElement()) ?? {
 						words: [undefined],
 					};
 				}
@@ -415,11 +526,15 @@ export function inspectShellScript(source: string): ShellInspection {
 			case "CompoundList":
 				for (const command of node.commands) visitNode(command, ownerSource, depth + 1, input, pipelineInput);
 				break;
-			case "If":
+			case "If": {
 				visitNode(node.clause, ownerSource, depth + 1, input, pipelineInput);
-				visitNode(node.then, ownerSource, depth + 1, input, pipelineInput);
-				if (node.else) visitNode(node.else, ownerSource, depth + 1, input, pipelineInput);
+				const alternative = node.else;
+				branches([
+					() => visitNode(node.then, ownerSource, depth + 1, input, pipelineInput),
+					...(alternative ? [() => visitNode(alternative, ownerSource, depth + 1, input, pipelineInput)] : []),
+				]);
 				break;
+			}
 			case "For":
 			case "Select":
 				for (const word of node.wordlist) visitWord(word, ownerSource, depth + 1);
@@ -430,25 +545,26 @@ export function inspectShellScript(source: string): ShellInspection {
 				visitNode(node.body, ownerSource, depth + 1, input, pipelineInput);
 				break;
 			case "Function":
-			case "Coproc":
-				visitNode(
-					node.body,
-					ownerSource,
-					depth + 1,
-					visitRedirects(node.redirects, ownerSource, depth + 1, input),
-					pipelineInput,
-				);
+			case "Coproc": {
+				const bodyInput = visitRedirects(node.redirects, ownerSource, depth + 1, input);
+				// A function body runs when called, and a coprocess in a subshell.
+				isolated(() => visitNode(node.body, ownerSource, depth + 1, bodyInput, pipelineInput));
 				break;
+			}
 			case "Subshell":
+				isolated(() => visitNode(node.body, ownerSource, depth + 1, input, pipelineInput));
+				break;
 			case "BraceGroup":
 				visitNode(node.body, ownerSource, depth + 1, input, pipelineInput);
 				break;
 			case "Case":
 				visitWord(node.word, ownerSource, depth + 1);
-				for (const item of node.items) {
-					for (const word of item.pattern) visitWord(word, ownerSource, depth + 1);
-					visitNode(item.body, ownerSource, depth + 1, input, pipelineInput);
-				}
+				branches(
+					node.items.map((item) => () => {
+						for (const word of item.pattern) visitWord(word, ownerSource, depth + 1);
+						visitNode(item.body, ownerSource, depth + 1, input, pipelineInput);
+					}),
+				);
 				break;
 			case "ArithmeticFor":
 				if (node.initialize) visitArithmetic(node.initialize, ownerSource, depth + 1);

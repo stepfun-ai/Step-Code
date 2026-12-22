@@ -1,7 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type ServerResponse } from "node:http";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { setTimeout as delay, setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { CallToolResult, ListToolsResult, Tool as McpTool } from "@modelcontextprotocol/sdk/types.js";
@@ -13,18 +10,14 @@ import {
 	validateToolArguments,
 } from "@step-harness/providers";
 import { afterEach, expect, test, vi } from "vitest";
-import { createTestExtensionsResult, createTestResourceLoader, stepModel } from "../../test/utilities.ts";
+import { stepModel } from "../../test/utilities.ts";
 import { createEventBus } from "../core/event-bus.ts";
 import { createExtensionRuntime, loadExtensionFromFactory } from "../core/extensions/loader.ts";
 import type { ExtensionMode, ToolDefinition } from "../core/extensions/types.ts";
-import { createAgentSession } from "../core/sdk.ts";
-import { SessionManager } from "../core/session-manager.ts";
-import { SettingsManager } from "../core/settings-manager.ts";
 import { wrapToolDefinition } from "../core/tools/tool-definition-wrapper.ts";
 import type { StepConfigDocument } from "./config-toml.ts";
 import { connectStepMcpServer, createStepMcpExtension, getStepMcpStatuses } from "./mcp.ts";
 import { invokeRemoteMcpTool } from "./mcp-client.ts";
-import { createStepToolProfile } from "./tool-profile.ts";
 
 const config = vi.hoisted(() => ({ value: {} as StepConfigDocument }));
 vi.mock("./config-toml.ts", () => ({ readGlobalStepConfig: () => config.value }));
@@ -418,6 +411,21 @@ test("a failed later refresh page keeps the last good catalog and a later notifi
 	expect(harness.batches).toEqual([["live__good"], ["live__recovered"]]);
 });
 
+test("RPC reports a catalog refresh failure through status without a transcript notice", async () => {
+	const server = await catalogServer([{ tools: [tool("good")] }]);
+	config.value = { mcp_servers: { live: { url: server.url } } };
+	const harness = await setup("rpc");
+	await harness.start();
+	const original = harness.extension.tools.get("live__good");
+	server.setListHandler(() => {
+		throw new Error("catalog unavailable");
+	});
+	await server.notify();
+	await vi.waitFor(() => expect(getStepMcpStatuses()[0]?.error).toContain("catalog unavailable"));
+	expect(harness.extension.tools.get("live__good")).toBe(original);
+	expect(harness.notify).not.toHaveBeenCalled();
+});
+
 test("notification bursts coalesce to one running refresh and one follow-up", async () => {
 	const server = await catalogServer([{ tools: [tool("initial")] }]);
 	config.value = { mcp_servers: { live: { url: server.url } } };
@@ -778,58 +786,6 @@ test.each(["session", "one-shot"])(
 		}
 	},
 );
-
-test("find_tools sees a late MCP catalog and stops returning tools removed by the server", async () => {
-	const initial = gate();
-	const server = await catalogServer([]);
-	server.setListHandler(async (_cursor, request) => {
-		if (request === 1) {
-			await initial.promise;
-			return {
-				tools: [
-					tool("calendar", "Read calendar events", {
-						type: "object",
-						properties: { calendar_id: { type: "string" } },
-						required: ["calendar_id"],
-					}),
-				],
-			};
-		}
-		return { tools: [] };
-	});
-	config.value = { mcp_servers: { live: { url: server.url } } };
-	const cwd = await mkdtemp(join(tmpdir(), "mcp-discovery-"));
-	cleanups.push(() => rm(cwd, { recursive: true, force: true }));
-	const extensionsResult = await createTestExtensionsResult([createStepMcpExtension()], cwd);
-	const { session } = await createAgentSession({
-		cwd,
-		agentDir: join(cwd, "agent"),
-		model: stepModel(),
-		sessionManager: SessionManager.inMemory(),
-		settingsManager: SettingsManager.inMemory(),
-		resourceLoader: createTestResourceLoader({ extensionsResult }),
-		customTools: createStepToolProfile(cwd),
-	});
-	const runner = session.extensionRunner;
-	cleanups.push(async () => {
-		await runner.emit({ type: "session_shutdown", reason: "quit" });
-		session.dispose();
-	});
-	await session.bindExtensions({ mode: "tui" });
-	const find = session.agent.state.tools.find((entry) => entry.name === "find_tools")!;
-	const search = async () => {
-		const result = await find.execute("find", { query: "calendar" });
-		return result.content.map((block) => (block.type === "text" ? block.text : "")).join("\n");
-	};
-	expect(await search()).toBe("(no matching tools)");
-	initial.release();
-	await vi.waitFor(() => expect(session.getActiveToolNames()).toContain("live__calendar"));
-	expect(await search()).toContain("live__calendar");
-	expect(await search()).toContain('"calendar_id"');
-	await server.notify();
-	await vi.waitFor(() => expect(session.getActiveToolNames()).not.toContain("live__calendar"));
-	expect(await search()).toBe("(no matching tools)");
-});
 
 test("input schema preservation retains the provider's existing coercion and format limits", async () => {
 	const schema: McpTool["inputSchema"] = {

@@ -32,6 +32,11 @@ export interface RequestUsageProvenance {
 	durationMs?: number;
 	/** Time to the first stream event. Absent means no event ever arrived. */
 	ttftMs?: number | null;
+	/**
+	 * Time to the first visible token: a non-empty text/thinking delta or the
+	 * tool call's start. Absent on records written before it was measured.
+	 */
+	firstTokenMs?: number | null;
 	/** `ok`, or which side of the wire failed; a user stop is a transport outcome. */
 	outcome?: "ok" | "http_error" | "transport_error";
 	/**
@@ -45,6 +50,12 @@ export interface RequestUsageProvenance {
 	 * when no response arrived at all.
 	 */
 	transportAttempts?: number;
+	/**
+	 * Gateway trace ids (`x-trace-id`) of those responses, in order; the last one
+	 * belongs to the response that settled the request. Absent when the upstream
+	 * sends none (third-party providers do not).
+	 */
+	traceIds?: string[];
 }
 
 /** Why a request that produced no conversation reply was made. */

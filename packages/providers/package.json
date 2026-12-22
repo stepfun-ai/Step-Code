@@ -52,6 +52,7 @@
 	},
 	"dependencies": {
 		"@anthropic-ai/sdk": "0.91.1",
+		"@google/genai": "2.32.0",
 		"@step-harness/telemetry": "^0.84.4",
 		"http-proxy-agent": "7.0.2",
 		"https-proxy-agent": "7.0.6",
@@ -69,6 +70,11 @@
 	],
 	"author": "Mario Zechner",
 	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/stepfun-ai/Step-Code.git",
+		"directory": "packages/providers"
+	},
 	"engines": {
 		"node": ">=22.19.0"
 	},

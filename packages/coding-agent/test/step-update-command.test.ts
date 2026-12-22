@@ -32,6 +32,24 @@ describe("Step update command", () => {
 		expect(fetchImpl).not.toHaveBeenCalled();
 	});
 
+	test("refuses to self-update an npm-managed install", async () => {
+		const fetchImpl = vi.fn<typeof fetch>();
+		const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+		try {
+			const exitCode = await runStepUpdateCommand({
+				version: "0.4.0",
+				executablePath: "/usr/lib/node_modules/@stepfun/stepcode-linux-x64/vendor/step",
+				env: { STEPCODE_INSTALL_METHOD: "npm" },
+				fetchImpl,
+			});
+			expect(exitCode).toBe(1);
+			expect(fetchImpl).not.toHaveBeenCalled();
+			expect(stderr).toHaveBeenCalledWith(expect.stringContaining("npm install -g @stepfun/stepcode@0.4.0"));
+		} finally {
+			stderr.mockRestore();
+		}
+	});
+
 	test.skipIf(process.platform === "win32").each([0, 7])(
 		"runs the new binary's preparation after upgrade and keeps Step when optional setup exits %s",
 		async (setupExitCode) => {
@@ -88,10 +106,90 @@ esac
 			}
 		},
 	);
+
+	test.skipIf(process.platform !== "win32")(
+		"updates from a non-ANSI path with polluted PSModulePath without loading Windows PowerShell modules",
+		async () => {
+			const root = await mkdtemp(join(tmpdir(), "step-upgrade-windows-𠮷-"));
+			const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+			try {
+				const release = join(root, "release");
+				const installed = join(root, "installed");
+				const moduleDir = join(root, "modules");
+				const archiveModuleDir = join(moduleDir, "Microsoft.PowerShell.Archive");
+				await mkdir(release);
+				await mkdir(installed);
+				await mkdir(archiveModuleDir, { recursive: true });
+				await writeFile(
+					join(archiveModuleDir, "Microsoft.PowerShell.Archive.psm1"),
+					"throw 'Windows PowerShell Archive module must not be loaded'\n",
+				);
+				await writeFile(
+					join(archiveModuleDir, "Microsoft.PowerShell.Archive.psd1"),
+					"@{\n RootModule = 'Microsoft.PowerShell.Archive.psm1'\n ModuleVersion = '1.0.0'\n GUID = '11111111-1111-1111-1111-111111111111'\n}\n",
+				);
+				vi.stubEnv("PSModulePath", moduleDir);
+				vi.stubEnv("TEMP", root);
+				vi.stubEnv("TMP", root);
+
+				const executablePath = join(installed, "step.exe");
+				await writeFile(executablePath, "old");
+				const binary = join(release, "step.exe");
+				await copyFile(process.execPath, binary);
+				const archivePath = join(root, "release.zip");
+				const zipped = spawnSync(
+					resolveWindowsTarCommand({ SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR }),
+					["--format", "zip", "-cf", "release.zip", "-C", "release", "step.exe"],
+					{ cwd: root, encoding: "utf8" },
+				);
+				expect(zipped.status).toBe(0);
+
+				const targetVersion = normalizeStepStableVersion(process.version);
+				if (!targetVersion) throw new Error("Node version must be a stable semantic version");
+				const archive = await readFile(archivePath);
+				const target = `windows-${process.arch}`;
+				const url = "https://releases.example.test/release.zip";
+				const manifest = {
+					version: targetVersion,
+					packages: { [target]: url },
+					checksums: { [target]: createHash("sha256").update(archive).digest("hex") },
+				};
+				const fetchImpl = vi
+					.fn<typeof fetch>()
+					.mockImplementation(async (input) =>
+						String(input) === url ? new Response(archive) : Response.json(manifest),
+					);
+
+				expect(
+					await runStepUpdateCommand({
+						version: targetVersion,
+						executablePath,
+						env: {
+							SystemRoot: process.env.SystemRoot,
+							WINDIR: process.env.WINDIR,
+							PATH: process.env.PATH,
+							TEMP: process.env.TEMP,
+							TMP: process.env.TMP,
+							PSModulePath: moduleDir,
+						},
+						fetchImpl,
+					}),
+				).toBe(0);
+				const version = spawnSync(executablePath, ["--version"], { encoding: "utf8" });
+				expect(version.status).toBe(0);
+				expect(normalizeStepStableVersion(version.stdout.trim())).toBe(targetVersion);
+			} finally {
+				vi.unstubAllEnvs();
+				stderr.mockRestore();
+				await rm(root, { recursive: true, force: true });
+			}
+		},
+	);
 });
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { resolveWindowsTarCommand } from "../src/utils/archive.ts";

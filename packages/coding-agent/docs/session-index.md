@@ -80,6 +80,14 @@ const page = await index.listSessions({ cwd, limit: 50 });
 await index.close();
 ```
 
+`listSessions` rows carry `source: { size, mtimeMs }`, the file as the index last read it (integer milliseconds, as
+`stat(path, { bigint: true })` reports them), for fully indexed files; `includeChildAgents: true` adds child-agent
+rows, marked with `origin`. The list is only as fresh as the pre-query pass above: an append to an older file in an
+unchanged directory, or a deleted file, waits for the next reconcile. A caller that needs an exact listing stats each
+file and uses a row only while its fingerprint matches; `readSessionIndexListSeed(index)` collects every row in that
+form for `createStepSessionListCache({ seed })`, which a long-lived host uses so its first listing after a start
+parses only files changed since they were indexed. The `sessions.list` host method never exposes `source`.
+
 `SessionManager.setFilePersistedListener()` reports `create`, `append`, and `rewrite` after each successful write. Listener errors are ignored; the next reconcile repairs any missed update. `attachSessionIndex()` sets that listener; `withSessionIndex()` wraps a `SessionManagerFactory` so created, opened, forked, and resumed managers are attached (in-memory managers have no file and are left alone).
 
 ## Host methods

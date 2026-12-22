@@ -62,6 +62,27 @@ export function estimateTextTokens(text: string): number {
 	return Math.ceil(textUtf8ByteLength(text) / BYTES_PER_TOKEN);
 }
 
+/**
+ * Longest prefix of `text` that fits `tokens`, cut on a code-point boundary.
+ *
+ * The counterpart of {@link estimateTextTokens} for callers that must bound what they send — a
+ * re-attached skill file, for instance — without cutting a character in half.
+ */
+export function truncateTextToTokens(text: string, tokens: number): string {
+	if (tokens <= 0) return "";
+	if (estimateTextTokens(text) <= tokens) return text;
+	const maxBytes = tokens * BYTES_PER_TOKEN;
+	let bytes = 0;
+	let end = 0;
+	for (const character of text) {
+		const codePoint = character.codePointAt(0) ?? 0;
+		bytes += codePoint < 0x80 ? 1 : codePoint < 0x800 ? 2 : codePoint < 0x10000 ? 3 : 4;
+		if (bytes > maxBytes) break;
+		end += character.length;
+	}
+	return text.slice(0, end);
+}
+
 export function estimateTextAndImageContentTokens(content: string | Array<TextContent | ImageContent>): number {
 	if (typeof content === "string") return estimateTextTokens(content);
 

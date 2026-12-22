@@ -12,6 +12,7 @@ import type { AgentSessionEvent } from "../core/agent-session.ts";
 import type { AgentSessionRuntimeHost } from "../core/agent-session-runtime.ts";
 import type { ModelQueueState } from "../core/model-fetch.ts";
 import { flushRawStdout, waitForRawStdoutBackpressure, writeRawStdout } from "../core/output-guard.ts";
+import type { AgentRunFailure } from "../core/run-failure.ts";
 import { type ExternalPlanHandoff, readExternalPlanHandoff } from "../features/plan-handoff.ts";
 import { killTrackedDetachedChildren } from "../utils/shell.ts";
 import {
@@ -144,6 +145,13 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntimeHost, options
 	const { mode, messages = [], initialMessage, initialImages } = options;
 	let exitCode = 0;
 	let session = runtimeHost.session;
+	// The session this run was launched on, so a verdict about the transcript is not
+	// given after an extension swapped it.
+	const launchedSession = session;
+	// What this run wrote. The transcript cannot answer that: a resumed session opens
+	// with an answer an earlier run produced, and a prompt a hook intercepts writes
+	// nothing at all, while automatic compaction can replace the list mid-run.
+	let lastRunMessage: AgentMessage | undefined;
 	let unsubscribe: (() => void) | undefined;
 	let unsubscribeBackpressure: (() => void) | undefined;
 	let disposed = false;
@@ -155,6 +163,9 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntimeHost, options
 	// Sticky across native retries and runtime rebinds: the completion check
 	// must never resume past a terminal denial, assistant error, or abort.
 	let assistantFailure: AssistantMessage | undefined;
+	// The latest prompt's settled failure. Unlike assistantFailure, this is reset
+	// when an explicit later prompt starts so a recovered run keeps its own result.
+	let settledFailure: AgentRunFailure | undefined;
 	// Sticky for automatic feedback, including after explicit caller messages.
 	let externalApprovalRequired = false;
 	// Only a handoff from the latest prompt excuses missing final output.
@@ -207,6 +218,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntimeHost, options
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
 		session = nextSession;
+		lastRunMessage = undefined;
 		// completion-check owns the bounded follow-up for missing output. Running the
 		// generic recovery too would add a second model call and consume its budget.
 		session.setIncompleteTurnRecoveryEnabled(completionAttempts === undefined);
@@ -216,6 +228,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntimeHost, options
 		latestPromptHasExternalHandoff = false;
 		latestExternalHandoffText = "";
 		unsubscribe = session.subscribe((event) => {
+			if (event.type === "agent_settled" && event.failure) settledFailure = event.failure;
 			const block = getTerminatingBlock(event);
 			if (block) terminatingBlocks.push(block);
 			const handoff = getExternalPlanHandoff(event);
@@ -226,8 +239,11 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntimeHost, options
 			}
 			// Only a completion check reads this, and it owns missing output: an empty
 			// turn is its follow-up's input, not this invocation's failure.
-			if (event.type === "message_end")
+			if (event.type === "message_end") {
+				// A custom message is context the turn carries, not something it said.
+				if (event.message.role !== "custom") lastRunMessage = event.message;
 				assistantFailure ??= getAssistantFailure(event.message, { includeIncomplete: false });
+			}
 			if (mode === "json") {
 				// The projection decides what a record contains; a caller that filters
 				// first would be a second, silently divergent policy.
@@ -315,13 +331,17 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntimeHost, options
 			console.error(`Available tools: ${unknownSelectors.knownTools.join(", ") || "(none)"}`);
 		}
 
-		const terminalOutcome = () => disposed || terminatingBlocks.length > 0 || assistantFailure !== undefined;
+		const terminalOutcome = () =>
+			disposed || terminatingBlocks.length > 0 || assistantFailure !== undefined || settledFailure !== undefined;
 		// A plan handoff suppresses automatic feedback, not explicit caller input.
 		const automaticCompletionBlocked = () => terminalOutcome() || externalApprovalRequired;
 		if (initialMessage && !(completionAttempts !== undefined && terminalOutcome())) {
 			latestPromptHasExternalHandoff = false;
+			settledFailure = undefined;
 			await session.prompt(initialMessage, { images: initialImages });
-			assistantFailure ??= getAssistantFailure(session.state.messages.at(-1), { includeIncomplete: false });
+			assistantFailure ??= getAssistantFailure(lastRunMessage, {
+				includeIncomplete: false,
+			});
 		}
 
 		// Keep all explicit user messages in order; the completion budget is for
@@ -329,14 +349,19 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntimeHost, options
 		for (const message of messages) {
 			if (completionAttempts !== undefined && terminalOutcome()) break;
 			latestPromptHasExternalHandoff = false;
+			settledFailure = undefined;
 			await session.prompt(message);
-			assistantFailure ??= getAssistantFailure(session.state.messages.at(-1), { includeIncomplete: false });
+			assistantFailure ??= getAssistantFailure(lastRunMessage, {
+				includeIncomplete: false,
+			});
 		}
 
 		if (completionAttempts !== undefined) {
 			// A completion check owns missing output here, so an empty turn is its
 			// bounded follow-up's input rather than this invocation's failure.
-			assistantFailure ??= getAssistantFailure(session.state.messages.at(-1), { includeIncomplete: false });
+			assistantFailure ??= getAssistantFailure(lastRunMessage, {
+				includeIncomplete: false,
+			});
 			for (let attempt = 0; attempt <= completionAttempts && !automaticCompletionBlocked(); attempt++) {
 				// Extension commands may explicitly replace the runtime. Keep normal
 				// rebinding intact, but never carry automatic feedback to a new session.
@@ -357,7 +382,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntimeHost, options
 				}
 				if (automaticCompletionBlocked() || session !== completionSession || runtimeHost.cwd !== completionCwd)
 					break;
-				const hasFinalText = hasFinalAssistantText(session.state.messages.at(-1));
+				const hasFinalText = hasFinalAssistantText(lastRunMessage);
 				const requestReview = options.completionReview === true && !reviewRequested;
 				const passed =
 					(!git || (git.hasNewCommit && git.hasCommittedChanges && !git.trackedDirty && !git.untrackedFiles)) &&
@@ -419,11 +444,14 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntimeHost, options
 					: undefined;
 				try {
 					latestPromptHasExternalHandoff = false;
+					settledFailure = undefined;
 					await session.prompt(feedback, { expandPromptTemplates: false });
 				} finally {
 					unsubscribeReview?.();
 				}
-				assistantFailure ??= getAssistantFailure(session.state.messages.at(-1), { includeIncomplete: false });
+				assistantFailure ??= getAssistantFailure(lastRunMessage, {
+					includeIncomplete: false,
+				});
 			}
 		}
 
@@ -431,13 +459,16 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntimeHost, options
 		// request or a hook-terminated run reports a non-zero status consistently;
 		// only the assistant-text stdout print is text-mode specific. Diagnostics go
 		// to stderr, keeping the json event stream on stdout parseable.
-		for (const block of terminatingBlocks) {
-			console.error(`Blocked ${block.toolName}: ${block.reason}`);
+		if (settledFailure) {
+			console.error(settledFailure.message);
+		} else {
+			for (const block of terminatingBlocks) {
+				console.error(`Blocked ${block.toolName}: ${block.reason}`);
+			}
 		}
-		if (terminatingBlocks.length > 0) exitCode = 1;
+		if (terminatingBlocks.length > 0 || settledFailure) exitCode = 1;
 
-		const state = session.state;
-		const lastMessage = state.messages[state.messages.length - 1];
+		const lastMessage = lastRunMessage;
 
 		if (lastMessage?.role === "assistant") {
 			const assistantMsg = lastMessage as AssistantMessage;
@@ -449,7 +480,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntimeHost, options
 			if (lastFailure) {
 				console.error(assistantFailureText(lastFailure));
 				exitCode = 1;
-			} else if (mode === "text") {
+			} else if (mode === "text" && !settledFailure) {
 				for (const content of assistantMsg.content) {
 					if (content.type === "text") {
 						writeRawStdout(`${content.text}\n`);
@@ -463,7 +494,12 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntimeHost, options
 			writeRawStdout(`${latestExternalHandoffText}\n`);
 		}
 
-		if (completionAttempts !== undefined && exitCode === 0 && !hasFinalAssistantText(lastMessage)) {
+		if (
+			completionAttempts !== undefined &&
+			exitCode === 0 &&
+			session === launchedSession &&
+			!hasFinalAssistantText(lastMessage)
+		) {
 			if (assistantFailure) {
 				console.error(assistantFailureText(assistantFailure));
 				exitCode = 1;

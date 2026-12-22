@@ -1,10 +1,14 @@
-import { describe, expect, it, vi } from "vitest";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionContext } from "../src/core/extensions/types.ts";
 import {
 	AUTO_RESUME_PROMPT,
 	containsDangerousLifecycleCommand,
 	decideStepToolCall,
 	isDangerousCommand,
+	OUTSIDE_WORKSPACE_REASON_PREFIX,
 	resolveInitialStepPermissionPreset,
 	resolveInitialStepPermissionState,
 	STEP_PERMISSION_PRESETS,
@@ -264,13 +268,14 @@ describe("Step permission presets", () => {
 			expect(confirm).toHaveBeenCalledWith(
 				expect.stringMatching(new RegExp(`run_command.*${toolCallId.slice(-8)}`, "u")),
 				expect.stringContaining(toolCallId),
-				{ signal, overlay: true, mirror: true },
+				{ signal, overlay: true, mirror: true, toolCallId },
 			);
 		}
 		expect(confirm).toHaveBeenCalledWith(expect.any(String), expect.stringContaining("separately"), {
 			signal,
 			overlay: true,
 			mirror: true,
+			toolCallId: expect.any(String),
 		});
 	});
 
@@ -630,7 +635,7 @@ describe("Step permission presets", () => {
 });
 
 describe("Step autopilot continuation", () => {
-	it("schedules one bounded continuation and stops on the same failure", () => {
+	it("schedules one bounded continuation and keeps the ladder for an outage", () => {
 		const timers: Array<() => void> = [];
 		const resume = vi.fn();
 		const announce = vi.fn();
@@ -654,7 +659,7 @@ describe("Step autopilot continuation", () => {
 				{
 					role: "assistant",
 					stopReason: "error",
-					errorMessage: "network down",
+					errorMessage: "network error: socket hang up",
 				},
 			],
 		} as never;
@@ -674,15 +679,54 @@ describe("Step autopilot continuation", () => {
 
 		controller.handleAgentEnd(failed);
 		controller.handleAgentSettled();
-		expect(announce).toHaveBeenCalledWith("Autopilot stopped because the same error repeated");
+		// An outage answers the same text every time, so this one keeps the ladder
+		// going instead of spending the series on the first retry: the second delay
+		// is armed, not a give-up.
+		expect(timers).toHaveLength(1);
+		expect(announce).not.toHaveBeenCalledWith("Autopilot stopped because the same error repeated");
+		timers.shift()!();
+		expect(resume).toHaveBeenCalledTimes(2);
 		expect(telemetry).toHaveBeenCalledWith({
-			outcome: "gave_up",
+			outcome: "resumed",
 			trigger: "model_error",
 			probeStatus: "not_run",
 			probeAttempts: 0,
-			consecutiveResumes: 1,
-			giveUpReason: "same_failure",
+			consecutiveResumes: 2,
+			giveUpReason: "",
 		});
+	});
+
+	it("stops after its resume cap when the failure keeps repeating", () => {
+		const timers: Array<() => void> = [];
+		const resume = vi.fn();
+		const announce = vi.fn();
+		const controller = new StepAutoResumeController({
+			isEnabled: () => true,
+			canResume: () => true,
+			resume,
+			announce,
+			delaysMs: [0, 0],
+			setTimer: (callback) => {
+				timers.push(callback);
+				return timers.length as unknown as ReturnType<typeof setTimeout>;
+			},
+			clearTimer: vi.fn(),
+		});
+		const failed = {
+			type: "agent_end",
+			messages: [{ role: "assistant", stopReason: "error", errorMessage: "network error: socket hang up" }],
+		} as never;
+		// Every attempt fails the same way, as an outage does: the cap, not the
+		// identical text, is what ends the series (two delays here).
+		for (let round = 0; round < 2; round++) {
+			controller.handleAgentEnd(failed);
+			controller.handleAgentSettled();
+			timers.shift()?.();
+		}
+		controller.handleAgentEnd(failed);
+		controller.handleAgentSettled();
+		expect(resume).toHaveBeenCalledTimes(2);
+		expect(announce).toHaveBeenCalledWith("Autopilot stopped after reaching its retry limit");
 	});
 
 	it("does not schedule when disabled or when the run has pending work", () => {
@@ -699,6 +743,37 @@ describe("Step autopilot continuation", () => {
 		} as never);
 		controller.handleAgentSettled();
 		expect(setTimer).not.toHaveBeenCalled();
+	});
+
+	it("does not resume a rejected request that would fail identically", () => {
+		const setTimer = vi.fn(() => 1 as unknown as ReturnType<typeof setTimeout>);
+		const resume = vi.fn();
+		const telemetry = vi.fn();
+		const controller = new StepAutoResumeController({
+			isEnabled: () => true,
+			canResume: () => true,
+			resume,
+			onTelemetry: telemetry,
+			setTimer,
+		});
+		// Each attempt carries a fresh trace id, so the text never repeats exactly.
+		for (const traceId of ["b630c5b4", "189423fe"]) {
+			controller.handleAgentEnd({
+				type: "agent_end",
+				messages: [
+					{
+						role: "assistant",
+						stopReason: "error",
+						errorKind: "invalid_request",
+						errorMessage: `400 "thinking.type.enabled" is not supported for this model. [trace_id=${traceId}]`,
+					},
+				],
+			} as never);
+			controller.handleAgentSettled();
+		}
+		expect(setTimer).not.toHaveBeenCalled();
+		expect(resume).not.toHaveBeenCalled();
+		expect(telemetry).toHaveBeenCalledWith(expect.objectContaining({ giveUpReason: "not_retryable" }));
 	});
 
 	it("cancels stale failures and reports a rejected continuation", async () => {
@@ -724,7 +799,7 @@ describe("Step autopilot continuation", () => {
 				{
 					role: "assistant",
 					stopReason: "error",
-					errorMessage: "network down",
+					errorMessage: "network error: socket hang up",
 				},
 			],
 		} as never;
@@ -766,5 +841,168 @@ describe("Step autopilot continuation", () => {
 				stepPermissionStateForPreset("full-access"),
 			).action,
 		).toBe("allow");
+	});
+});
+
+// Regression: the Approve for Me workspace boundary.
+describe("workspace write boundary", () => {
+	let base: string;
+	let workspace: string;
+	const autoState = stepPermissionStateForPreset("approve-for-me");
+	const askState = stepPermissionStateForPreset("ask");
+	const fullState = stepPermissionStateForPreset("full-access");
+	const decide = (
+		toolName: string,
+		input: Record<string, unknown>,
+		state = autoState,
+		overrides?: Record<string, "allow" | "confirm" | "deny">,
+	) => decideStepToolCall(toolName, input, state, overrides, undefined, { cwd: workspace });
+
+	beforeEach(() => {
+		base = realpathSync(mkdtempSync(path.join(tmpdir(), "stepcode-permissions-")));
+		workspace = path.join(base, "ws");
+		mkdirSync(workspace);
+	});
+
+	afterEach(() => {
+		rmSync(base, { recursive: true, force: true });
+		vi.unstubAllEnvs();
+	});
+
+	it("confirms an absolute write_file outside the workspace", () => {
+		const decision = decide("write_file", { path: "/etc/x", content: "x" });
+		expect(decision).toMatchObject({ action: "confirm", hazardous: false, outsideWorkspace: ["/etc/x"] });
+		expect(decision.reason).toContain(`${OUTSIDE_WORKSPACE_REASON_PREFIX}/etc/x`);
+	});
+
+	it.each(["edit_file", "write", "edit"])("confirms %s outside the workspace", (toolName) => {
+		// The suite's isolated HOME lives under /tmp, where ~/.. stays writable;
+		// pin the marker to a home that really resolves outside every root.
+		vi.stubEnv("HOME", "/outside-home");
+		expect(decide(toolName, { path: "~/../../etc/x" }).action).toBe("confirm");
+	});
+
+	it("confirms a write through a symlinked directory pointing outside", () => {
+		symlinkSync("/etc", path.join(workspace, "link"));
+		const decision = decide("write_file", { path: "link/x", content: "x" });
+		expect(decision).toMatchObject({ action: "confirm", outsideWorkspace: [path.join(realpathSync("/etc"), "x")] });
+	});
+
+	it("allows new nested paths inside the workspace and /tmp", () => {
+		expect(decide("write_file", { path: "src/new/deep/file.ts", content: "x" }).action).toBe("allow");
+		expect(decide("write_file", { path: "/tmp/x", content: "x" }).action).toBe("allow");
+		expect(decide("read_file", { path: "/etc/hosts" }).action).toBe("allow");
+	});
+
+	it("confirms shell writes outside the workspace and allows them under /tmp", () => {
+		expect(decide("run_command", { command: "echo probe > /etc/sc58-probe" })).toMatchObject({
+			action: "confirm",
+			hazardous: false,
+			outsideWorkspace: ["/etc/sc58-probe"],
+		});
+		expect(decide("run_command", { command: "echo x > /tmp/a" }).action).toBe("allow");
+		expect(decide("run_command", { command: "echo x > out.txt && cat /etc/hosts" }).action).toBe("allow");
+	});
+
+	it("resolves relative shell targets against run_command cwd", () => {
+		expect(decide("run_command", { command: "echo x > hosts", cwd: "/etc" })).toMatchObject({
+			action: "confirm",
+			outsideWorkspace: ["/etc/hosts"],
+		});
+		expect(decide("run_command", { command: "cat hosts", cwd: "/etc" }).action).toBe("allow");
+	});
+
+	it("checks both halves of then_run", () => {
+		const outsideCommand = decide("write_file", { path: "a.txt", content: "x", then_run: "cp a.txt /etc/a" });
+		expect(outsideCommand).toMatchObject({ action: "confirm", outsideWorkspace: ["/etc/a"] });
+		expect(outsideCommand.reason).toContain("then_run: cp a.txt /etc/a");
+		const outsideFile = decide("write_file", { path: "/etc/b", content: "x", then_run: "echo ok > log.txt" });
+		expect(outsideFile).toMatchObject({ action: "confirm", outsideWorkspace: ["/etc/b"] });
+		const both = decide("edit_file", { path: "/etc/b", search: "a", replace: "b", then_run: "touch /etc/c" });
+		expect(both.outsideWorkspace).toEqual(["/etc/b", "/etc/c"]);
+		expect(both.reason.split("\n").filter((line) => line.startsWith(OUTSIDE_WORKSPACE_REASON_PREFIX))).toEqual([
+			`${OUTSIDE_WORKSPACE_REASON_PREFIX}/etc/b, /etc/c`,
+		]);
+		expect(decide("write_file", { path: "a.txt", content: "x", then_run: "echo ok > log.txt" }).action).toBe("allow");
+	});
+
+	it("is not widened by an allow override", () => {
+		expect(decide("write_file", { path: "/etc/x", content: "x" }, autoState, { write_file: "allow" }).action).toBe(
+			"confirm",
+		);
+	});
+
+	it("names the location in Ask confirmations", () => {
+		const outside = decide("write_file", { path: "/etc/x", content: "x" }, askState);
+		expect(outside).toMatchObject({ action: "confirm", hazardous: false, outsideWorkspace: ["/etc/x"] });
+		expect(outside.reason).toBe(
+			`write_file can modify the workspace or execute a command\n${OUTSIDE_WORKSPACE_REASON_PREFIX}/etc/x`,
+		);
+		const inside = decide("write_file", { path: "a.txt", content: "x" }, askState);
+		expect(inside.outsideWorkspace).toBeUndefined();
+		expect(inside.reason).toBe("write_file can modify the workspace or execute a command");
+	});
+
+	it("does not apply in Full Access", () => {
+		expect(decide("write_file", { path: "/etc/x", content: "x" }, fullState).action).toBe("allow");
+		expect(decide("run_command", { command: "echo probe > /etc/sc58-probe" }, fullState).action).toBe("allow");
+		expect(decide("run_command", { command: "git -C x push --force origin main" }, fullState).action).toBe("allow");
+		expect(decide("run_command", { command: "git -C x push --force origin main" })).toMatchObject({
+			action: "confirm",
+			hazardous: true,
+		});
+	});
+
+	it("uses the session cwd and additional roots in the controller", async () => {
+		const controller = new StepPermissionController({ env: {}, initialPreset: "approve-for-me" });
+		const confirm = vi.fn(async () => true);
+		const event = {
+			type: "tool_call" as const,
+			toolName: "write_file",
+			toolCallId: "outside-write",
+			input: { path: "/etc/x", content: "x" },
+		};
+		expect(
+			await controller.handleToolCall(event, { hasUI: true, cwd: workspace, ui: { confirm } } as never),
+		).toBeUndefined();
+		expect(confirm).toHaveBeenCalledTimes(1);
+		expect(String((confirm.mock.calls[0] as unknown[])[1])).toContain(`${OUTSIDE_WORKSPACE_REASON_PREFIX}/etc/x`);
+		const widened = new StepPermissionController({
+			env: {},
+			initialPreset: "approve-for-me",
+			additionalWritableRoots: ["/etc"],
+		});
+		expect(widened.decide("write_file", { path: "/etc/x", content: "x" }, true, workspace).action).toBe("allow");
+	});
+
+	it("follows the ordinary unattended rules", async () => {
+		const event = {
+			type: "tool_call" as const,
+			toolName: "run_command",
+			toolCallId: "outside-unattended",
+			input: { command: "echo probe > /etc/sc58-probe" },
+		};
+		const noUI = { hasUI: false, cwd: workspace } as never;
+		const denying = new StepPermissionController({
+			env: {},
+			initialPreset: "approve-for-me",
+			nonInteractiveApproval: "deny",
+		});
+		expect(await denying.handleToolCall(event, noUI)).toMatchObject({ block: true, terminate: true });
+		const recovering = new StepPermissionController({
+			env: {},
+			initialPreset: "approve-for-me",
+			nonInteractiveApproval: "deny",
+			nonInteractiveDenial: "continue",
+		});
+		const recovered = await recovering.handleToolCall(event, noUI);
+		expect(recovered).toMatchObject({ block: true });
+		expect(recovered).not.toHaveProperty("terminate");
+		const allowing = new StepPermissionController({
+			env: {},
+			initialPreset: "approve-for-me",
+			nonInteractiveApproval: "allow",
+		});
+		expect(await allowing.handleToolCall(event, noUI)).toBeUndefined();
 	});
 });

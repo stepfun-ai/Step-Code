@@ -8,6 +8,7 @@ import type {
 import { REPEAT_NOTICE_PREFIX, REPEAT_REFUSE_AFTER } from "../src/features/repeat-tool-call.ts";
 import { createStepExtension, stepExtension } from "../src/features/step.ts";
 import { STEP_INIT_PROMPT } from "../src/step/init-prompt.ts";
+import type { StepUsageHost } from "../src/step/usage/commands.ts";
 import { STEPCODE_VERSION } from "../src/step/version.ts";
 
 function commandContext(
@@ -19,6 +20,16 @@ function commandContext(
 		ui: { notify: vi.fn(), setStatus: vi.fn(), select: select ?? (async () => undefined) },
 	} as unknown as ExtensionCommandContext;
 }
+
+/**
+ * Session-manager surface for the tool-call contexts below. The plan-mode
+ * pre-check reads the persisted plan state off the branch, and an empty branch
+ * means no plan mode: these tests are about the permission policy alone.
+ */
+const noPlanStateSessionManager = {
+	getBranch: () => [] as Array<{ type: string; customType?: string; data?: unknown }>,
+	getSessionId: () => "step-extension-test",
+};
 
 describe("Step extension", () => {
 	test.each(["ask", "approve-for-me", "full-access"] as const)(
@@ -46,12 +57,113 @@ describe("Step extension", () => {
 				};
 				handler("session_start")({}, ctx);
 				handler("agent_end")({
-					messages: [{ role: "assistant", stopReason: "error", errorMessage: "network down" }],
+					// Only transient failures resume; this matches the provider's
+					// network wording so the automatic tiers exercise that path.
+					messages: [{ role: "assistant", stopReason: "error", errorMessage: "network error: socket hang up" }],
 				});
 				handler("agent_settled")({}, ctx);
 				await vi.advanceTimersByTimeAsync(5000);
 				expect(sendUserMessage).toHaveBeenCalledTimes(initialPreset === "ask" ? 0 : 1);
 				if (initialPreset !== "ask") expect(ctx.setAutoRetryEnabled).toHaveBeenCalledWith(true);
+				handler("session_shutdown")({}, ctx);
+			} finally {
+				vi.useRealTimers();
+			}
+		},
+	);
+	test("task stop cancels a scheduled auto-resume", async () => {
+		vi.useFakeTimers();
+		try {
+			const on = vi.fn();
+			const sendUserMessage = vi.fn();
+			createStepExtension({
+				permission: { env: {}, initialPreset: "approve-for-me" },
+				stepSettings: () => ({
+					getStepSettings: () => ({ fullAccessAcknowledged: true }),
+					setEffectiveStepSettings: vi.fn(),
+				}),
+			})({ on, sendUserMessage, registerProvider: vi.fn(), registerCommand: vi.fn() } as unknown as ExtensionAPI);
+			const handler = (name: string) => on.mock.calls.filter(([event]) => event === name).at(-1)![1];
+			let stopped = false;
+			const ctx = {
+				hasUI: false,
+				ui: { notify: vi.fn(), setStatus: vi.fn() },
+				isIdle: () => true,
+				hasPendingMessages: () => false,
+				hasPendingUserDecision: () => stopped,
+				isTaskStopped: () => stopped,
+				stopTask: vi.fn(),
+				resumeTask: vi.fn(),
+				autoRetryEnabled: false,
+				setAutoRetryEnabled: vi.fn(),
+			};
+			handler("session_start")({}, ctx);
+			handler("agent_end")({
+				messages: [{ role: "assistant", stopReason: "error", errorMessage: "network error: socket hang up" }],
+			});
+			handler("agent_settled")({}, ctx);
+			stopped = true;
+			handler("task_stop")({ type: "task_stop", reason: "single_turn_loop" }, ctx);
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(sendUserMessage).not.toHaveBeenCalled();
+			handler("session_shutdown")({}, ctx);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	test.each(["approve-for-me", "full-access"] as const)(
+		"yields automatic recovery to an active goal: %s",
+		async (initialPreset) => {
+			vi.useFakeTimers();
+			try {
+				const on = vi.fn();
+				const sendUserMessage = vi.fn();
+				createStepExtension({
+					permission: { env: {}, initialPreset },
+					stepSettings: () => ({
+						getStepSettings: () => ({ fullAccessAcknowledged: true }),
+						setEffectiveStepSettings: vi.fn(),
+					}),
+				})({ on, sendUserMessage, registerProvider: vi.fn(), registerCommand: vi.fn() } as unknown as ExtensionAPI);
+				const handler = (name: string) => on.mock.calls.filter(([event]) => event === name).at(-1)![1];
+				const ctx = {
+					hasUI: false,
+					ui: { notify: vi.fn(), setStatus: vi.fn() },
+					isIdle: () => true,
+					hasPendingMessages: () => false,
+					autoRetryEnabled: false,
+					setAutoRetryEnabled: vi.fn(),
+					// An active goal is already scheduling its own continuations; a second
+					// automatic resume would duplicate it and leave the goal behind.
+					sessionManager: {
+						getSessionId: () => "step-extension-test",
+						getEntries: () => [
+							{
+								type: "custom",
+								customType: "step-goal",
+								data: {
+									id: "goal-1",
+									sessionId: "step-extension-test",
+									objective: "Ship it",
+									status: "active",
+									tokensUsed: 0,
+									timeUsedSeconds: 0,
+									createdAt: "2026-12-10T00:00:00.000Z",
+									updatedAt: "2026-12-10T00:00:00.000Z",
+									iteration: 1,
+								},
+							},
+						],
+					},
+				};
+				handler("session_start")({}, ctx);
+				handler("agent_end")({
+					messages: [{ role: "assistant", stopReason: "error", errorMessage: "network error: socket hang up" }],
+				});
+				handler("agent_settled")({}, ctx);
+				await vi.advanceTimersByTimeAsync(5000);
+				expect(sendUserMessage).not.toHaveBeenCalled();
 				handler("session_shutdown")({}, ctx);
 			} finally {
 				vi.useRealTimers();
@@ -108,7 +220,7 @@ describe("Step extension", () => {
 			registerCommand: vi.fn(),
 			sendUserMessage: vi.fn(),
 		} as unknown as ExtensionAPI);
-		const handler = on.mock.calls.find(([name]) => name === "tool_call")?.[1] as (
+		const handler = on.mock.calls.filter(([name]) => name === "tool_call").at(-1)?.[1] as (
 			event: unknown,
 			ctx: unknown,
 		) => Promise<unknown>;
@@ -225,7 +337,11 @@ describe("Step extension", () => {
 			{ mode: "approve-for-me", source: "command" },
 			undefined,
 		);
-		expect(track).toHaveBeenCalledWith("slash_command_used", { command: "/unknown", recognized: false }, undefined);
+		expect(track).toHaveBeenCalledWith(
+			"slash_command_used",
+			{ command: "unrecognized", recognized: false },
+			undefined,
+		);
 	});
 
 	test("passes explicit CLI approval options into the native tool-call hook", async () => {
@@ -243,11 +359,14 @@ describe("Step extension", () => {
 			sendUserMessage: vi.fn(),
 		} as unknown as ExtensionAPI);
 
-		const handler = on.mock.calls.find(([name]) => name === "tool_call")?.[1] as (
+		const handler = on.mock.calls.filter(([name]) => name === "tool_call").at(-1)?.[1] as (
 			event: unknown,
 			ctx: unknown,
 		) => Promise<unknown>;
-		const result = await handler({ toolName: "write_file", input: { path: "x", content: "y" } }, { hasUI: false });
+		const result = await handler(
+			{ toolName: "write_file", input: { path: "x", content: "y" } },
+			{ hasUI: false, sessionManager: noPlanStateSessionManager },
+		);
 		expect(result).toMatchObject({ block: true, terminate: true });
 	});
 
@@ -299,6 +418,43 @@ describe("Step extension", () => {
 		expect(result.reason).toContain(REPEAT_NOTICE_PREFIX);
 	});
 
+	test("cross-turn reasoning guard is off by default and explicit true re-enables it", async () => {
+		const run = async (repeatReasoningGuard?: boolean) => {
+			const on = vi.fn();
+			const settings = {
+				getStepSettings: () => ({
+					repeatToolCallGuard: false,
+					repeatSingleTurnGuard: false,
+					...(repeatReasoningGuard === undefined ? {} : { repeatReasoningGuard }),
+				}),
+				setEffectiveStepSettings: vi.fn(),
+			};
+			createStepExtension({
+				permission: { env: {}, initialPreset: "approve-for-me" },
+				stepSettings: () => settings,
+			})({
+				registerProvider: vi.fn(),
+				on,
+				registerCommand: vi.fn(),
+				sendUserMessage: vi.fn(),
+			} as unknown as ExtensionAPI);
+			const handlers = on.mock.calls.filter(([name]) => name === "message_end").map(([, handler]) => handler);
+			const stopTask = vi.fn();
+			const ctx = { hasUI: false, isTaskStopped: () => false, stopTask };
+			const message = {
+				role: "assistant",
+				stopReason: "stop",
+				content: [{ type: "thinking", thinking: "same reasoning ".repeat(32) }],
+			};
+			for (let turn = 0; turn < 4; turn += 1) {
+				for (const handler of handlers) await handler({ type: "message_end", message }, ctx);
+			}
+			return stopTask;
+		};
+		expect(await run()).not.toHaveBeenCalled();
+		expect(await run(true)).toHaveBeenCalledWith("repeated_reasoning_no_progress");
+	});
+
 	test("restores and persists the Step approval triple through the settings decorator", async () => {
 		const on = vi.fn();
 		const registerCommand = vi.fn();
@@ -319,12 +475,15 @@ describe("Step extension", () => {
 			sendUserMessage: vi.fn(),
 		} as unknown as ExtensionAPI);
 
-		const toolHandler = on.mock.calls.find(([name]) => name === "tool_call")?.[1] as (
+		const toolHandler = on.mock.calls.filter(([name]) => name === "tool_call").at(-1)?.[1] as (
 			event: unknown,
 			ctx: unknown,
 		) => Promise<unknown>;
 		expect(
-			await toolHandler({ toolName: "write_file", input: { path: "x", content: "y" } }, { hasUI: false }),
+			await toolHandler(
+				{ toolName: "write_file", input: { path: "x", content: "y" } },
+				{ hasUI: false, sessionManager: noPlanStateSessionManager },
+			),
 		).toBeUndefined();
 
 		const command = registerCommand.mock.calls.find(([name]) => name === "permissions")?.[1] as {
@@ -351,7 +510,7 @@ describe("Step extension", () => {
 				registerCommand: vi.fn(),
 				sendUserMessage: vi.fn(),
 			} as unknown as ExtensionAPI);
-			const handler = on.mock.calls.find(([name]) => name === "tool_call")?.[1] as (
+			const handler = on.mock.calls.filter(([name]) => name === "tool_call").at(-1)?.[1] as (
 				event: unknown,
 				ctx: unknown,
 			) => Promise<unknown>;
@@ -460,7 +619,7 @@ describe("Step extension", () => {
 		expect(setEffectiveStepSettings).not.toHaveBeenCalled();
 		expect(notify).toHaveBeenCalledWith("Full access was not enabled.", "warning");
 		// The tier never moved: a dangerous command still asks.
-		const blockedHandler = on.mock.calls.find(([name]) => name === "tool_call")?.[1] as (
+		const blockedHandler = on.mock.calls.filter(([name]) => name === "tool_call").at(-1)?.[1] as (
 			event: unknown,
 			ctx: unknown,
 		) => Promise<unknown>;
@@ -480,7 +639,7 @@ describe("Step extension", () => {
 		select.mockImplementation(async () => "Yes, continue anyway — apply full access for this session");
 		await command.handler("full-access", commandContext(true, select));
 		expect(setEffectiveStepSettings).not.toHaveBeenCalled();
-		const toolHandler = on.mock.calls.find(([name]) => name === "tool_call")?.[1] as (
+		const toolHandler = on.mock.calls.filter(([name]) => name === "tool_call").at(-1)?.[1] as (
 			event: unknown,
 			ctx: unknown,
 		) => Promise<unknown>;
@@ -500,6 +659,35 @@ describe("Step extension", () => {
 		select.mockClear();
 		await command.handler("full-access", commandContext(true, select));
 		expect(select).not.toHaveBeenCalled();
+	});
+
+	test("reports the live tier, including an unpersisted session grant, to the host", async () => {
+		const registerCommand = vi.fn();
+		const onPermissionChange = vi.fn();
+		createStepExtension({
+			stepSettings: () => ({ getStepSettings: () => ({}), setEffectiveStepSettings: vi.fn() }),
+			onPermissionChange,
+		})({
+			registerProvider: vi.fn(),
+			on: vi.fn(),
+			registerCommand,
+			sendUserMessage: vi.fn(),
+		} as unknown as ExtensionAPI);
+		const command = registerCommand.mock.calls.find(([name]) => name === "permissions")?.[1] as {
+			handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
+		};
+		const select = vi.fn(async (): Promise<string | undefined> => undefined);
+
+		await command.handler("approve-for-me", commandContext(true));
+		// The host gets the effective mode too: a preset id alone cannot say
+		// whether a tool call will actually ask.
+		expect(onPermissionChange).toHaveBeenLastCalledWith("approve-for-me", "auto");
+		// A dismissed risk dialog changes nothing, so nothing is reported.
+		await command.handler("full-access", commandContext(true, select));
+		expect(onPermissionChange).toHaveBeenCalledTimes(1);
+		select.mockImplementation(async () => "Yes, continue anyway — apply full access for this session");
+		await command.handler("full-access", commandContext(true, select));
+		expect(onPermissionChange).toHaveBeenLastCalledWith("full-access", "auto");
 	});
 
 	test("remembers the Full Access acknowledgment when the user asks it to", async () => {
@@ -558,7 +746,7 @@ describe("Step extension", () => {
 		);
 		// The session starts on Approve for Me while the dialog is pending.
 		expect(setStatus).toHaveBeenCalledWith("step-permission", "Mode: Approve for Me (auto-resume)");
-		const toolHandler = on.mock.calls.find(([name]) => name === "tool_call")?.[1] as (
+		const toolHandler = on.mock.calls.filter(([name]) => name === "tool_call").at(-1)?.[1] as (
 			event: unknown,
 			ctx: unknown,
 		) => Promise<unknown>;
@@ -714,9 +902,12 @@ describe("Step extension", () => {
 			);
 			if (granted)
 				await vi.waitFor(() => expect(status).toHaveBeenCalledWith("step-permission", "Mode: Full Access"));
-			const tool = on.mock.calls.find(([name]) => name === "tool_call")![1];
+			const tool = on.mock.calls.filter(([name]) => name === "tool_call").at(-1)![1];
 			expect(
-				await tool({ toolName: "write_file", input: { path: "file", content: "x" } }, { hasUI: false }),
+				await tool(
+					{ toolName: "write_file", input: { path: "file", content: "x" } },
+					{ hasUI: false, sessionManager: noPlanStateSessionManager },
+				),
 			).toMatchObject({ block: true, terminate: true });
 		},
 	);
@@ -761,12 +952,15 @@ describe("Step extension", () => {
 				registerCommand: vi.fn(),
 				sendUserMessage: vi.fn(),
 			} as unknown as ExtensionAPI);
-			const handler = on.mock.calls.find(([name]) => name === "tool_call")?.[1] as (
+			const handler = on.mock.calls.filter(([name]) => name === "tool_call").at(-1)?.[1] as (
 				event: unknown,
 				ctx: unknown,
 			) => Promise<unknown>;
 			expect(
-				await handler({ toolName: "write_file", input: { path: "x", content: "y" } }, { hasUI: false }),
+				await handler(
+					{ toolName: "write_file", input: { path: "x", content: "y" } },
+					{ hasUI: false, sessionManager: noPlanStateSessionManager },
+				),
 			).toMatchObject({ block: true, terminate: true });
 		} finally {
 			if (previousPreset === undefined) delete process.env.STEP_PERMISSION_PRESET;
@@ -836,7 +1030,7 @@ describe("Step extension", () => {
 			registerCommand: vi.fn(),
 			sendUserMessage: vi.fn(),
 		} as unknown as ExtensionAPI);
-		const toolHandler = on.mock.calls.find(([name]) => name === "tool_call")?.[1] as (
+		const toolHandler = on.mock.calls.filter(([name]) => name === "tool_call").at(-1)?.[1] as (
 			event: unknown,
 			ctx: unknown,
 		) => Promise<unknown>;
@@ -849,7 +1043,7 @@ describe("Step extension", () => {
 			toolName: "write_file",
 			input: { path: "x", content: "y" },
 		};
-		expect(await toolHandler(writeCall, { hasUI: false })).toMatchObject({
+		expect(await toolHandler(writeCall, { hasUI: false, sessionManager: noPlanStateSessionManager })).toMatchObject({
 			block: true,
 			terminate: true,
 		});
@@ -862,7 +1056,7 @@ describe("Step extension", () => {
 				setAutoRetryEnabled: vi.fn(),
 			},
 		);
-		expect(await toolHandler(writeCall, { hasUI: false })).toBeUndefined();
+		expect(await toolHandler(writeCall, { hasUI: false, sessionManager: noPlanStateSessionManager })).toBeUndefined();
 	});
 
 	test("limits trace headers to configured cloud-trace model requests", async () => {
@@ -927,6 +1121,25 @@ describe("Step extension", () => {
 		} finally {
 			if (originalOrigin === undefined) delete process.env.STEPCODE_CLOUD_TRACE_ORIGIN;
 			else process.env.STEPCODE_CLOUD_TRACE_ORIGIN = originalOrigin;
+		}
+	});
+
+	test("leaves usage provenance to the session, for hosts with and without a usage UI", () => {
+		// `AgentSession` writes `step.usage_provenance` for every request; the Step
+		// extension recording it as well would duplicate each record.
+		for (const options of [
+			{ usageRecording: () => ({ agents: [], skills: [] }) },
+			{ usageHost: { resources: () => ({ agents: [], skills: [] }) } as unknown as StepUsageHost },
+		]) {
+			const on = vi.fn();
+			createStepExtension(options)({
+				registerProvider: vi.fn(),
+				on,
+				registerCommand: vi.fn(),
+				sendUserMessage: vi.fn(),
+				appendEntry: vi.fn(),
+			} as unknown as ExtensionAPI);
+			expect(on.mock.calls.some(([name]) => name === "usage_recorded")).toBe(false);
 		}
 	});
 });

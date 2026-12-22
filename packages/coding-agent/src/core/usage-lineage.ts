@@ -1,6 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { CustomEntry, SessionEntry, SessionHeader } from "./session-manager.ts";
 
+export class UsageLineageTooLargeError extends Error {
+	constructor() {
+		super("Usage lineage exceeds the export byte limit");
+		this.name = "UsageLineageTooLargeError";
+	}
+}
+
 /** Preserve Step's local statistics origin when the source file later disappears. */
 export function createUsageLineage(
 	source: SessionHeader | null,
@@ -9,6 +16,7 @@ export function createUsageLineage(
 	owner: string,
 	timestamp: string,
 	parentId: string | null,
+	maxBytes = Number.POSITIVE_INFINITY,
 ): CustomEntry[] {
 	if (!source || !full.some((e) => e.type === "custom" && e.customType === "step.activity_capabilities")) return [];
 	const inherited = new Map<string, { sessionId: string; cwd: string; role: "user" | "subagent" }>();
@@ -55,13 +63,20 @@ export function createUsageLineage(
 			parentId = entry.id;
 		}
 	}
-	const entries: CustomEntry[] = [...supplemental];
+	const entries: CustomEntry[] = [];
+	let totalBytes = 0;
+	const push = (entry: CustomEntry): void => {
+		totalBytes += Buffer.byteLength(JSON.stringify(entry), "utf8") + 1;
+		if (totalBytes > maxBytes) throw new UsageLineageTooLargeError();
+		entries.push(entry);
+	};
+	for (const entry of supplemental) push(entry);
 	let origins: Record<string, typeof origin> = {},
 		bytes = 0;
 	const flush = (): void => {
 		if (!Object.keys(origins).length) return;
 		const id = randomUUID();
-		entries.push({
+		push({
 			type: "custom",
 			customType: "step.usage_lineage",
 			id,

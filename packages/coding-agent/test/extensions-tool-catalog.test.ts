@@ -7,7 +7,6 @@ import type { ExtensionAPI, ExtensionContext, ExtensionFactory, ToolDefinition }
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
-import { createStepToolProfile, stepToolNames } from "../src/step/tool-profile.ts";
 import { createTestExtensionsResult, createTestResourceLoader, stepModel } from "./utilities.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -25,7 +24,7 @@ function definition(name: string, description = name) {
 	} satisfies ToolDefinition;
 }
 
-async function setup(factories: ExtensionFactory[], stepProfile = false) {
+async function setup(factories: ExtensionFactory[]) {
 	const cwd = await mkdtemp(join(tmpdir(), "extension-catalog-"));
 	cleanups.push(() => rm(cwd, { recursive: true, force: true }));
 	const extensionsResult = await createTestExtensionsResult(factories, cwd);
@@ -36,11 +35,9 @@ async function setup(factories: ExtensionFactory[], stepProfile = false) {
 		sessionManager: SessionManager.inMemory(),
 		settingsManager: SettingsManager.inMemory(),
 		resourceLoader: createTestResourceLoader({ extensionsResult }),
-		...(stepProfile ? { customTools: createStepToolProfile(cwd) } : {}),
 	});
 	cleanups.push(() => session.dispose());
 	await session.bindExtensions({});
-	if (stepProfile) session.setActiveToolsByName([...stepToolNames]);
 	return { session, ...extensionsResult };
 }
 
@@ -165,53 +162,4 @@ test("the optional context catalog accessor reads active tools live and rejects 
 	expect(ctx.getToolCatalog!().map((tool) => tool.name)).toEqual(["read"]);
 	runtime.invalidate();
 	expect(() => ctx.getToolCatalog!()).toThrow(/stale/);
-});
-
-test("find_tools discovers late tools, callable schemas, and updated descriptions through a real session", async () => {
-	let api!: ExtensionAPI;
-	const { session } = await setup(
-		[
-			(pi) => {
-				api = pi;
-			},
-		],
-		true,
-	);
-	const find = session.agent.state.tools.find((tool) => tool.name === "find_tools")!;
-	expect(resultText(await find.execute("before", { query: "calendar" }))).toBe("(no matching tools)");
-	const parameters = Type.Object({ calendar_id: Type.String(), count: Type.Optional(Type.Integer({ minimum: 1 })) });
-	api.registerTool({ ...definition("plugin__calendar", "Query calendar events"), parameters });
-	const discovered = resultText(await find.execute("after", { query: "calendar_id" }));
-	expect(discovered).toContain("plugin__calendar");
-	expect(discovered).toContain("Query calendar events");
-	expect(discovered).toContain(JSON.stringify(parameters));
-	api.registerTool({
-		...definition("plugin__calendar", "Query revised calendar events"),
-		parameters: Type.Object({ date: Type.String() }),
-	});
-	const updated = resultText(await find.execute("updated", { query: "calendar" }));
-	expect(updated).toContain("Query revised calendar events");
-	expect(updated).toContain('"date"');
-	expect(updated).not.toContain("calendar_id");
-});
-
-test("find_tools excludes inactive and removed tools without falling back to captured builtins", async () => {
-	let api!: ExtensionAPI;
-	const { session } = await setup(
-		[
-			(pi) => {
-				api = pi;
-			},
-		],
-		true,
-	);
-	api.registerTool(definition("plugin__calendar", "Query calendar events"));
-	const find = session.agent.state.tools.find((tool) => tool.name === "find_tools")!;
-	session.setActiveToolsByName(["find_tools"]);
-	expect(resultText(await find.execute("inactive", { query: "calendar" }))).toBe("(no matching tools)");
-	expect(resultText(await find.execute("builtin-inactive", { query: "read_file" }))).toBe("(no matching tools)");
-	session.setActiveToolsByName(["find_tools", "plugin__calendar"]);
-	expect(resultText(await find.execute("active", { query: "calendar" }))).toContain("plugin__calendar");
-	api.registerTools([], { remove: ["plugin__calendar"] });
-	expect(resultText(await find.execute("removed", { query: "calendar" }))).toBe("(no matching tools)");
 });

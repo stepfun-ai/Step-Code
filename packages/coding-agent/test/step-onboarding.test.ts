@@ -45,6 +45,35 @@ describe("Step login onboarding", () => {
 		expect(profiles.find((profile) => profile.id === "step_plan")?.baseUrl).toBe("https://api.stepfun.com/step_plan");
 	});
 
+	it("uses regional platform overrides for authorization and displayed links on all profiles", () => {
+		const cn = "https://custom-platform.test.com";
+		const overseas = "https://custom-platform-global.test.com";
+		const profiles = resolveStepLoginProfiles({
+			STEPCODE_PLATFORM_AUTH_URL: cn,
+			STEPCODE_DEVCENTER_AUTH_CN_URL: `${cn}/`,
+			STEPCODE_DEVCENTER_AUTH_OVERSEA_URL: overseas,
+		});
+		for (const profile of profiles) {
+			const base = profile.id.endsWith("_oversea") ? overseas : cn;
+			expect(profile.authBaseUrl).toBe(base);
+			expect(profile.keyPageUrl).toBe(`${base}/interface-key`);
+			expect(profile.title).toContain(
+				`${base}/${profile.credentialSource === "browser" ? "step-plan" : "interface-key"}`,
+			);
+		}
+	});
+
+	it("keeps the existing domestic API-key authorization override separately", () => {
+		const profiles = resolveStepLoginProfiles({
+			STEPCODE_DEVCENTER_AUTH_CN_URL: "https://plan.test.com",
+			STEPCODE_PLATFORM_AUTH_URL: "https://key.test.com/",
+		});
+		const mainland = profiles.find((profile) => profile.id === "platform_cn");
+		expect(mainland?.authBaseUrl).toBe("https://key.test.com");
+		expect(mainland?.keyPageUrl).toBe("https://key.test.com/interface-key");
+		expect(mainland?.title).toBe("Step Platform (API key · https://key.test.com/interface-key)");
+	});
+
 	it("routes browser and API-key choices through one reducer", () => {
 		const browser = reduceStepLogin(INITIAL_STEP_LOGIN_STEP, {
 			type: "choose",

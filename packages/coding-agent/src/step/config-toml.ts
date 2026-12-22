@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
+import { parse as parseToml, stringify as stringifyToml, TomlError } from "smol-toml";
 import { acquireSettingsLockSync, type SettingsScope, type SettingsStorage } from "../core/settings-manager.ts";
 import { resolveStepConfigDir, resolveStepConfigRoot } from "./environment.ts";
 import { configSchemaDirective, refreshSchemaFiles } from "./schema-files.ts";
@@ -13,6 +13,8 @@ export interface StepMcpServerConfig {
 	cwd?: string;
 	env?: Record<string, string>;
 	url?: string;
+	/** Legacy Server-Sent Events transport for a URL declaration; omitted means Streamable HTTP. */
+	transport?: "sse";
 	bearer_token_env_var?: string;
 	http_headers?: Record<string, string>;
 	env_http_headers?: Record<string, string>;
@@ -21,6 +23,12 @@ export interface StepMcpServerConfig {
 	tool_timeout_sec?: number;
 	enabled_tools?: string[];
 	disabled_tools?: string[];
+	/** False gives every session its own connection instead of the process-wide shared one. */
+	shared?: boolean;
+	/** Keep every tool from this server resident instead of deferred by tool search. */
+	always_load?: boolean;
+	/** Internal source marker for the connector management projection; ignored by the MCP runtime. */
+	stepcode_source?: "market";
 	oauth?: { client_id?: string; client_secret?: string; scopes?: string[]; callback_port?: number };
 }
 
@@ -31,6 +39,7 @@ export interface StepSearchConfig {
 }
 
 export interface StepConfigDocument {
+	plugins?: Record<string, { enabled?: boolean }>;
 	mcp_servers?: Record<string, StepMcpServerConfig>;
 	search?: StepSearchConfig;
 	[key: string]: unknown;
@@ -106,6 +115,34 @@ export function ensureStepGlobalConfig(env: NodeJS.ProcessEnv = process.env): st
 	return path;
 }
 
+/**
+ * A config file that is not valid TOML.
+ *
+ * `message` keeps the parser's full text, including its source excerpt, for the
+ * CLI. `reason`, `line` and `column` carry the same fault without the excerpt:
+ * the neighbouring lines can hold MCP `env`, header or token values, so a
+ * caller that shows the error outside the terminal (the Web settings page) must
+ * use these fields instead of `message`.
+ */
+export class StepConfigTomlError extends Error {
+	readonly path: string;
+	/** 1-based line of the fault. */
+	readonly line: number;
+	/** 1-based column of the fault. */
+	readonly column: number;
+	/** The parser's reason, without the source excerpt. */
+	readonly reason: string;
+
+	constructor(path: string, cause: TomlError) {
+		super(`Invalid Step config TOML ${path}: ${cause.message}`, { cause });
+		this.name = "StepConfigTomlError";
+		this.path = path;
+		this.line = cause.line;
+		this.column = cause.column;
+		this.reason = cause.message.split("\n\n", 1)[0]!.replace(/^Invalid TOML document: /u, "");
+	}
+}
+
 export function readStepConfig(path: string): StepConfigDocument {
 	// Preserve filesystem error codes so optional configuration callers can
 	// distinguish a missing file from invalid TOML or other read failures.
@@ -116,6 +153,7 @@ export function readStepConfig(path: string): StepConfigDocument {
 			throw new Error("root must be a table");
 		return parsed as StepConfigDocument;
 	} catch (error) {
+		if (error instanceof TomlError) throw new StepConfigTomlError(path, error);
 		throw new Error(`Invalid Step config TOML ${path}: ${error instanceof Error ? error.message : String(error)}`);
 	}
 }

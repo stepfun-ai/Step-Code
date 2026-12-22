@@ -47,6 +47,33 @@ This guide adds coding and collaboration practices to the [root agent instructio
 - Reuse existing process and storage helpers. Cleanup of a possible symlink or junction must remove the link rather than recursively traverse its target; recursive deletion is limited to known owned directories.
 - If a listener failure is intentionally contained, report it without starving later listeners, and ensure the owner handles any partial state it changed. Catching an exception does not restore state by itself.
 
+## Durable facts and the request view
+
+A request is the session history plus context rebuilt for that request. Decide
+which kind of fact a change adds before deciding where to put it.
+
+- **Durable facts** — the collaboration mode, an approval, a decision, a user
+  instruction — are written to the transcript once and replayed from it. Never
+  keep their position, content, or timestamp in memory: a reopened runtime can
+  reproduce only what the session file says, so a memory-held position puts the
+  fact somewhere else and the provider re-sends the conversation from there.
+- **Request-scoped context** — runtime snapshots, task state, live-context hints
+  — may exist only in the request view, but every request rebuilds it from the
+  session; nothing may depend on a previous request having been sent.
+- Write a fact through the session's own append path, in one operation. A custom
+  message and its session entry record one timestamp; a second clock read makes
+  the live message differ from what a reopened runtime replays.
+- A hook that repairs a request may add a fact the request cannot carry yet, and
+  must not move one the request already carries. Locate a boundary by aligning
+  the request with the history on message identity, not by counting history
+  messages: a request can add messages of its own and leave out history the
+  transcript still holds.
+- Cover a durable request fact with a replay regression — two runtimes over one
+  session file, where the first request of the second continues the last request
+  of the first. The [suite rules](../packages/coding-agent/test/suite/README.md)
+  describe the check and [testing.md](testing.md#focused-evidence) selects it as
+  evidence.
+
 ## Collaboration workflow
 
 Use this workflow when several contributors or agents work on the same change. A single-contributor task uses the same scope and verification rules without unnecessary coordination overhead.

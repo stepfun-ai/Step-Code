@@ -1513,7 +1513,13 @@ function isReadOnlyTool(toolName: string): boolean {
 }
 
 function isEditTool(toolName: string): boolean {
-	return toolName === "edit" || toolName === "write" || toolName === "write_file" || toolName === "edit_file";
+	return (
+		toolName === "edit" ||
+		toolName === "write" ||
+		toolName === "write_file" ||
+		toolName === "edit_file" ||
+		toolName === "apply_patch"
+	);
 }
 
 function matchesSdkHookMatcher(matcher: string | undefined, subject: string): boolean {

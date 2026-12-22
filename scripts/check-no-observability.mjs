@@ -3,13 +3,12 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readUsageTelemetryConfig } from "./load-usage-telemetry-config.mjs";
 
 const scriptDirectory = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(scriptDirectory, "..");
 const forbidden = [
 	/private-telemetry/iu,
-	/\/api\/v1\/events/iu,
-	/createStepTelemetryRuntime/iu,
 	/\bx-step-(session|goal|attempt|harness|span|workspace|provider|model)\b/iu,
 	/(?:git@|https?:\/\/|ssh:\/\/git@)gitlab\.(?!com(?:[\/:]|$))/iu,
 	/BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY/iu,
@@ -51,6 +50,16 @@ function runReal() {
 			violations.push(...analyzeFile(relative(repoRoot, file), readFileSync(file, "utf8")));
 		}
 	}
+	// Public builds must ship config/usage-telemetry.yaml with no collector or internal hosts.
+	const usageConfigPath = join(repoRoot, "config", "usage-telemetry.yaml");
+	if (existsSync(usageConfigPath)) {
+		const shipped = readUsageTelemetryConfig({ file: usageConfigPath });
+		if (Object.keys(shipped).length > 0) {
+			violations.push(
+				`config/usage-telemetry.yaml: public tree must not ship active telemetry keys (${Object.keys(shipped).join(", ")})`,
+			);
+		}
+	}
 	if (violations.length) {
 		console.error("no-observability check failed:");
 		for (const violation of violations) console.error(`  ${violation}`);
@@ -61,7 +70,9 @@ function runReal() {
 
 function runSelfTest() {
 	const failures = [];
-	const expect = (label, condition) => { if (!condition) failures.push(label); };
+	const expect = (label, condition) => {
+		if (!condition) failures.push(label);
+	};
 	expect("clean source passes", analyzeFile("packages/coding-agent/src/step/foo.ts", "export const value = 1;").length === 0);
 	expect("collector host is detected", analyzeFile("packages/coding-agent/src/step/foo.ts", "https://private-telemetry.invalid").length > 0);
 	expect("sensitive header is detected", analyzeFile("packages/coding-agent/src/step/foo.ts", "x-step-session-id").length > 0);

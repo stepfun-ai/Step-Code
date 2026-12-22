@@ -12,7 +12,7 @@ import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { estimateTokens } from "../../src/core/compaction/index.ts";
 import { SUMMARIZATION_SYSTEM_PROMPT } from "../../src/core/compaction/utils.ts";
-import { createHarness, type Harness } from "./harness.ts";
+import { createHarness, getMessageText, type Harness } from "./harness.ts";
 
 const SUMMARY = "## User Goal\nFix the CSV parser.\n\n## Current State\n### Done\n- Read the parser and logs.";
 
@@ -35,8 +35,17 @@ afterEach(() => {
 	for (const h of harnesses.splice(0)) h.cleanup();
 });
 
+const OUTAGE_MARKER = "BROKEN";
+
 function isSummaryRequest(context: Context): boolean {
-	return context.systemPrompt === SUMMARIZATION_SYSTEM_PROMPT;
+	// The outage hook rewrites the system prompt so the script can fail the request; a rewritten
+	// request must still reach the script, whether it is standalone or a warm replay.
+	if (context.systemPrompt === OUTAGE_MARKER) return false;
+	if (context.systemPrompt === SUMMARIZATION_SYSTEM_PROMPT) return true;
+	// A warm summary replays the session's own request, so it is only identifiable by the instruction
+	// appended after it — the same reason the provider can read the prefix from its cache.
+	const last = context.messages.at(-1);
+	return last !== undefined && getMessageText(last).includes("Respond with TEXT ONLY");
 }
 
 /** Estimated size of everything the provider receives: messages, system prompt and tool schemas. */
@@ -61,7 +70,7 @@ async function simulate(options: {
 			{ id: "sim-model", contextWindow: options.contextWindow, maxTokens: options.maxTokens ?? 4096 },
 		],
 		settings: {
-			compaction: { contextProjection: "off", keepRecentTokens: 8_000, ...options.compaction },
+			compaction: { contextProjection: "off", ...options.compaction },
 			retry: { enabled: false },
 		},
 		tools: options.tools ?? [],
@@ -115,6 +124,34 @@ const callTool =
 const output = (label: string, tokens: number) => `${label}: ${"x".repeat(tokens * 4 - label.length - 2)}`;
 
 describe("compaction trigger simulations (faux provider)", () => {
+	it("warm compaction replays the newest tool turn, not only the request that preceded it", async () => {
+		const reads = { count: 0 };
+		const sim = await simulate({
+			contextWindow: 32_000,
+			tools: [tool("read_file", () => output(`file-${++reads.count}`, 6_000))],
+		});
+		sim.script([...Array.from({ length: 8 }, () => callTool("read_file")), reply("The quoting bug is fixed.")]);
+
+		await sim.h.session.prompt("Read the eight parser modules and find the CSV quoting bug.");
+
+		const summaryIndex = sim.requests.findIndex((request) => request.kind === "summary");
+		expect(summaryIndex).toBeGreaterThan(0);
+		const summary = sim.requests[summaryIndex]!;
+		const replayed = JSON.stringify(summary.context.messages);
+		expect(replayed).toContain("Respond with TEXT ONLY");
+
+		const fileIds = (text: string) => [...text.matchAll(/file-(\d+):/g)].map((match) => Number(match[1]));
+		const previousRequest = sim.requests
+			.slice(0, summaryIndex)
+			.filter((request) => request.kind === "task")
+			.at(-1)!;
+		const readsInPrefix = fileIds(JSON.stringify(previousRequest.context.messages));
+		const newestInPrefix = readsInPrefix.length > 0 ? Math.max(...readsInPrefix) : 0;
+		// Defect this covers: the tool result produced after the replayed request used to be dropped,
+		// so the summary only ever saw reads up to the previous one.
+		expect(fileIds(replayed)).toContain(newestInPrefix + 1);
+	});
+
 	it("long tool-heavy task: compacts mid-loop at 90% and every request stays inside the window", async () => {
 		// 32K window -> threshold 28.8K. Each read returns ~6K tokens; the task needs 8 reads.
 		const reads = { count: 0 };
@@ -237,13 +274,13 @@ describe("compaction trigger simulations (faux provider)", () => {
 		let summarizerDown = true;
 		sim.h.session.agent.streamFunction = (model, context, options) => {
 			if (summarizerDown && isSummaryRequest(context)) {
-				return realStream(model, { ...context, systemPrompt: "BROKEN" }, options);
+				return realStream(model, { ...context, systemPrompt: OUTAGE_MARKER }, options);
 			}
 			return realStream(model, context, options);
 		};
 		// While "down", summary requests reach the task script; fail them as an outage would.
 		const outage: TaskStep = (context) => {
-			if (context.systemPrompt === "BROKEN") {
+			if (context.systemPrompt === OUTAGE_MARKER) {
 				return fauxAssistantMessage("", { stopReason: "error", errorMessage: "503 summarizer unavailable" });
 			}
 			return fauxAssistantMessage("unexpected");
@@ -255,7 +292,8 @@ describe("compaction trigger simulations (faux provider)", () => {
 		};
 		seedLarge();
 		for (let attempt = 0; attempt < 3; attempt++) {
-			sim.script([outage, outage, outage, outage, reply(`answer ${attempt}`)]);
+			// One compaction is one summary request; the task request that follows still goes out.
+			sim.script([outage, outage]);
 			await sim.h.session.prompt(`prompt ${attempt}`);
 		}
 		const failures = sim.h.eventsOfType("compaction_end").filter((event) => event.errorMessage);

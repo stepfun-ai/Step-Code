@@ -19,6 +19,7 @@ import type {
 	Usage,
 } from "../types.ts";
 import { createAssistantMessageEventStream } from "../utils/event-stream.ts";
+import { requireImageData, resolveContextImages } from "../utils/image-attachments.ts";
 
 const DEFAULT_API = "faux";
 const DEFAULT_PROVIDER = "faux";
@@ -170,7 +171,7 @@ function contentToText(content: string | Array<TextContent | ImageContent>): str
 			if (block.type === "text") {
 				return block.text;
 			}
-			return `[image:${block.mimeType}:${block.data.length}]`;
+			return `[image:${block.mimeType}:${requireImageData(block).length}]`;
 		})
 		.join("\n");
 }
@@ -500,13 +501,16 @@ export function createFauxCore(options: RegisterFauxProviderOptions) {
 		);
 	};
 
-	const stream: StreamFunction<string, SimpleStreamOptions> = (requestModel, context, streamOptions) => {
+	const stream: StreamFunction<string, SimpleStreamOptions> = (requestModel, requestContext, streamOptions) => {
 		const outer = createAssistantMessageEventStream();
 		const step = pendingResponses.shift();
 		state.callCount++;
 
 		queueMicrotask(async () => {
+			let context = requestContext;
 			try {
+				// Like the built-in APIs, a request carries image bytes even when history holds attachment references.
+				context = await resolveContextImages(requestContext);
 				await streamOptions?.onResponse?.({ status: 200, headers: {} }, requestModel);
 				if (!step) {
 					let message = createErrorMessage(

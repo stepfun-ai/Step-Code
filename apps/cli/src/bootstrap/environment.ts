@@ -15,11 +15,14 @@
  */
 process.env.STEPCODE_ENTRYPOINT ??= "1";
 
+// RPC children run this binary but keep their parent host's marker.
+if (process.env.STEPCODE_SUBAGENT_CHILD !== "1") process.env.STEP_CLIENT = "stepcode-cli";
+
 // Drop an inherited Electron Node mode before anything can pass it on.
 //
 // A CLI started from an Electron application — a hook, an extension, a desktop
 // terminal — inherits `ELECTRON_RUN_AS_NODE=1`, and every child then starts as
-// Node: `$EDITOR` (VS Code), a `ctx.exec()` tool, a browser the user asked for.
+// Node: `$EDITOR` (an Electron application), a `ctx.exec()` tool, a browser the user asked for.
 // The variable describes how *this* process was launched, so it is removed here,
 // once, before the module graph loads and before any login, session or tool code
 // reads the environment. Children that really are our own Electron binary ask for

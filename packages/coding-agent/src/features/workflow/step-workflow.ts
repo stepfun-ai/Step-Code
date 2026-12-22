@@ -8,6 +8,7 @@ import type {
 	InlineExtension,
 } from "../../core/extensions/types.ts";
 import { resolveStepStorageRoot } from "../../step/storage-root.ts";
+import type { StepChildRoute } from "../../step/subagent-route.ts";
 import type { StepTelemetryReporter } from "../../step/telemetry.ts";
 import { createDefaultWorkflowAgentRunner } from "./agent-runner.ts";
 import { configuredWorkflowConcurrencyLimit } from "./budget.ts";
@@ -55,6 +56,10 @@ export interface StepWorkflowExtensionOptions {
 	telemetry?: StepTelemetryReporter;
 	enabled?: boolean;
 	runner?: WorkflowAgentRunner;
+	/** CLI entry the default agent runner launches. Ignored with a custom runner. */
+	cliPath?: string;
+	/** Parent session's billing route for the default agent runner. Ignored with a custom runner. */
+	childRoute?: () => StepChildRoute | null | undefined;
 	vmExecutor?: typeof runInQuickJs;
 	maxConcurrency?: number;
 	maxAgents?: number;
@@ -138,12 +143,15 @@ export function createStepWorkflowExtension(options: StepWorkflowExtensionOption
 	return (pi: ExtensionAPI): void => {
 		if (!resolveWorkflowRegistration(options).enabled) return;
 		const activeRuns = new Set<AbortController>();
-		const runner = options.runner ?? createDefaultWorkflowAgentRunner();
+		const runner =
+			options.runner ??
+			createDefaultWorkflowAgentRunner({ cliPath: options.cliPath, childRoute: options.childRoute });
 		const homeRoot = options.homeRoot ?? resolveStepStorageRoot();
 
 		pi.registerTool<typeof WorkflowParams, WorkflowProgress | WorkflowRunResult, WorkflowRenderState>({
 			name: "workflow",
 			label: "Workflow",
+			searchHint: "orchestrate many subagents with a sandboxed workflow script",
 			renderShell: "self",
 			renderCall: renderWorkflowCall,
 			renderResult: renderWorkflowResult,
@@ -151,7 +159,7 @@ export function createStepWorkflowExtension(options: StepWorkflowExtensionOption
 
 Ultracode and Ultraloop name this same multi-agent capability. Interactive controls are /ultracode on, off, status, and help; /ultraloop is an alias. For a single task use ultracode: or ultraloop:. When asked about these modes, explain the controls without starting a workflow. These controls do not expand the active tool profile.
 
-OPT-IN REQUIRED. Use this tool only when the user has opted in via one of: the keyword "ultraloop" (or "ultracode") in the current message; an explicit request such as "use a workflow", "run a workflow", "fan out agents", or "orchestrate this with subagents"; ultraloop turned on for the session (a system-reminder confirms it — see the Ultraloop section below); a saved workflow invoked by name; or a skill that instructs it. The harness attaches a customType:"ultraloop-opt-in" system-reminder after the user message on an opting turn. Session-mode reminders announce changes: the latest on/off state in the current context is authoritative; an unchanged state is not repeated, and an off reminder revokes earlier standing consent. Saved-workflow or skill invocations are valid opt-in even without a reminder. Never infer opt-in from task shape — a large or parallel-looking task is not consent, per-turn opt-in from an earlier turn does not carry forward, and this tool being registered is an environment capability, not consent. Without any signal, prefer targeted tools such as search_files or read_file, or a single subagent when the user asked for delegation; for calendar-based deferral prefer cron_create; for a multi-turn objective prefer create_goal.
+OPT-IN REQUIRED. Use this tool only when the user has opted in via one of: the keyword "ultraloop" (or "ultracode") in the current message; an explicit request such as "use a workflow", "run a workflow", "fan out agents", or "orchestrate this with subagents"; ultraloop turned on for the session (a system-reminder confirms it — see the Ultraloop section below); a saved workflow invoked by name; or a skill that instructs it. The harness attaches a customType:"ultraloop-opt-in" system-reminder after the user message on an opting turn. Session-mode reminders announce changes: the latest on/off state in the current context is authoritative; an unchanged state is not repeated, and an off reminder revokes earlier standing consent. Saved-workflow or skill invocations are valid opt-in even without a reminder. Never infer opt-in from task shape — a large or parallel-looking task is not consent, per-turn opt-in from an earlier turn does not carry forward, and this tool being registered is an environment capability, not consent. Without any signal, prefer targeted tools such as search_files or read_file, or a single subagent when the task clearly matches a configured custom subagent's description or the user asked for delegation; for calendar-based deferral prefer cron_create; for a multi-turn objective prefer create_goal.
 
 Ultraloop session-standing mode. When a system-reminder confirms ultraloop is on for the session, the opt-in is standing until /ultraloop off: author and run a workflow for every substantive task by default, the goal is the most exhaustive, correct answer you can produce, and token cost is not a constraint. For multi-phase work (understand → design → implement → review), that often means several workflows in sequence — one per phase — so you stay in the loop between them. Lean toward orchestrating with workflows and adversarially verifying findings unless the work is already verified. Solo only on conversational turns or trivial mechanical edits. When session mode is off, revert to the per-turn opt-in rule above.
 
@@ -186,7 +194,7 @@ Mechanics:
 - Compose with other primitives: cron_create can inject a prompt on schedule that opts into workflow ("run the security-audit workflow tonight"); create_goal can carry a multi-turn objective whose continuation prompts can, in turn, opt into workflow; agent() calls inside a workflow use the same subagent runner the Agent tool would.`,
 			promptSnippet: "Run a structured multi-agent workflow",
 			promptGuidelines: [
-				'Use workflow only when the user has opted in: the keyword "ultraloop" (or Claude Code\'s spelling "ultracode") or an explicit request in the current message (use a workflow / run a workflow / fan out agents / orchestrate this with subagents), ultraloop turned on for the session (a system-reminder confirms it), invoking a saved workflow by name, or a skill that instructs it. Otherwise prefer targeted tools by name: search_files or read_file, or a single subagent when the user asked for delegation. For calendar-based deferral prefer cron_create; for a multi-turn objective prefer create_goal; workflow only when both fan-out and structure are needed.',
+				'Use workflow only when the user has opted in: the keyword "ultraloop" (or Claude Code\'s spelling "ultracode") or an explicit request in the current message (use a workflow / run a workflow / fan out agents / orchestrate this with subagents), ultraloop turned on for the session (a system-reminder confirms it), invoking a saved workflow by name, or a skill that instructs it. Otherwise prefer targeted tools by name: search_files or read_file, or a single subagent when the task clearly matches a configured custom subagent\'s description or the user asked for delegation. For calendar-based deferral prefer cron_create; for a multi-turn objective prefer create_goal; workflow only when both fan-out and structure are needed.',
 				"Never infer workflow opt-in from task shape or size, and never carry a per-turn opt-in forward from an earlier turn; a harness system-reminder confirms keyword, phrase, and session-standing opt-ins (saved-workflow and skill invocations are valid without one), and the tool being registered is an environment capability, not consent.",
 				"When ultraloop is on for the session, the opt-in is standing: author and run a workflow for every substantive task by default, treat token cost as unconstrained, and aim for the most exhaustive correct answer. For multi-phase work, run several workflows in sequence — one per phase — so you stay in the loop between them. Lean toward adversarially verifying findings unless the work is already verified. Solo only on conversational turns or trivial mechanical edits.",
 				"Use a short inline script for experiments and a saved script or scriptPath for repeatable work; /workflows lists saved workflows and recent runs, and /ultraloop toggles session-standing mode.",

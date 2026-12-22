@@ -36,7 +36,7 @@ describe("#6647 compaction retries transient summarization failures", () => {
 	}
 
 	function seedCompactableSession(harness: Harness): void {
-		harness.settingsManager.applyOverrides({ compaction: { keepRecentTokens: 1 } });
+		harness.settingsManager.applyOverrides({ compaction: {} });
 		const now = Date.now();
 		harness.sessionManager.appendMessage({
 			role: "user",
@@ -185,7 +185,11 @@ describe("#6647 compaction retries transient summarization failures", () => {
 		harnesses.push(harness);
 		seedCompactableSession(harness);
 		const originalMessages = harness.sessionManager.buildSessionContext().messages;
+		// The cap actually sent, so the persisted diagnostics can be checked against it
+		// rather than against a fraction recomputed here.
+		const sentMaxTokens: (number | undefined)[] = [];
 		harness.session.agent.streamFunction = (model, _context, options) => {
+			sentMaxTokens.push(options?.maxTokens);
 			const stream = createAssistantMessageEventStream();
 			queueMicrotask(async () => {
 				await options?.onPayload?.(
@@ -221,7 +225,7 @@ describe("#6647 compaction retries transient summarization failures", () => {
 		const entry = SessionManager.open(persisted.getSessionFile()!)
 			.getEntries()
 			.find((entry) => entry.type === "custom" && entry.customType === "step-compaction-failure");
-		expect(entry).not.toHaveProperty("data.diagnostics.selectedMaxTokens");
+		expect(entry).toHaveProperty("data.diagnostics.selectedMaxTokens", sentMaxTokens.at(-1));
 		expect(entry).toMatchObject({
 			data: {
 				version: 1,

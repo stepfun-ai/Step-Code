@@ -46,8 +46,8 @@ export class SessionSearchRequestError extends Error {
 	}
 }
 
-/** {@link SessionListItem} with epoch-ms times so it survives JSON encoding. */
-export interface SessionListItemWire extends Omit<SessionListItem, "created" | "modified"> {
+/** {@link SessionListItem} with epoch-ms times so it survives JSON encoding; the file fingerprint stays in-process. */
+export interface SessionListItemWire extends Omit<SessionListItem, "created" | "modified" | "source"> {
 	created: number;
 	modified: number;
 }
@@ -139,7 +139,7 @@ export function parseSessionListParams(value: unknown): SessionListQuery {
 	return query;
 }
 
-function toWire(item: SessionListItem): SessionListItemWire {
+function toWire({ source: _source, ...item }: SessionListItem): SessionListItemWire {
 	return { ...item, created: item.created.getTime(), modified: item.modified.getTime() };
 }
 

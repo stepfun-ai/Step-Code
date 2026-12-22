@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
-import { spawnProcess, spawnProcessSync } from "../src/utils/child-process.ts";
+import { spawnProcess, spawnProcessSync, windowsPowerShellEnvironment } from "../src/utils/child-process.ts";
 
 const directories: string[] = [];
 
@@ -52,7 +52,7 @@ test("spawnProcessSync defaults to a clean child environment", async () => {
 	expect(JSON.parse(result.stdout)).toEqual({ selectorKeys: [], keep: "kept" });
 });
 
-test("an explicit child environment still wins", async () => {
+test("an explicit child environment is the deliberate Node-mode opt-in", async () => {
 	const script = await probe();
 	vi.stubEnv("ELECTRON_RUN_AS_NODE", "1");
 	vi.stubEnv("CHILD_PROCESS_ENV_KEEP", "kept");
@@ -62,4 +62,14 @@ test("an explicit child environment still wins", async () => {
 	});
 	expect(result.status).toBe(0);
 	expect(JSON.parse(result.stdout)).toEqual({ selectorKeys: ["ELECTRON_RUN_AS_NODE"], keep: "kept" });
+});
+
+test("Windows PowerShell children do not inherit PowerShell 7 module paths", () => {
+	expect(
+		windowsPowerShellEnvironment({
+			PSModulePath: "C:\\Program Files\\PowerShell\\7\\Modules",
+			psmodulepath: "C:\\Users\\me\\Documents\\PowerShell\\Modules",
+			KEEP: "kept",
+		}),
+	).toEqual({ KEEP: "kept" });
 });

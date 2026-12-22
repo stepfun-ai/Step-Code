@@ -7,18 +7,24 @@
 
 import { type AgentMessage, bashExecutionToText } from "@step-harness/agent-core";
 import type { ImageContent, Message, TextContent } from "@step-harness/providers";
-import { formatRetainedUserMessages } from "./compaction/retained-evidence.ts";
+import type { CompactionToolSearchMetadata } from "./tool-search/contracts.ts";
+
+// The optional tool-search carrier lives on the runtime object; the shared
+// agent-core message interface stays product-neutral.
 
 export { type BashExecutionMessage, bashExecutionToText } from "@step-harness/agent-core";
 
 export const COMPACTION_SUMMARY_PREFIX = `The conversation history before this point was compacted into the following summary:
-Treat the files, line ranges, command outcomes, and verification results recorded below as already observed — build on them and continue directly with the remaining work. Only re-read a file or re-run a command if you edited it afterward, need an unread line range, or are explicitly re-verifying after a change.
 
 <summary>
 `;
 
+const COMPACTION_SUMMARY_RESUME_INSTRUCTION = `Resume the work from where it stopped: do not acknowledge this summary, do not recap what happened, and do not ask the user to re-confirm it. Section 8 is where the work stands; take up section 9's step only while it still follows from the user's most recent request. A command the summary records as already run does not need running again, and a file whose content the summary quotes does not need rereading.`;
+
 export const COMPACTION_SUMMARY_SUFFIX = `
-</summary>`;
+</summary>
+
+${COMPACTION_SUMMARY_RESUME_INSTRUCTION}`;
 
 export const BRANCH_SUMMARY_PREFIX = `The following is a summary of a branch that this conversation came back from:
 
@@ -38,6 +44,15 @@ export interface CustomMessage<T = unknown> {
 	display: boolean;
 	details?: T;
 	timestamp: number;
+	/**
+	 * The session entry this message was written as.
+	 *
+	 * A custom message has no provider identity: two of them can say the same
+	 * thing and be written in the same millisecond. The entry is the identity the
+	 * transcript and every request built from it share, so code that has to tell
+	 * two apart uses this rather than what they say.
+	 */
+	entryId?: string;
 }
 
 export interface BranchSummaryMessage {
@@ -52,8 +67,8 @@ export interface CompactionSummaryMessage {
 	summary: string;
 	tokensBefore: number;
 	timestamp: number;
-	/** Verbatim recent user messages preserved from compacted history, oldest to newest. */
-	retainedUserMessages?: string[];
+	/** Persisted session JSONL path, injected dynamically when the session is backed by a file. */
+	transcriptPath?: string;
 }
 
 // Extend CustomAgentMessages via declaration merging
@@ -78,15 +93,17 @@ export function createCompactionSummaryMessage(
 	summary: string,
 	tokensBefore: number,
 	timestamp: string,
-	retainedUserMessages?: string[],
+	transcriptPath?: string,
+	toolSearch?: CompactionToolSearchMetadata,
 ): CompactionSummaryMessage {
 	return {
 		role: "compactionSummary",
 		summary: summary,
 		tokensBefore,
 		timestamp: new Date(timestamp).getTime(),
-		...(retainedUserMessages && retainedUserMessages.length > 0 ? { retainedUserMessages } : {}),
-	};
+		...(transcriptPath ? { transcriptPath } : {}),
+		...(toolSearch ? { toolSearch } : {}),
+	} as CompactionSummaryMessage;
 }
 
 /** Convert CustomMessageEntry to AgentMessage format */
@@ -96,6 +113,7 @@ export function createCustomMessage(
 	display: boolean,
 	details: unknown | undefined,
 	timestamp: string,
+	entryId: string,
 ): CustomMessage {
 	return {
 		role: "custom",
@@ -104,6 +122,7 @@ export function createCustomMessage(
 		display,
 		details,
 		timestamp: new Date(timestamp).getTime(),
+		entryId,
 	};
 }
 
@@ -148,21 +167,16 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 						content: [{ type: "text" as const, text: BRANCH_SUMMARY_PREFIX + m.summary + BRANCH_SUMMARY_SUFFIX }],
 						timestamp: m.timestamp,
 					};
-				case "compactionSummary":
+				case "compactionSummary": {
+					const suffix = m.transcriptPath
+						? `\n</summary>\n\nIf you need specific details from before compaction (like exact code snippets, error messages, or content you generated), read the full transcript at: ${m.transcriptPath}\n\n${COMPACTION_SUMMARY_RESUME_INSTRUCTION}`
+						: COMPACTION_SUMMARY_SUFFIX;
 					return {
 						role: "user",
-						content: [
-							{
-								type: "text" as const,
-								text:
-									COMPACTION_SUMMARY_PREFIX +
-									m.summary +
-									COMPACTION_SUMMARY_SUFFIX +
-									formatRetainedUserMessages(m.retainedUserMessages),
-							},
-						],
+						content: [{ type: "text" as const, text: COMPACTION_SUMMARY_PREFIX + m.summary + suffix }],
 						timestamp: m.timestamp,
 					};
+				}
 				case "user":
 				case "assistant":
 				case "toolResult":

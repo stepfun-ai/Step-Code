@@ -17,7 +17,7 @@
 //      environment. It is the one child whose correctness depends on the selector.
 //   3. A spawn of a desktop launcher (`open`, `xdg-open`, `explorer.exe`,
 //      `rundll32`, `cmd`, PowerShell) must pass a safe explicit environment.
-//   4. A spawn of a computed command must pass a safe explicit environment.
+//   4. Every runtime spawn/exec must pass a safe explicit environment.
 //   5. An explicit environment must not be `process.env`, a spread of it, or a
 //      conditional value that can fall back to an inherited environment.
 //
@@ -479,7 +479,8 @@ function isSafeEnvValue(node, envBindings) {
 		if (
 			name === "childEnvironment" ||
 			name === "nodeModeEnvironment" ||
-			name === "buildSubagentChildEnv"
+			name === "buildSubagentChildEnv" ||
+			name === "terminalHelperEnvironment"
 		) {
 			return true;
 		}
@@ -663,7 +664,7 @@ export function analyzeFile(repoRelPath, text) {
 					? "shell"
 					: commandRisk(spawn.args[0]);
 			const explicitlyUnsafe = hasExplicitlyUnsafeEnvironment(options, envBindings, optionBindings);
-			if (explicitlyUnsafe || (!safe && risk !== "literal" && !DYNAMIC_COMMAND_ALLOWED.has(path))) {
+			if (explicitlyUnsafe || (!safe && !DYNAMIC_COMMAND_ALLOWED.has(path))) {
 				const line = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
 				if (risk === "execPath") {
 					violations.push(
@@ -774,6 +775,10 @@ function runSelfTest() {
 		"apps/web/src/terminal.ts",
 		'const child = spawn(process.execPath, [worker], { env: nodeModeEnvironment(process.env) });',
 	);
+	expectClean(
+		"apps/cli/src/terminal.ts",
+		"const env = terminalHelperEnvironment(process.env); spawn(process.execPath, [worker], { env });",
+	);
 	expectClean("apps/web/src/open-folder.ts", 'run("open", [file], { env: childEnvironment() });');
 	expectClean(
 		"packages/agent-core/src/harness/env/nodejs.ts",
@@ -805,7 +810,11 @@ function runSelfTest() {
 		"apps/cli/src/ui/external-editor.ts",
 		'let options; options = { stdio: "ignore" }; spawn(editor, args, options);',
 	);
-	expectClean("packages/coding-agent/src/modes/completion-check.ts", 'spawn("git", ["status"], { stdio: "ignore" });');
+	expectViolation("packages/coding-agent/src/modes/completion-check.ts", 'spawn("git", ["status"], { stdio: "ignore" });');
+	expectClean(
+		"packages/coding-agent/src/modes/completion-check.ts",
+		'spawn("git", ["status"], { stdio: "ignore", env: childEnvironment() });',
+	);
 	expectClean("packages/coding-agent/src/utils/parent-death-guard.ts", 'const SOURCE = `spawn(process.execPath, ["-e"]);`;');
 	expectClean(
 		"packages/agent-core/src/harness/session/types.ts",

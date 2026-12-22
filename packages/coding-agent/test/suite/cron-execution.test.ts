@@ -499,7 +499,7 @@ describe("scheduled execution", () => {
 		const scope = new CronExecutionScope();
 		const runtime = new StepCronRuntime();
 		const harness = await createHarness({
-			settings: { compaction: { keepRecentTokens: 1 } },
+			settings: { compaction: {} },
 			extensionFactories: [createStepCronExtension({ executionScope: scope, runtime })],
 			bindings: { mode: "rpc" },
 		});

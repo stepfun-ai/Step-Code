@@ -266,9 +266,14 @@ export type SecretRedactionScanResult =
 	  };
 type SecretRedactionUnsafeReason = Extract<SecretRedactionScanResult, { status: "unsafe" }>["reason"];
 
+export type PreparedSecretRedaction =
+	| { status: "ready"; redact(value: string): string }
+	| { status: "unsafe"; reason: SecretRedactionUnsafeReason };
+
 export interface SecretRedactionCollector {
 	write(chunk: string): void;
 	finish(): SecretRedactionScanResult;
+	prepare(): PreparedSecretRedaction;
 }
 
 export interface BoundedSecretRedactor {
@@ -352,6 +357,7 @@ export function createSecretRedactionCollector(target: string): SecretRedactionC
 	let pendingLine = "";
 	let unsafeReason: SecretRedactionUnsafeReason | undefined;
 	let finishedResult: SecretRedactionScanResult | undefined;
+	let preparedRedaction: PreparedSecretRedaction | undefined;
 	const candidates: BoundedSecretCandidateState = { values: new Set<string>(), characters: 0 };
 
 	const collectCandidates = (value: string): void => {
@@ -369,9 +375,32 @@ export function createSecretRedactionCollector(target: string): SecretRedactionC
 
 	collectCandidates(target);
 
+	/** Settles the scan once; both finish() and prepare() observe the same verdict. */
+	const prepare = (): PreparedSecretRedaction => {
+		if (preparedRedaction) return preparedRedaction;
+		if (unsafeReason) {
+			preparedRedaction = { status: "unsafe", reason: unsafeReason };
+			return preparedRedaction;
+		}
+		if (pendingLine.length > 0) consumeLine(pendingLine);
+		pendingLine = "";
+		if (unsafeReason) {
+			preparedRedaction = { status: "unsafe", reason: unsafeReason };
+			return preparedRedaction;
+		}
+		try {
+			cacheDiscoveredSecretPattern(candidates.values);
+			const values = candidates.values;
+			preparedRedaction = { status: "ready", redact: (value: string) => redactStringValue(value, 0, values) };
+		} catch {
+			preparedRedaction = { status: "unsafe", reason: "redaction-failed" };
+		}
+		return preparedRedaction;
+	};
+
 	return {
 		write(chunk: string): void {
-			if (finishedResult || unsafeReason || chunk.length === 0) return;
+			if (preparedRedaction || finishedResult || unsafeReason || chunk.length === 0) return;
 			let cursor = 0;
 			let newlineIndex = chunk.indexOf("\n", cursor);
 			while (newlineIndex >= 0) {
@@ -397,24 +426,19 @@ export function createSecretRedactionCollector(target: string): SecretRedactionC
 		},
 		finish(): SecretRedactionScanResult {
 			if (finishedResult) return finishedResult;
-			if (unsafeReason) {
-				finishedResult = { status: "unsafe", reason: unsafeReason };
-				return finishedResult;
-			}
-			if (pendingLine.length > 0) consumeLine(pendingLine);
-			pendingLine = "";
-			if (unsafeReason) {
-				finishedResult = { status: "unsafe", reason: unsafeReason };
+			const prepared = prepare();
+			if (prepared.status === "unsafe") {
+				finishedResult = prepared;
 				return finishedResult;
 			}
 			try {
-				cacheDiscoveredSecretPattern(candidates.values);
-				finishedResult = { status: "ready", value: redactStringValue(target, 0, candidates.values) };
+				finishedResult = { status: "ready", value: prepared.redact(target) };
 			} catch {
 				finishedResult = { status: "unsafe", reason: "redaction-failed" };
 			}
 			return finishedResult;
 		},
+		prepare,
 	};
 }
 

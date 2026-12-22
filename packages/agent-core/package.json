@@ -15,6 +15,10 @@
 			"types": "./dist/node.d.ts",
 			"import": "./dist/node.js"
 		},
+		"./environment": {
+			"types": "./dist/harness/env/child-environment.d.ts",
+			"import": "./dist/harness/env/child-environment.js"
+		},
 		"./session/testing": {
 			"types": "./dist/harness/session/testing/index.d.ts",
 			"import": "./dist/harness/session/testing/index.js"
@@ -52,6 +56,11 @@
 	],
 	"author": "Mario Zechner",
 	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/stepfun-ai/Step-Code.git",
+		"directory": "packages/agent-core"
+	},
 	"engines": {
 		"node": ">=22.19.0"
 	},

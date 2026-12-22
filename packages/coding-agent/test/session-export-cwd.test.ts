@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
@@ -71,5 +71,27 @@ describe("exportSessionToJsonl output base", () => {
 
 		const reopened = SessionManager.open(written);
 		expect(reopened.getSystemPromptDate()).toBe("2026-12-07");
+	});
+
+	test("refuses to overwrite the source session file", () => {
+		const sessionCwd = makeTempDir();
+		const sessionManager = SessionManager.create(sessionCwd, getDefaultSessionDir(sessionCwd, sessionCwd));
+		sessionManager.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+		const sessionFile = sessionManager.getSessionFile()!;
+		const original = readFileSync(sessionFile, "utf8");
+		expect(() => exportSessionToJsonl(sessionManager, sessionFile)).toThrow(/Refusing to overwrite/);
+		expect(readFileSync(sessionFile, "utf8")).toBe(original);
+	});
+
+	test("refuses to overwrite a hardlink to the source session file", () => {
+		const sessionCwd = makeTempDir();
+		const sessionManager = SessionManager.create(sessionCwd, getDefaultSessionDir(sessionCwd, sessionCwd));
+		sessionManager.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+		const sessionFile = sessionManager.getSessionFile()!;
+		const hardlink = join(sessionCwd, "hardlink.jsonl");
+		linkSync(sessionFile, hardlink);
+		const original = readFileSync(sessionFile, "utf8");
+		expect(() => exportSessionToJsonl(sessionManager, hardlink)).toThrow(/Refusing to overwrite/);
+		expect(readFileSync(sessionFile, "utf8")).toBe(original);
 	});
 });

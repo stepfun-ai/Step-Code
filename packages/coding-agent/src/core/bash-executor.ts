@@ -6,14 +6,12 @@
  * - Direct calls from modes that need bash execution
  */
 
-import { randomBytes } from "node:crypto";
 import { createWriteStream, type WriteStream } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { stripAnsi } from "../utils/ansi.ts";
 import { sanitizeBinaryOutput } from "../utils/shell.ts";
 import type { BashOperations } from "./tools/bash.ts";
 import { type BashExecutionOutcome, commandOutcome } from "./tools/command-outcome.ts";
+import { spoolFilePath } from "./tools/spool-files.ts";
 import { DEFAULT_MAX_BYTES, truncateTail } from "./tools/truncate.ts";
 
 // ============================================================================
@@ -70,12 +68,22 @@ export async function executeBashWithOperations(
 		if (tempFilePath) {
 			return;
 		}
-		const id = randomBytes(8).toString("hex");
-		tempFilePath = join(tmpdir(), `step-bash-${id}.log`);
+		tempFilePath = spoolFilePath("step-bash");
 		tempFileStream = createWriteStream(tempFilePath);
 		for (const chunk of outputChunks) {
 			tempFileStream.write(chunk);
 		}
+	};
+
+	const finishTempFile = async (): Promise<void> => {
+		const stream = tempFileStream;
+		if (!stream) return;
+		tempFileStream = undefined;
+		await new Promise<void>((resolve, reject) => {
+			stream.once("error", reject);
+			stream.once("finish", resolve);
+			stream.end();
+		});
 	};
 
 	const decoder = new TextDecoder();
@@ -121,9 +129,7 @@ export async function executeBashWithOperations(
 		if (truncationResult.truncated) {
 			ensureTempFile();
 		}
-		if (tempFileStream) {
-			tempFileStream.end();
-		}
+		await finishTempFile();
 		const cancelled = options?.signal?.aborted === true || result.aborted === true;
 
 		return {
@@ -142,9 +148,7 @@ export async function executeBashWithOperations(
 			if (truncationResult.truncated) {
 				ensureTempFile();
 			}
-			if (tempFileStream) {
-				tempFileStream.end();
-			}
+			await finishTempFile();
 			return {
 				output: truncationResult.truncated ? truncationResult.content : fullOutput,
 				exitCode: undefined,
@@ -155,9 +159,7 @@ export async function executeBashWithOperations(
 			};
 		}
 
-		if (tempFileStream) {
-			tempFileStream.end();
-		}
+		await finishTempFile().catch(() => {});
 
 		throw err;
 	}

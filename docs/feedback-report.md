@@ -17,7 +17,7 @@ Attached by default, no per-item choice:
 
 `context.versionSource` says where the version came from: `embedded` (release pipeline), `override` (local env) or `fallback` (a source build with nothing injected). A `fallback` version is the product default (`0.1.0`), not a release, so a report from a source build is never mistaken for a shipped one. `context.runtime` names the interpreter — Node, Electron or Bun — which is what a native-module or packaged-app report starts from. `buildTime` is present only when the pipeline embedded it.
 
-`request` is the join key and the dispatch record: `requestId`, provider, model, API dialect, reasoning effort, source leaf, the catalog `contextWindow`/`maxTokens` in force, who answered (`responseProvider`/`responseModel` when auth or a proxy redirected it), HTTP status and duration. It is read from `step.usage_provenance`, whose coverage depends on the usage-recording extension being mounted by the host; a session without it simply omits `request` and its `modelRequests` count stays 0.
+`request` is the join key and the dispatch record: `requestId`, provider, model, API dialect, reasoning effort, source leaf, the catalog `contextWindow`/`maxTokens` in force, who answered (`responseProvider`/`responseModel` when auth or a proxy redirected it), HTTP status and duration, and `traceId`, the gateway trace id (`x-trace-id`) of the response that settled the request when the upstream sent one. It is read from `step.usage_provenance`, written by the session itself for every model request (failed requests included), whichever extensions are mounted. Summary requests (compaction, branch summary) carry no `usageEntryId` and are not counted as replies.
 
 `sessionSummary.compactions` is one row per compaction, oldest first: `tokensBefore` as the kernel recorded it, `tokensAfter` as the input size of the first request that followed. A long session that compacted ten times has ten rows (the newest twenty keep their detail, `counts.compactions` counts all of them). A pass that did not shrink the window shows two close numbers; a pass no request followed yet carries `unresolved: true`.
 
@@ -52,7 +52,7 @@ A tool result row gets `elapsedMs` (call issued → result recorded) only when t
 
 `turn` numbers the user messages **in this file**, including turns the user later rewound (the file keeps them); `sessionSummary.counts.turns` counts the live branch only. The two can differ by design, and the difference is itself a useful signal that the user navigated back before filing. Tool-output names come from that transcript, so the archive carries them even when the transcript is only a head-and-tail excerpt.
 
-Sources: the token figures and cache reads are the message's own `usage`, which the session already records per assistant message — the bundle copy just derives the rate and puts it on the row. Timing, `requestId` and `outcome` are joined from the `step.usage_provenance` entry written directly after that message (`usageEntryId`); thinking time from `stepcode-web.thinking-timing`. The join runs in two passes because those entries follow the message they describe.
+Sources: the token figures and cache reads are the message's own `usage`, which the session already records per assistant message — the bundle copy just derives the rate and puts it on the row. Timing, `requestId` and `outcome` are joined from the `step.usage_provenance` entry written directly after that message (`usageEntryId`); thinking time from `step.thinking_timing` (legacy thinking-timing custom entries are also read). The join runs in two passes because those entries follow the message they describe.
 
 **Size.** Only the bundle copy is annotated; the session file on disk is never rewritten. Measured on real sessions: +2.2% uncompressed, +1.2–1.8% gzipped. The transcript bound (24 MiB) applies to the pre-annotation excerpt, and the annotated copy is re-bounded if it would exceed it.
 
@@ -123,6 +123,8 @@ The user sees one review page with the category, their comment, the identity fie
 `feedbackEnabled = false` in `step config.toml` (`[feedback] enabled`) or `STEPCODE_DISABLE_FEEDBACK=1` disables the flow entirely; the entry point reports why.
 
 ## Delivery and retry
+
+Feedback routes are supplied by the host environment via `STEPCODE_FEEDBACK_ENDPOINT` and `STEPCODE_FEEDBACK_BUNDLE_ENDPOINT` (or inlined at build time); source builds ship with no default feedback endpoint.
 
 Two requests: the JSON report to the feedback endpoint, then the gzip archive to the bundle endpoint with `?feedbackId=`. A failed body is written under `<storage root>/feedback/` and re-sent by `step feedback --retry`; the archive is saved beside it and uploaded after the body succeeds. A pending report is reported as pending, never as submitted.
 

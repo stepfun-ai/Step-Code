@@ -82,6 +82,17 @@ export interface HarnessOptions {
 	sessionPersistence?: boolean;
 	/** Recreate a pre-runtime-date session header for cache-compatibility regressions. */
 	legacyDateContext?: boolean;
+	/** Step product tool-search mode, injected through the Step settings facade. */
+	toolSearchMode?: string;
+	/** Provider API id for the faux stream, e.g. `anthropic-messages` to exercise native capabilities. */
+	providerApi?: string;
+	/** Extra model fields merged into the first faux model (for example `compat`). */
+	modelCompat?: Record<string, unknown>;
+	/**
+	 * Reopen a session another runtime already wrote. The second runtime must see
+	 * the same workspace and the same session file to stand in for a restart.
+	 */
+	reopen?: { workspace: string; sessionFile: string };
 }
 
 export interface Harness {
@@ -109,13 +120,17 @@ function createTempDir(): string {
 }
 
 export async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
-	const tempDir = createTempDir();
-	options.setupWorkspace?.(tempDir);
+	const tempDir = options.reopen?.workspace ?? createTempDir();
+	if (!options.reopen) options.setupWorkspace?.(tempDir);
 	const fauxProvider: FauxProviderRegistration = registerFauxProvider({
 		models: options.models,
+		...(options.providerApi ? { api: options.providerApi } : {}),
 	});
 	fauxProvider.setResponses([]);
 	const model = fauxProvider.getModel();
+	if (options.modelCompat) {
+		Object.assign(model as unknown as Record<string, unknown>, { compat: options.modelCompat });
+	}
 	const toolMap = options.tools ? Object.fromEntries(options.tools.map((tool) => [tool.name, tool])) : undefined;
 	const withConfiguredAuth = options.withConfiguredAuth ?? true;
 	const extensionRunnerRef: { current?: ExtensionRunner } = {};
@@ -123,11 +138,19 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 	// Persisted sessions stay beside the workspace, never in the user's real agent
 	// directory (STEP_CODING_AGENT_DIR is inherited when tests run inside StepCode).
 	const sessionAgentDir = `${tempDir}-agent`;
-	const sessionManager = options.sessionPersistence
-		? SessionManager.create(tempDir, getDefaultSessionDir(tempDir, sessionAgentDir))
-		: SessionManager.inMemory();
+	const sessionManager = options.reopen
+		? SessionManager.open(options.reopen.sessionFile, sessionAgentDir, tempDir)
+		: options.sessionPersistence
+			? SessionManager.create(tempDir, getDefaultSessionDir(tempDir, sessionAgentDir))
+			: SessionManager.inMemory();
 	if (options.legacyDateContext) delete sessionManager.getHeader()!.dateContext;
 	const settingsManager = SettingsManager.inMemory(options.settings);
+	if (options.toolSearchMode !== undefined) {
+		const mode = options.toolSearchMode;
+		(settingsManager as unknown as { getStepSettings: () => { toolSearchMode: string } }).getStepSettings = () => ({
+			toolSearchMode: mode,
+		});
+	}
 
 	const authStorage = AuthStorage.inMemory();
 	if (withConfiguredAuth) {
@@ -216,7 +239,13 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 		events.push(event);
 	});
 
-	if (options.bindings) await session.bindExtensions(options.bindings);
+	// A resumed process binds its host and replays session_start, which is how
+	// extensions rebuild their branch state; the workspace and file are the same.
+	// Binding twice would emit session_start twice.
+	if (options.reopen) await session.bindExtensions(options.bindings ?? {});
+	else if (options.bindings) await session.bindExtensions(options.bindings);
+	// Resume the way a new process does: hand the reopened transcript to the agent.
+	if (options.reopen) agent.state.messages = sessionManager.buildSessionContext().messages;
 
 	return {
 		session,
@@ -237,6 +266,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 		cleanup() {
 			session.dispose();
 			fauxProvider.unregister();
+			// A reopened runtime borrows the first one's workspace and session file.
+			if (options.reopen) return;
 			if (existsSync(tempDir)) {
 				rmSync(tempDir, { recursive: true });
 			}

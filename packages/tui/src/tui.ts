@@ -60,6 +60,21 @@ export interface Component {
 
 export type TuiInputListenerResult = { consume?: boolean; data?: string } | undefined;
 export type TuiInputListener = (data: string) => TuiInputListenerResult;
+
+/**
+ * What the terminal says about keyboard focus.
+ *
+ * `unknown` means the terminal has not reported focus yet: DECSET 1004 reports
+ * only changes, so a terminal that is focused when reporting is enabled stays
+ * silent until the window loses focus. Callers that need attention (a desktop
+ * notification, say) must decide for themselves what unknown means; the TUI
+ * never guesses.
+ */
+export type TerminalFocusState = "focused" | "unfocused" | "unknown";
+
+/** Focus report sequences a terminal sends under DECSET 1004. */
+export const TERMINAL_FOCUS_IN = "\x1b[I";
+export const TERMINAL_FOCUS_OUT = "\x1b[O";
 type PendingOsc11BackgroundQuery = {
 	settled: boolean;
 	resolve: ((rgb: RgbColor | undefined) => void) | undefined;
@@ -419,6 +434,10 @@ export interface TUI extends Component {
 	requestRender(force?: boolean, options?: { interaction?: boolean }): void;
 	addInputListener(listener: TuiInputListener): () => void;
 	removeInputListener(listener: TuiInputListener): void;
+	/** The terminal's last focus report, or `unknown` before the first one. */
+	getTerminalFocusState(): TerminalFocusState;
+	/** Listen for focus reports. Returns an unsubscribe function. */
+	onTerminalFocusChange(listener: (state: TerminalFocusState) => void): () => void;
 	onTerminalColorSchemeChange(listener: (scheme: TerminalColorScheme) => void): () => void;
 	setTerminalColorSchemeNotifications(enabled: boolean): void;
 	queryTerminalBackgroundColor(options: { timeoutMs: number }): Promise<RgbColor | undefined>;
@@ -459,6 +478,8 @@ export abstract class TuiBase extends Container implements TUI {
 	private pendingOsc11BackgroundQueries: PendingOsc11BackgroundQuery[] = [];
 	private terminalColorSchemeListeners = new Set<(scheme: TerminalColorScheme) => void>();
 	private terminalColorSchemeNotificationsEnabled = false;
+	private terminalFocusState: TerminalFocusState = "unknown";
+	private terminalFocusListeners = new Set<(state: TerminalFocusState) => void>();
 	private resolvedLogDirectory: string | undefined;
 
 	// Overlay stack for modal components rendered on top of base content
@@ -854,6 +875,23 @@ export abstract class TuiBase extends Container implements TUI {
 		this.inputListeners.delete(listener);
 	}
 
+	getTerminalFocusState(): TerminalFocusState {
+		return this.terminalFocusState;
+	}
+
+	onTerminalFocusChange(listener: (state: TerminalFocusState) => void): () => void {
+		this.terminalFocusListeners.add(listener);
+		return () => {
+			this.terminalFocusListeners.delete(listener);
+		};
+	}
+
+	private setTerminalFocusState(state: TerminalFocusState): void {
+		if (this.terminalFocusState === state) return;
+		this.terminalFocusState = state;
+		for (const listener of this.terminalFocusListeners) listener(state);
+	}
+
 	onTerminalColorSchemeChange(listener: (scheme: TerminalColorScheme) => void): () => void {
 		this.terminalColorSchemeListeners.add(listener);
 		return () => {
@@ -963,6 +1001,14 @@ export abstract class TuiBase extends Container implements TUI {
 		if (this.consumeTerminalColorSchemeReport(data)) {
 			return;
 		}
+		// Focus reports update the state every caller reads, but they still travel
+		// through the input listeners: the alternate screen clears its selection on
+		// focus out from one of them, and consuming the report here would hide it.
+		const focusReport =
+			data === TERMINAL_FOCUS_IN ? "focused" : data === TERMINAL_FOCUS_OUT ? "unfocused" : undefined;
+		if (focusReport) {
+			this.setTerminalFocusState(focusReport);
+		}
 
 		if (this.inputListeners.size > 0) {
 			let current = data;
@@ -979,6 +1025,11 @@ export abstract class TuiBase extends Container implements TUI {
 				return;
 			}
 			data = current;
+		}
+
+		// A report no listener claimed is not typing.
+		if (focusReport) {
+			return;
 		}
 
 		// Consume terminal cell size responses without blocking unrelated input.

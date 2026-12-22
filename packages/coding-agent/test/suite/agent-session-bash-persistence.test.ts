@@ -248,8 +248,6 @@ describe("AgentSession bash and persistence characterization", () => {
 		await harness.session.prompt("start");
 
 		const entries = harness.sessionManager.getEntries();
-		// Execution-trace records (`step.turn`, `step.tool_execution`) sit between the
-		// messages; they are `custom` entries and never reach the model.
 		expect(entries.filter((entry) => entry.type !== "custom").map((entry) => entry.type)).toEqual([
 			"custom_message",
 			"message",
@@ -257,8 +255,14 @@ describe("AgentSession bash and persistence characterization", () => {
 			"message",
 			"message",
 		]);
+		// Execution-trace records (`step.turn`, `step.tool_execution`) sit between the
+		// messages; they are `custom` entries and never reach the model. The prompt
+		// records are the same kind of entry: `prompt-input` keeps the line the user
+		// typed for `/undo`, `prompt-edit-restored` marks a restored path.
 		expect(
-			entries.filter((entry) => entry.type === "custom").every((entry) => entry.customType.startsWith("step.")),
+			entries
+				.filter((entry) => entry.type === "custom")
+				.every((entry) => entry.customType.startsWith("step.") || entry.customType.startsWith("prompt-")),
 		).toBe(true);
 		expect(harness.session.messages.map((message) => message.role)).toEqual([
 			"custom",

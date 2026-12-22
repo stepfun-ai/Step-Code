@@ -21,17 +21,15 @@ describe("Documentation example", () => {
 				const { preparation, branchEntries } = event;
 				// sessionManager, modelRegistry, and model come from ctx
 				const { sessionManager, modelRegistry } = ctx;
-				const { messagesToSummarize, turnPrefixMessages, tokensBefore, firstKeptEntryId, isSplitTurn } =
-					preparation;
+				const { messagesToSummarize, tokensBefore, firstKeptEntryId } = preparation;
 
 				// Verify types
 				expect(Array.isArray(messagesToSummarize)).toBe(true);
-				expect(Array.isArray(turnPrefixMessages)).toBe(true);
-				expect(typeof isSplitTurn).toBe("boolean");
 				expect(typeof tokensBefore).toBe("number");
 				expect(typeof sessionManager.getEntries).toBe("function");
 				expect(typeof modelRegistry.getApiKeyAndHeaders).toBe("function");
-				expect(typeof firstKeptEntryId).toBe("string");
+				// A compaction keeps nothing, so the preparation names no retained entry.
+				expect(firstKeptEntryId).toBeUndefined();
 				expect(Array.isArray(branchEntries)).toBe(true);
 
 				const summary = messagesToSummarize
@@ -98,9 +96,7 @@ describe("Documentation example", () => {
 					messagesToSummarize: [
 						{ role: "user", content: [{ type: "text", text: "please remember this" }], timestamp: Date.now() },
 					],
-					turnPrefixMessages: [],
 					tokensBefore: 42,
-					firstKeptEntryId: "entry-1",
 				},
 				branchEntries: [],
 				signal: new AbortController().signal,
@@ -124,13 +120,14 @@ describe("Documentation example", () => {
 			expect.anything(),
 			expect.objectContaining({ apiKey: expect.anything() }),
 		);
+		// The example keeps nothing, matching the default: no firstKeptEntryId is returned.
 		expect(result).toMatchObject({
 			compaction: {
 				summary: "custom provider summary",
-				firstKeptEntryId: "entry-1",
 				tokensBefore: 42,
 			},
 		});
+		expect(result.compaction.firstKeptEntryId).toBeUndefined();
 	});
 
 	it("compact event should have correct fields", () => {

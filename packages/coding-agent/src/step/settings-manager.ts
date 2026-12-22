@@ -12,7 +12,9 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import lockfile from "proper-lockfile";
 import { SettingsManager, type SettingsManagerCreateOptions } from "../core/settings-manager.ts";
+import type { ToolSearchMode } from "../core/tool-search/contracts.ts";
 import { stripBom } from "../utils/text.ts";
+import { normalizeAcpAgents, type StepAcpAgentsConfig } from "./acp-agents.ts";
 import { readStepConfig, StepTomlSettingsStorage, writeStepConfig } from "./config-toml.ts";
 import { resolveStepAgentDir, resolveStepConfigDir } from "./environment.ts";
 import {
@@ -50,16 +52,44 @@ export interface StepSettings {
 	/** Enables the user feedback submission flow. Defaults to enabled. */
 	feedbackEnabled?: boolean;
 	/**
-	 * `[tools] repeat_call_guard`: notice a run that keeps issuing the same tool
-	 * call, and stop it once the repeat is unrecoverable. Defaults to enabled.
+	 * `[tools] repeat_call_guard`: notice repeated identical tool calls and outputs
+	 * across turns. Defaults to enabled.
 	 */
 	repeatToolCallGuard?: boolean;
+	/**
+	 * `[tools] repeat_reasoning_guard`: notice an unchanged exposed-thinking
+	 * fingerprint across turns. Defaults to disabled.
+	 */
+	repeatReasoningGuard?: boolean;
+	/**
+	 * `[tools] repeat_single_turn_guard`: notice repeated reasoning/text or tool
+	 * calls within one assistant response. Defaults to enabled.
+	 */
+	repeatSingleTurnGuard?: boolean;
 	/** `[subagent] background`: `false` runs `run_in_background` subagent calls in the foreground. */
 	subagentBackground?: boolean;
 	/** `[subagent] background_timeout_seconds`: default per-turn wall-clock limit of a background lane. */
 	subagentBackgroundTimeoutSeconds?: number;
 	/** `[subagent] max_concurrency`: default number of child processes a parallel subagent batch runs at once. */
 	subagentMaxConcurrency?: number;
+	/** `[acp_agents]`: external ACP agents addressable through the subagent tool. */
+	acpAgents?: StepAcpAgentsConfig;
+	/**
+	 * `[tools] tool_search_mode`: deferred tool loading mode. `off` (default)
+	 * sends every active tool schema; `auto` picks native where the provider
+	 * supports it and local otherwise; `local` hides deferred definitions behind
+	 * LocalToolSearch + DeferredToolCall; `native` requires an Anthropic Messages
+	 * provider with `supportsToolReferences`.
+	 */
+	toolSearchMode?: ToolSearchMode;
+}
+
+export const STEP_TOOL_SEARCH_MODES: readonly ToolSearchMode[] = ["off", "auto", "local", "native"];
+
+export function normalizeStepToolSearchMode(value: unknown): ToolSearchMode | undefined {
+	return typeof value === "string" && (STEP_TOOL_SEARCH_MODES as readonly string[]).includes(value)
+		? (value as ToolSearchMode)
+		: undefined;
 }
 
 type JsonObject = Record<string, unknown>;
@@ -122,6 +152,8 @@ export interface StepSettingsManager extends SettingsManager {
 	setStepNonInteractiveApproval(mode: StepNonInteractiveApproval | undefined): void;
 	getStepAutoResume(): boolean | undefined;
 	setStepAutoResume(enabled: boolean | undefined): void;
+	/** Apply an in-memory product-setting override (CLI flags); never written to disk. */
+	applyStepOverrides(patch: Partial<StepSettings>): void;
 }
 
 interface ReadResult {
@@ -265,10 +297,19 @@ function normalizeSettings(value: JsonObject, resetLegacy = true): StepSettings 
 			break;
 		}
 	}
-	const repeatToolCallGuard = [value.repeatToolCallGuard, asObject(value.tools)?.repeat_call_guard].find(
+	const tools = asObject(value.tools);
+	const repeatToolCallGuard = [value.repeatToolCallGuard, tools?.repeat_call_guard].find(
 		(candidate): candidate is boolean => typeof candidate === "boolean",
 	);
 	if (repeatToolCallGuard !== undefined) result.repeatToolCallGuard = repeatToolCallGuard;
+	const repeatReasoningGuard = [value.repeatReasoningGuard, tools?.repeat_reasoning_guard].find(
+		(candidate): candidate is boolean => typeof candidate === "boolean",
+	);
+	if (repeatReasoningGuard !== undefined) result.repeatReasoningGuard = repeatReasoningGuard;
+	const repeatSingleTurnGuard = [value.repeatSingleTurnGuard, tools?.repeat_single_turn_guard].find(
+		(candidate): candidate is boolean => typeof candidate === "boolean",
+	);
+	if (repeatSingleTurnGuard !== undefined) result.repeatSingleTurnGuard = repeatSingleTurnGuard;
 	const subagent = asObject(value.subagent);
 	const subagentBackground = [value.subagentBackground, subagent?.background].find(
 		(candidate): candidate is boolean => typeof candidate === "boolean",
@@ -282,6 +323,12 @@ function normalizeSettings(value: JsonObject, resetLegacy = true): StepSettings 
 		isValidSubagentMaxConcurrency,
 	);
 	if (subagentConcurrency !== undefined) result.subagentMaxConcurrency = subagentConcurrency;
+	const acpAgents = normalizeAcpAgents(value.acpAgents ?? value.acp_agents);
+	if (acpAgents && Object.keys(acpAgents.agents).length > 0) result.acpAgents = acpAgents.agents;
+	const toolSearchMode = [value.toolSearchMode, value.tool_search_mode, tools?.toolSearchMode, tools?.tool_search_mode]
+		.map(normalizeStepToolSearchMode)
+		.find((candidate) => candidate !== undefined);
+	if (toolSearchMode !== undefined) result.toolSearchMode = toolSearchMode;
 	if (resetLegacy) resetLegacyPermissionSettings(result, winningPresetCandidate, winningModeCandidate);
 	return result;
 }
@@ -320,9 +367,13 @@ export const STEP_SETTING_ALIASES: Record<keyof StepSettings, readonly string[]>
 	fullAccessAcknowledged: [],
 	feedbackEnabled: [],
 	repeatToolCallGuard: [],
+	repeatReasoningGuard: [],
+	repeatSingleTurnGuard: [],
 	subagentBackground: [],
 	subagentBackgroundTimeoutSeconds: [],
 	subagentMaxConcurrency: [],
+	acpAgents: ["acp_agents"],
+	toolSearchMode: ["tool_search_mode"],
 };
 
 /** Nested table spellings each product setting also answers to. */
@@ -353,9 +404,13 @@ export const STEP_SETTING_NESTED_ALIASES: Record<keyof StepSettings, readonly (r
 	],
 	feedbackEnabled: [["feedback", "enabled"]],
 	repeatToolCallGuard: [["tools", "repeat_call_guard"]],
+	repeatReasoningGuard: [["tools", "repeat_reasoning_guard"]],
+	repeatSingleTurnGuard: [["tools", "repeat_single_turn_guard"]],
 	subagentBackground: [["subagent", "background"]],
 	subagentBackgroundTimeoutSeconds: [["subagent", "background_timeout_seconds"]],
 	subagentMaxConcurrency: [["subagent", "max_concurrency"]],
+	acpAgents: [],
+	toolSearchMode: [["tools", "tool_search_mode"]],
 };
 
 function deleteNestedAlias(root: JsonObject, path: readonly string[]): void {
@@ -407,6 +462,12 @@ function validatePatch(settings: Partial<StepSettings>): Partial<StepSettings> {
 	if (settings.repeatToolCallGuard !== undefined && typeof settings.repeatToolCallGuard !== "boolean") {
 		throw new Error(`Invalid Step repeatToolCallGuard setting: ${String(settings.repeatToolCallGuard)}`);
 	}
+	if (settings.repeatReasoningGuard !== undefined && typeof settings.repeatReasoningGuard !== "boolean") {
+		throw new Error(`Invalid Step repeatReasoningGuard setting: ${String(settings.repeatReasoningGuard)}`);
+	}
+	if (settings.repeatSingleTurnGuard !== undefined && typeof settings.repeatSingleTurnGuard !== "boolean") {
+		throw new Error(`Invalid Step repeatSingleTurnGuard setting: ${String(settings.repeatSingleTurnGuard)}`);
+	}
 	if (settings.subagentBackground !== undefined && typeof settings.subagentBackground !== "boolean") {
 		throw new Error(`Invalid Step subagentBackground setting: ${String(settings.subagentBackground)}`);
 	}
@@ -424,6 +485,20 @@ function validatePatch(settings: Partial<StepSettings>): Partial<StepSettings> {
 	) {
 		throw new Error(
 			`Invalid Step subagentMaxConcurrency setting: ${String(settings.subagentMaxConcurrency)} (expected a positive integer)`,
+		);
+	}
+	if (
+		settings.acpAgents !== undefined &&
+		(typeof settings.acpAgents !== "object" || settings.acpAgents === null || Array.isArray(settings.acpAgents))
+	) {
+		throw new Error("Invalid Step acpAgents setting: expected a table");
+	}
+	if (
+		settings.toolSearchMode !== undefined &&
+		normalizeStepToolSearchMode(settings.toolSearchMode) !== settings.toolSearchMode
+	) {
+		throw new Error(
+			`Invalid Step toolSearchMode setting: ${String(settings.toolSearchMode)} (expected off, auto, local, or native)`,
 		);
 	}
 	const normalized = { ...settings };
@@ -540,6 +615,10 @@ class StepSettingsStore {
 			if (isValidSubagentMaxConcurrency(concurrency)) continue;
 			this.errors.push({ scope, path, error: new Error(invalidSubagentMaxConcurrencyMessage(concurrency)) });
 		}
+		const acpAgents = normalizeAcpAgents(value.acpAgents ?? value.acp_agents);
+		for (const message of acpAgents?.errors ?? []) {
+			this.errors.push({ scope, path, error: new Error(message) });
+		}
 		return value;
 	}
 
@@ -578,9 +657,15 @@ class StepSettingsStore {
 				if (value === undefined) delete next[rawKey];
 				else next[rawKey] = clone(value);
 			}
-			if (path.endsWith(".toml"))
-				writeStepConfig(path, { ...readStepConfig(path), ...next }, { editorDirective: scope === "global" });
-			else writeFileSync(path, `${JSON.stringify(next, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+			if (path.endsWith(".toml")) {
+				const currentToml = readStepConfig(path);
+				// `next` already contains every current field except `mcp_servers`,
+				// which the sidecar reader deliberately excludes. Preserve that table
+				// without merging the whole document back over removed setting aliases.
+				const document =
+					currentToml.mcp_servers === undefined ? next : { ...next, mcp_servers: currentToml.mcp_servers };
+				writeStepConfig(path, document, { editorDirective: scope === "global" });
+			} else writeFileSync(path, `${JSON.stringify(next, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
 			if (scope === "global") this.global = next;
 			else this.project = next;
 		} catch (error) {
@@ -623,11 +708,17 @@ class StepSettingsStore {
 class StepSettingsDecorator {
 	private readonly pi: SettingsManager;
 	private readonly store: StepSettingsStore;
+	private readonly overrides: Partial<StepSettings> = {};
 
 	constructor(pi: SettingsManager, options: StepSettingsDecoratorOptions = {}) {
 		this.pi = pi;
 		const projectTrusted = options.projectTrusted ?? pi.isProjectTrusted();
 		this.store = new StepSettingsStore(derivePaths(options), projectTrusted);
+	}
+
+	applyStepOverrides(patch: Partial<StepSettings>): void {
+		validatePatch(patch);
+		Object.assign(this.overrides, patch);
 	}
 
 	getPiSettingsManager(): SettingsManager {
@@ -641,7 +732,12 @@ class StepSettingsDecorator {
 		// (`feedback.enabled`) during normalization.
 		const global = this.store.getGlobal();
 		const project = this.store.getProject();
-		const settings = { ...normalizeSettings(global, false), ...normalizeSettings(project, false) };
+		const normalizedGlobal = normalizeSettings(global, false);
+		const normalizedProject = normalizeSettings(project, false);
+		const settings = { ...normalizedGlobal, ...normalizedProject };
+		if (normalizedGlobal.acpAgents || normalizedProject.acpAgents) {
+			settings.acpAgents = { ...normalizedGlobal.acpAgents, ...normalizedProject.acpAgents };
+		}
 		const localPolicy = savedPermissionSelection(project);
 		const policy =
 			localPolicy.preset !== undefined || localPolicy.mode !== undefined
@@ -649,7 +745,7 @@ class StepSettingsDecorator {
 				: savedPermissionSelection(global);
 		// A partial project setting must not reactivate a migrated legacy grant.
 		resetLegacyPermissionSettings(settings, policy.preset, policy.mode);
-		return settings;
+		return { ...settings, ...this.overrides };
 	}
 
 	getStepGlobalSettings(): StepSettings {
@@ -774,6 +870,7 @@ export function decorateStepSettingsManager(
 		"setStepNonInteractiveApproval",
 		"getStepAutoResume",
 		"setStepAutoResume",
+		"applyStepOverrides",
 		"setProjectTrusted",
 		"reload",
 		"flush",

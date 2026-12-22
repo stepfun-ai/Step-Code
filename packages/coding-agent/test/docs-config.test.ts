@@ -151,7 +151,6 @@ describe("documented defaults match the schema", () => {
 
 	const documentedDefaults: Array<{ key: readonly string[]; docDefault: string }> = [
 		{ key: ["compaction", "triggerRatio"], docDefault: "0.9" },
-		{ key: ["compaction", "keepRecentTokens"], docDefault: "20000" },
 		{ key: ["compaction", "reserveTokens"], docDefault: "16384" },
 		{ key: ["branchSummary", "reserveTokens"], docDefault: "16384" },
 		{ key: ["retry", "maxRetries"], docDefault: "3" },

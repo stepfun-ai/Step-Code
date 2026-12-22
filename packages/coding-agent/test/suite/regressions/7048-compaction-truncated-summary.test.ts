@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createHarness, type Harness } from "../harness.ts";
 
 function seedCompactableSession(harness: Harness): void {
-	harness.settingsManager.applyOverrides({ compaction: { keepRecentTokens: 1 } });
+	harness.settingsManager.applyOverrides({ compaction: {} });
 	const now = Date.now();
 	harness.sessionManager.appendMessage({
 		role: "user",

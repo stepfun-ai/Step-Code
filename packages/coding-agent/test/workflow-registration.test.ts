@@ -57,6 +57,7 @@ describe("workflow registration", () => {
 		// QuickJS, so there is no environment left to degrade into, and nothing to
 		// warn about at session start.
 		expect(h.tools.has("workflow")).toBe(true);
+		expect(h.tools.get("workflow")?.shouldDefer).toBeUndefined();
 		for (const handler of h.handlers.get("session_start") ?? []) handler({ type: "session_start" }, h.ctx);
 		expect(h.notifications).toEqual([]);
 	});
@@ -84,5 +85,6 @@ describe("workflow registration", () => {
 			vmExecutor: async () => ({ value: null, meta: {} }),
 		})(h.api);
 		expect(h.tools.has("workflow")).toBe(true);
+		expect(h.tools.get("workflow")?.shouldDefer).toBeUndefined();
 	});
 });

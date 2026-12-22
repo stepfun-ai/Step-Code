@@ -17,7 +17,9 @@ import { CONFIG_DIR_NAME } from "../config.ts";
 import { CHILD_SESSION_ORIGIN } from "../core/child-session.ts";
 import type { ExtensionAPI, ExtensionContext, ExtensionFactory, InlineExtension } from "../core/extensions/types.ts";
 import type { ModelQueueState } from "../core/model-fetch.ts";
+import type { AgentRunFailure } from "../core/run-failure.ts";
 import type { NewSessionOptions } from "../core/session-manager.ts";
+import type { StepAcpAgentsConfig } from "../step/acp-agents.ts";
 import { resolveStepAgentDir, resolveStepConfigDir } from "../step/environment.ts";
 import {
 	isValidSubagentBackgroundTimeout,
@@ -27,11 +29,32 @@ import {
 	SUBAGENT_BACKGROUND_TIMEOUT_MIN_SECONDS,
 	SUBAGENT_MAX_CONCURRENCY_DEFAULT,
 } from "../step/settings-manager.ts";
+import type { StepChildRoute } from "../step/subagent-route.ts";
 import type { StepTelemetryReporter } from "../step/telemetry.ts";
+import {
+	type GoalLifecycleChange,
+	getStepGoal,
+	STEP_GOAL_LIFECYCLE_CHANNEL,
+	type StepGoalStatus,
+} from "./step-schedule.ts";
 import type { StepAgentConfig, StepAgentScope } from "./step-subagent-agents.ts";
-import { executeSubagent, prepareSubagentRun, runPreparedSubagent } from "./subagent/execute.ts";
+import { runAcpSubagent } from "./subagent/acp-runner.ts";
+import {
+	buildStepAgentListingMessage,
+	collectStepAgentListing,
+	latestStepAgentListing,
+	type StepAgentListingDetails,
+	sameStepAgentListing,
+} from "./subagent/agent-listing.ts";
+import {
+	executeSubagent,
+	prepareSubagentRun,
+	runPreparedSubagent,
+	type SubagentExecutionOptions,
+} from "./subagent/execute.ts";
 import {
 	allocateStepWorktree,
+	CHILD_MARKER,
 	cloneUsage,
 	emptyUsage,
 	isRecordValue,
@@ -57,7 +80,17 @@ import { buildSubagentToolDescription } from "./subagent/tool-description.ts";
 // Lane-notification primitives moved to ./subagent/lane-events.ts; re-exported
 // here to keep this module's public surface stable.
 export type { BackgroundLaneEvent, BackgroundLaneSubscribeLevel } from "./subagent/lane-events.ts";
-export { escapeXmlAttr } from "./subagent/lane-events.ts";
+export {
+	escapeXmlAttr,
+	readLaneControl,
+	SUBAGENT_LANE_CONTROL_CHANNEL,
+	type SubagentLaneControl,
+} from "./subagent/lane-events.ts";
+
+// Re-export alone does not bring the names into this module's scope, and the bus
+// subscription below reads them directly.
+import { readLaneControl, SUBAGENT_LANE_CONTROL_CHANNEL } from "./subagent/lane-events.ts";
+
 // Lane lifecycle (createLane/startLane/stopLane/replyToLane) moved to
 // ./subagent/lane-lifecycle.ts; the lane shape is re-exported for the same reason.
 export type { BackgroundAgentLane } from "./subagent/lane-lifecycle.ts";
@@ -91,7 +124,7 @@ export {
 const MAX_PARALLEL_TASKS = 1000;
 export const MAX_JSON_LINE_BYTES = 2 * 1024 * 1024;
 const MAX_MESSAGES = 256;
-export const CHILD_MARKER = "STEPCODE_SUBAGENT_CHILD";
+export { CHILD_MARKER };
 /** Carries the parent's spawning tool call id into a child process; see `childSessionHeader`. */
 export const PARENT_TOOL_CALL_ID_ENV = "STEPCODE_PARENT_TOOL_CALL_ID";
 
@@ -131,8 +164,16 @@ export interface StepSubagentRunResult {
 	model?: string;
 	stopReason?: string;
 	errorMessage?: string;
-	/** Live projection populated from Pi's JSON event stream. */
+	/** Structured run failure reported by the child on `agent_settled`. */
+	failure?: AgentRunFailure;
+	/** Machine-readable projection of `failure.kind`. */
+	failureKind?: AgentRunFailure["kind"];
+	/** Machine-readable projection of `failure.reason`. */
+	reasonCode?: AgentRunFailure["reason"];
+	/** Live projection populated from Pi's JSON event stream: the reply text being streamed. */
 	activeText?: string;
+	/** Reasoning being streamed in the current message, kept apart from the reply text; cleared at `message_end`. */
+	activeThinking?: string;
 	activeTool?: string;
 	activeToolArgs?: string;
 	activeToolOutput?: string;
@@ -153,6 +194,28 @@ export interface StepSubagentRunResult {
 	/** Titles of blocking dialogs the child raised and that were auto-cancelled (nobody can answer them). */
 	cancelledPrompts?: string[];
 }
+
+/**
+ * A confirmation a child process raised through its own extension UI — in
+ * practice the Step permission controller asking whether a tool call may write
+ * or execute.
+ *
+ * A child runs with `--mode rpc`, where no terminal belongs to it, so an
+ * embedding host that can show the question supplies a handler and answers
+ * it with the user's verdict. Without one the prompt is cancelled, which the
+ * child's policy reads as a denial: the call is never executed.
+ */
+export interface StepSubagentApprovalPrompt {
+	/** Dialog title, e.g. `Approve write_file [1a2b3c4d]`. */
+	readonly title: string;
+	/** Dialog body: the decision's reason and the summarized tool input. */
+	readonly message: string;
+	/** Aborts when the parent turn is cancelled or the lane is stopped. */
+	readonly signal?: AbortSignal;
+}
+
+/** Answer a child's confirmation prompt; `true` lets the call run. */
+export type StepSubagentApprovalHandler = (prompt: StepSubagentApprovalPrompt) => Promise<boolean>;
 
 export interface StepSubagentRunInput {
 	onModelRequest?: (event: import("../core/rate-limit.ts").ModelRequestProgress) => void;
@@ -202,6 +265,23 @@ export interface StepSubagentRunInput {
 		readOnly?: string[];
 		writable?: string[];
 	};
+	/**
+	 * Step CLI entry script for the child. Defaults to the current process's
+	 * `argv[1]`, which is right for the CLI but not for a host such as the Web
+	 * server, whose own entry does not accept `--mode rpc`.
+	 */
+	cliPath?: string;
+	/**
+	 * Answer the child's confirmation prompts with a real user decision. An
+	 * embedding host with a UI sets it so a subagent's write asks the same way the
+	 * main session does; without it every such prompt is cancelled.
+	 */
+	requestApproval?: StepSubagentApprovalHandler;
+	/**
+	 * Billing route the child must use instead of the global Plan route in
+	 * `auth.json` (a Web session on another route). Omitted by the CLI.
+	 */
+	childRoute?: StepChildRoute | null;
 }
 
 /** Injectable runner used by embedders and tests. The default runner launches
@@ -222,6 +302,8 @@ export interface StepWorktreeManager {
 export interface StepSubagentResultRecord extends StepSubagentRunResult {
 	agent: string;
 	agentSource: StepAgentConfig["source"] | "unknown";
+	/** Avatar colour declared by the agent definition; absent for the default neutral avatar. */
+	agentColor?: string;
 	task: string;
 	/** Caller-supplied short label for the task; absent when the call gave none. */
 	description?: string;
@@ -282,6 +364,22 @@ export interface StepSubagentExtensionOptions {
 	worktreeManager?: StepWorktreeManager;
 	/** Optional child runner, primarily useful for embedded hosts/tests. */
 	runner?: StepSubagentRunner;
+	/** CLI entry the default runner launches; see `StepSubagentRunInput.cliPath`. Ignored with a custom runner. */
+	cliPath?: string;
+	/**
+	 * Answer child confirmation prompts; see `StepSubagentRunInput.requestApproval`.
+	 * Ignored with a custom runner.
+	 */
+	requestApproval?: StepSubagentApprovalHandler;
+	/**
+	 * Parent session's billing route, read on every child spawn and passed as
+	 * `StepSubagentRunInput.childRoute`. Undefined keeps the child on `auth.json`;
+	 * null tells it to use no Step credential (the parent has no Step route).
+	 * Unlike `cliPath` / `requestApproval`, the route is attached to the run
+	 * input before the runner, so custom runners receive it too (workflow
+	 * custom runners do not).
+	 */
+	childRoute?: () => StepChildRoute | null | undefined;
 	/** Optional process reporter; telemetry never owns child execution. */
 	telemetry?: StepTelemetryReporter;
 	/**
@@ -296,6 +394,8 @@ export interface StepSubagentExtensionOptions {
 	 * the built-in default; it may exceed the default.
 	 */
 	maxConcurrencySettings?: () => StepSubagentConcurrencySettings | undefined;
+	/** Host-supplied external ACP agent declarations (`[acp_agents]` in config.toml). */
+	acpAgents?: () => StepAcpAgentsConfig | undefined;
 }
 
 export interface StepSubagentBackgroundSettings {
@@ -526,12 +626,36 @@ export function isFailed(result: Pick<StepSubagentRunResult, "exitCode" | "stopR
  * message, so this only has to carry what the transcript cannot express.
  */
 export function settledTurnOutcome(
-	failure: string | undefined,
+	failure: AgentRunFailure | undefined,
 	aborted: boolean,
-): { exitCode: number; stopReason?: string; errorMessage?: string } {
+): Pick<StepSubagentRunResult, "exitCode" | "stopReason" | "errorMessage" | "failure" | "failureKind" | "reasonCode"> {
 	if (aborted) return { exitCode: 0, stopReason: "aborted", errorMessage: "Subagent was aborted" };
-	if (failure) return { exitCode: 1, stopReason: "error", errorMessage: failure };
+	if (failure) {
+		return {
+			exitCode: 1,
+			stopReason: "error",
+			errorMessage: failure.message,
+			failure,
+			failureKind: failure.kind,
+			reasonCode: failure.reason,
+		};
+	}
 	return { exitCode: 0 };
+}
+
+function isIncompleteTurnReason(
+	value: unknown,
+): value is Extract<AgentRunFailure, { kind: "incomplete_turn" }>["reason"] {
+	return value === "missing_tool_call" || value === "no_visible_output" || value === "truncated_without_output";
+}
+
+function isGuardStopReason(value: unknown): value is Extract<AgentRunFailure, { kind: "guard_stop" }>["reason"] {
+	return value === "single_turn_loop" || value === "repeated_reasoning_no_progress" || value === "repeated_tool_calls";
+}
+
+function isAgentRunFailure(value: Record<string, unknown>): value is AgentRunFailure {
+	if (value.kind === "incomplete_turn") return isIncompleteTurnReason(value.reason);
+	return value.kind === "guard_stop" && isGuardStopReason(value.reason);
 }
 
 /**
@@ -539,15 +663,20 @@ export function settledTurnOutcome(
  *
  * A settled run is not automatically a successful one: a terminal incomplete turn
  * keeps the provider's stop reason on its assistant message, so the child reports
- * the failure on `agent_settled` instead.
+ * the failure on `agent_settled` instead. Valid failures cross the RPC boundary
+ * unchanged apart from a fallback message; an older malformed failure still fails
+ * the run rather than being mistaken for success.
  */
-export function readSettledFailure(event: Record<string, unknown>): string | undefined {
+export function readSettledFailure(event: Record<string, unknown>): AgentRunFailure | undefined {
 	if (event.type !== "agent_settled") return undefined;
 	const failure = isRecordValue(event.failure) ? event.failure : undefined;
 	if (!failure) return undefined;
-	return typeof failure.message === "string" && failure.message
-		? failure.message
-		: "The agent run ended without a usable answer.";
+	const message =
+		typeof failure.message === "string" && failure.message
+			? failure.message
+			: "The agent run ended without a usable answer.";
+	if (isAgentRunFailure(failure)) return { ...failure, message };
+	return { kind: "incomplete_turn", reason: "no_visible_output", message };
 }
 
 export function resultText(result: StepSubagentRunResult): string {
@@ -615,6 +744,7 @@ export function parseJsonEvent(
 		foldModelQueue(current, candidate);
 	} else if (type === "message_start") {
 		current.activeText = "";
+		current.activeThinking = undefined;
 		current.activeTool = undefined;
 		current.activeToolArgs = undefined;
 		current.activeToolOutput = undefined;
@@ -623,8 +753,12 @@ export function parseJsonEvent(
 		const updateType = typeof update?.type === "string" ? update.type : "";
 		const delta =
 			typeof update?.delta === "string" ? update.delta : typeof update?.text === "string" ? update.text : "";
-		if (delta && /(?:text|reasoning|thinking).*delta|delta/u.test(updateType)) {
+		// Only reply text is `activeText`; reasoning is a separate stream so hosts can
+		// render it as thinking, and tool-call argument JSON belongs to the tool.
+		if (delta && updateType === "text_delta") {
 			current.activeText = `${current.activeText ?? ""}${delta}`.slice(-50_000);
+		} else if (delta && updateType === "thinking_delta") {
+			current.activeThinking = `${current.activeThinking ?? ""}${delta}`.slice(-50_000);
 		}
 		if (update && updateType === "toolcall_start") {
 			current.activeTool =
@@ -658,6 +792,7 @@ export function parseJsonEvent(
 			current.stopReason = message.stopReason;
 			current.errorMessage = message.errorMessage;
 			current.activeText = assistantText(message) || current.activeText;
+			current.activeThinking = undefined;
 			current.activeTool = undefined;
 			current.activeToolArgs = undefined;
 		}
@@ -766,6 +901,44 @@ export const SUBAGENT_BACKGROUND_DISABLE_ENV = "STEP_DISABLE_SUBAGENT_BACKGROUND
 
 function envFlagEnabled(value: string | undefined): boolean {
 	return value === "1" || value?.toLowerCase() === "true" || value?.toLowerCase() === "on";
+}
+
+/** The session goal that is active on `ctx`'s branch right now, if any. */
+function activeGoalId(ctx: ExtensionContext): string | undefined {
+	const manager = ctx.sessionManager;
+	if (!manager) return undefined;
+	const entries = typeof manager.getBranch === "function" ? manager.getBranch() : manager.getEntries();
+	const goal = getStepGoal(entries, manager.getSessionId());
+	return goal?.status === "active" ? goal.id : undefined;
+}
+
+/**
+ * Goal states that stop the goal's background lanes, with the reason their
+ * notification gives. `complete` is absent: the agent decided the goal is done,
+ * and work it still has running is its own to collect.
+ */
+const GOAL_LANE_STOP_REASONS: Partial<Record<StepGoalStatus, string>> = {
+	paused: "the goal was paused",
+	blocked: "the goal was marked blocked",
+	usage_limited: "the goal stopped on a usage limit",
+	budget_limited: "the goal's token budget ran out",
+};
+
+/**
+ * Why a goal change stops the lanes working for that goal, or undefined when
+ * the goal is still running (or finished). Only a goal leaving `active` counts:
+ * its lanes started while it was active.
+ */
+export function goalLaneStopReason(payload: unknown): { goalId: string; reason: string } | undefined {
+	if (!isRecordValue(payload)) return undefined;
+	const change = payload as Partial<GoalLifecycleChange>;
+	const goalId = isRecordValue(change.goal) && typeof change.goal.id === "string" ? change.goal.id : undefined;
+	if (!goalId) return undefined;
+	if (change.changeKind === "cleared") return { goalId, reason: "the goal was cleared" };
+	if (change.changeKind !== "status_changed" || change.stateBefore !== "active" || !change.stateAfter)
+		return undefined;
+	const reason = GOAL_LANE_STOP_REASONS[change.stateAfter];
+	return reason ? { goalId, reason } : undefined;
 }
 
 /**
@@ -877,6 +1050,18 @@ async function withSubagentListWidget(
 	}
 }
 
+/** Stamp the parent's current billing route on every child spawn; no-op without a route source. */
+function withChildRoute(
+	runner: StepSubagentRunner,
+	childRoute: (() => StepChildRoute | null | undefined) | undefined,
+): StepSubagentRunner {
+	if (!childRoute) return runner;
+	return (input) => {
+		const route = childRoute();
+		return runner(route !== undefined ? { ...input, childRoute: route } : input);
+	};
+}
+
 /** Construct the hidden inline extension used by the Step launcher. */
 export function createStepSubagentExtension(options: StepSubagentExtensionOptions = {}): ExtensionFactory {
 	// The configured setting is validated where it is read; a host option is a
@@ -896,13 +1081,80 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
 		worktreeManager: options.worktreeManager ?? {
 			allocate: allocateStepWorktree,
 		},
-		runner: options.runner ?? runStepSubagentProcess,
+		runner: withChildRoute(
+			options.runner ??
+				((input: StepSubagentRunInput) => {
+					if (input.agent.backend === "acp") return runAcpSubagent(input);
+					return runStepSubagentProcess({
+						...input,
+						...(options.cliPath === undefined ? {} : { cliPath: options.cliPath }),
+						...(options.requestApproval === undefined ? {} : { requestApproval: options.requestApproval }),
+					});
+				}),
+			options.childRoute,
+		),
 		maxConcurrencySettings: options.maxConcurrencySettings,
+		acpAgents: options.acpAgents,
 	};
 	return (pi: ExtensionAPI): void => {
 		// The child process inherits this marker. It still gets Step's provider and
 		// tool profile, but does not recursively expose another subagent tool.
 		if (process.env[CHILD_MARKER] === "1") return;
+
+		// Custom-agent listing: announce the configured catalog in a hidden
+		// runtime-context reminder instead of embedding it in the static tool
+		// description, so history stays append-only and the provider's cached
+		// tools/system prefix never changes when an agent file is added or removed.
+		let agentListing: StepAgentListingDetails | undefined;
+		const listingSource = () => ({
+			agentDir: resolved.agentDir,
+			configDirName: resolved.configDirName,
+			acpAgents: resolved.acpAgents?.(),
+		});
+		const subagentToolActive = () => pi.getActiveTools().includes("subagent");
+
+		pi.on("session_start", () => {
+			agentListing = undefined;
+		});
+
+		pi.on("before_agent_start", async (_event, ctx) => {
+			if (!subagentToolActive()) return undefined;
+			// Read every context getter before awaiting discovery: a session replaced
+			// during the read would make later reads throw on a dead runner.
+			const cwd = ctx.cwd;
+			const previous = latestStepAgentListing(
+				ctx.sessionManager.buildContextEntries().filter((entry) => entry.type === "custom_message"),
+			);
+			const source = listingSource();
+			const next = await collectStepAgentListing(cwd, source);
+			agentListing = next;
+			if (sameStepAgentListing(previous, next)) return undefined;
+			// An empty catalog with no earlier announcement has nothing to state.
+			if (previous === undefined && next.agents.length === 0) return undefined;
+			return { message: buildStepAgentListingMessage(next) };
+		});
+
+		pi.on("context", async (event, ctx) => {
+			if (!subagentToolActive()) return undefined;
+			let current = agentListing;
+			if (current === undefined) {
+				const cwd = ctx.cwd;
+				const source = listingSource();
+				current = await collectStepAgentListing(cwd, source);
+				agentListing = current;
+			}
+			const visible = latestStepAgentListing(event.messages.filter((message) => message.role === "custom"));
+			if (sameStepAgentListing(visible, current)) return undefined;
+			// Compaction may have summarized the persisted listing away, or a run
+			// started without a user prompt; restore it request-locally at the tail.
+			if (visible === undefined && current.agents.length === 0) return undefined;
+			return {
+				messages: [
+					...event.messages,
+					{ role: "custom" as const, ...buildStepAgentListingMessage(current), timestamp: Date.now() },
+				],
+			};
+		});
 
 		const lanes = new Map<string, BackgroundAgentLane>();
 		// Background lanes are not drawn under the editor. A panel that sits above the editor for as
@@ -920,15 +1172,74 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
 		const clearLaneWidget = (): void => {
 			// Nothing to clear: this host draws no lane surface.
 		};
+		// Running tasks of this session by child session id, foreground and background,
+		// so a page can stop one child without stopping its siblings or its lane.
+		const runningTasks = new Map<string, AbortController>();
+		const session: SubagentExecutionOptions = {
+			...resolved,
+			taskControl: {
+				register: (sessionId, controller) => {
+					runningTasks.set(sessionId, controller);
+					return () => {
+						if (runningTasks.get(sessionId) === controller) runningTasks.delete(sessionId);
+					};
+				},
+			},
+		};
 		const lifecycle = createLaneLifecycle({
 			pi,
 			lanes,
-			prepare: (runParams, ctx) => prepareSubagentRun(runParams, ctx, resolved, { requireKnownAgents: true }),
+			prepare: (runParams, ctx) => prepareSubagentRun(runParams, ctx, session, { requireKnownAgents: true }),
 			run: (prepared, signal, onUpdate, ctx, laneRuntime) =>
-				runPreparedSubagent(prepared, signal, onUpdate, ctx, resolved, laneRuntime),
+				runPreparedSubagent(prepared, signal, onUpdate, ctx, session, laneRuntime),
 			outputDirectory: (ctx) => path.join(ctx.sessionManager?.getSessionDir?.() || resolved.agentDir, "tool-output"),
 			updateLaneWidget,
 			clearLaneWidget,
+			activeGoalId,
+		});
+
+		// A goal's lanes stop with the goal. Without this, `/goal pause` or an
+		// exhausted budget stops only the parent: the lane keeps spending tokens,
+		// and its terminal notification wakes the parent into another turn of the
+		// goal it was told to stop. The stop is quiet, so its notice lands as
+		// context instead of waking the parent.
+		//
+		// Every lane started under a goal stops, not only lanes of the goal that
+		// changed: a session has one goal at a time, and a goal replaced by
+		// `/goal <objective>` leaves lanes tagged with the old id that would
+		// otherwise outlive a pause of its successor.
+		pi.events?.on?.(STEP_GOAL_LIFECYCLE_CHANNEL, (payload: unknown) => {
+			const stop = goalLaneStopReason(payload);
+			if (!stop) return;
+			for (const lane of [...lanes.values()]) {
+				if (lane.status === "running" && lane.goalId !== undefined) {
+					lifecycle.stopLane(lane, { quietReason: stop.reason });
+				}
+			}
+		});
+
+		// A graphical host's stop button. A lane id runs the same `lifecycle.stopLane`
+		// the model's `agent_send action:"stop"` reaches; a child session id stops that
+		// one task only. The bus is session-local, so a page can only stop its own
+		// session's agents. The answer is synchronous, so the host can refuse a stale id.
+		pi.events?.on?.(SUBAGENT_LANE_CONTROL_CHANNEL, (payload: unknown) => {
+			const control = readLaneControl(payload);
+			if (!control) return;
+			let stopped = false;
+			if ("laneId" in control) {
+				const lane = lanes.get(control.laneId);
+				if (lane) {
+					stopped = lane.status === "running";
+					lifecycle.stopLane(lane);
+				}
+			} else {
+				const task = runningTasks.get(control.sessionId);
+				if (task && !task.signal.aborted) {
+					task.abort();
+					stopped = true;
+				}
+			}
+			control.onResult?.(stopped);
 		});
 
 		// Lanes belong to this session runtime. Quit, signals, /new, /resume,
@@ -957,7 +1268,7 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
 				const callParams = params as SubagentParams;
 				const foreground = (runParams: SubagentParams) =>
 					withSubagentListWidget(toolCallId, ctx, onUpdate, (update) =>
-						executeSubagent(runParams, signal, update, ctx, resolved, undefined, toolCallId),
+						executeSubagent(runParams, signal, update, ctx, session, undefined, toolCallId),
 					);
 				if (!callParams.run_in_background) return foreground(callParams);
 
@@ -968,7 +1279,7 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
 				}
 				// Every check that can reject the call runs before the lane exists, so
 				// a bad call returns an ordinary error and never sends a notification.
-				const preflight = await prepareSubagentRun(callParams, ctx, resolved, { requireKnownAgents: true });
+				const preflight = await prepareSubagentRun(callParams, ctx, session, { requireKnownAgents: true });
 				if (!preflight.ok) return preflight.result;
 				const lane = lifecycle.launchLane(
 					callParams,
@@ -1035,6 +1346,7 @@ export function createStepSubagentExtension(options: StepSubagentExtensionOption
 		pi.registerTool<typeof AgentSendSchema>({
 			name: "agent_send",
 			label: "Agent send",
+			searchHint: "send messages to or manage background subagent lanes",
 			description: [
 				"Manage a background lane created by subagent with run_in_background:true.",
 				'action:"reply" delivers prompt into a single-agent lane\'s ongoing transcript (interrupt:false queues it after the current turn, interrupt:true steers immediately); parallel and chain lanes cannot take replies.',

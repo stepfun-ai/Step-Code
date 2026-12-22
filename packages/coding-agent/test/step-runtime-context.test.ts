@@ -24,26 +24,74 @@ function install(initial: GitBranch | undefined, options: { now?: () => Date } =
 	const contextEntries: Array<{ type: string; customType?: string; content?: string; details?: unknown }> = [];
 	let branch = initial;
 	let reads = 0;
+	let cwd = "/workspace";
+	let managerReads = 0;
+	/** Armed by a test: the session is replaced while the next git read is in flight. */
+	let armReplacement = false;
+	/** Set once that read starts, so any getter read after it throws — as the real one does. */
+	let replacedDuringRead = false;
+	let signal: AbortSignal | undefined;
+	const signals: Array<AbortSignal | undefined> = [];
 	const api = { on: (event: string, handler: Handler) => handlers.set(event, handler) } as unknown as ExtensionAPI;
 	createStepRuntimeContextExtension({
-		readBranch: async () => {
+		readBranch: async (_cwd: string, signal?: AbortSignal) => {
+			// The replacement happens *during* the read: everything read before this
+			// point belongs to a live session, everything after it does not.
+			if (armReplacement) replacedDuringRead = true;
 			reads++;
+			signals.push(signal);
 			return branch;
 		},
 		...(options.now ? { now: options.now } : {}),
 	})(api);
+	/**
+	 * Every `ExtensionContext` getter asserts the runner is still active, so a
+	 * session replaced while the git read was in flight throws on read. Counting
+	 * reads cannot express this: the correct handler and a broken one read the same
+	 * number of getters, only in a different order around the await.
+	 */
+	const assertActive = (): void => {
+		if (replacedDuringRead) throw new Error("This extension context belongs to a replaced session");
+	};
 	const ctx = {
-		cwd: "/workspace",
-		sessionManager: {
-			buildContextEntries: () => contextEntries,
+		get cwd() {
+			assertActive();
+			return cwd;
+		},
+		get signal() {
+			assertActive();
+			return signal;
+		},
+		get sessionManager() {
+			managerReads++;
+			assertActive();
+			return { buildContextEntries: () => contextEntries };
 		},
 	} as unknown as ExtensionContext;
 	return {
 		contextEntries,
 		reads: () => reads,
+		managerReads: () => managerReads,
+		signals: () => signals,
 		sessionStart: () => handlers.get("session_start")!({ type: "session_start" }, ctx),
 		setBranch: (next: GitBranch | undefined) => {
 			branch = next;
+		},
+		setCwd: (next: string) => {
+			cwd = next;
+		},
+		setSignal: (next: AbortSignal | undefined) => {
+			signal = next;
+		},
+		/** Replace the session while the next git read is in flight. */
+		replaceDuringNextRead: () => {
+			armReplacement = true;
+			replacedDuringRead = false;
+		},
+		/** Disarm, as a fresh context for a rebound session would. */
+		recoverContext: () => {
+			armReplacement = false;
+			replacedDuringRead = false;
 		},
 		/** Run before_agent_start and persist its message the way the session does. */
 		prompt: async (): Promise<Snapshot | undefined> => {
@@ -334,5 +382,145 @@ describe("step runtime context", () => {
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}
+	});
+
+	it.skipIf(!hasGit)("ignores a redirecting GIT_DIR so the snapshot describes the cwd's repository", async () => {
+		// A hook (husky pre-commit exports GIT_DIR and GIT_INDEX_FILE) or an editor
+		// wrapper points every child git at that outer repository. The host's branch
+		// pill reads with `gitRunEnv()`; the snapshot the model sees must agree, so a
+		// read here has to mean "this folder", never "whoever launched us".
+		const outer = await mkdtemp(path.join(tmpdir(), "step-git-outer-"));
+		const inner = await mkdtemp(path.join(tmpdir(), "step-git-inner-"));
+		const git = (cwd: string, ...args: string[]) => {
+			const result = spawnSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_DIR: undefined } });
+			expect(result.status, result.stderr).toBe(0);
+		};
+		const previous = { dir: process.env.GIT_DIR, index: process.env.GIT_INDEX_FILE };
+		try {
+			git(outer, "init", "-q", "-b", "outer-branch");
+			git(inner, "init", "-q", "-b", "inner-branch");
+			process.env.GIT_DIR = path.join(outer, ".git");
+			process.env.GIT_INDEX_FILE = path.join(outer, ".git", "index");
+			// Without stripping, this would report `outer-branch`.
+			expect(await readGitBranch(inner)).toBe("inner-branch");
+		} finally {
+			if (previous.dir === undefined) delete process.env.GIT_DIR;
+			else process.env.GIT_DIR = previous.dir;
+			if (previous.index === undefined) delete process.env.GIT_INDEX_FILE;
+			else process.env.GIT_INDEX_FILE = previous.index;
+			await rm(outer, { recursive: true, force: true });
+			await rm(inner, { recursive: true, force: true });
+		}
+	});
+
+	it("does not re-read git every turn for a folder that is not a repository", async () => {
+		const runtime = install(null);
+		// A not-a-repository folder still states the date; the branch line is absent.
+		const first = await runtime.prompt();
+		expect(first?.details).toEqual({ version: 2, branch: null, date: expect.any(String) });
+		expect(first?.content).toContain("not inside a git repository");
+		expect(runtime.reads()).toBe(1);
+
+		// A turn that ran tools marks the branch possibly moved, but this cwd already
+		// answered 128. Re-spawning git every turn would add latency for a fact that
+		// has not changed.
+		for (let turn = 0; turn < 3; turn++) {
+			runtime.turnEnd([{ role: "toolResult", content: "ok" }]);
+			expect(await runtime.context(requestMessages(runtime.contextEntries))).toBeUndefined();
+		}
+		expect(runtime.reads()).toBe(1);
+	});
+
+	it("re-reads a not-a-repository folder when the working directory moves", async () => {
+		const runtime = install(null);
+		await runtime.prompt();
+		expect(runtime.reads()).toBe(1);
+
+		runtime.setCwd("/elsewhere");
+		runtime.turnEnd([{ role: "toolResult", content: "ok" }]);
+		await runtime.context(requestMessages(runtime.contextEntries));
+		expect(runtime.reads()).toBe(2);
+	});
+
+	it("keeps reading a repository after tool results, so a mid-run checkout shows up", async () => {
+		// The reason the hook reads at all: the agent can run `git checkout` itself,
+		// and the model must not keep acting on the branch it started on.
+		const runtime = install("feat/a");
+		await runtime.prompt();
+		runtime.setBranch("feat/b");
+		runtime.turnEnd([{ role: "toolResult", content: "ok" }]);
+		const result = await runtime.context(requestMessages(runtime.contextEntries));
+		expect(tailSnapshot(result)).toContain("Git branch: feat/b");
+		expect(runtime.reads()).toBe(2);
+	});
+
+	it("passes the request's abort signal into the git read", async () => {
+		// A `git` on a network mount can take the full 1.5s timeout. Without the
+		// signal the user's Stop waits for it, because the read sits between a tool
+		// result and the next token.
+		const runtime = install("feat/a");
+		const controller = new AbortController();
+		runtime.setSignal(controller.signal);
+		await runtime.prompt();
+		expect(runtime.signals().at(-1)).toBe(controller.signal);
+
+		runtime.setBranch("feat/b");
+		runtime.turnEnd([{ role: "toolResult", content: "ok" }]);
+		await runtime.context(requestMessages(runtime.contextEntries));
+		expect(runtime.signals().at(-1)).toBe(controller.signal);
+	});
+
+	it("re-reads a not-a-repository folder when a run starts without a user prompt", async () => {
+		// Goal continuations, cron and subagent wake-ups start a run with no
+		// `before_agent_start`, so nothing clears the "not a repository" cache. A
+		// goal-driven project setup that runs `git init` itself would leave every
+		// later request in that run without a branch snapshot.
+		const runtime = install(null);
+		await runtime.prompt();
+		// The prompt's own run consumes the flag set above.
+		runtime.agentStart();
+		expect(runtime.reads()).toBe(1);
+
+		runtime.setBranch("main");
+		// A second run with nobody prompting it.
+		runtime.agentStart();
+		const result = await runtime.context(requestMessages(runtime.contextEntries));
+		expect(runtime.reads()).toBe(2);
+		expect(tailSnapshot(result)).toContain("Git branch: main");
+	});
+
+	it("keeps reading a repository after a run that started without a user prompt", async () => {
+		// The same unprompted-run path in a folder that is a repository: clearing
+		// the cached "outside a repository" bit must not interfere with it.
+		const runtime = install("feat/a");
+		await runtime.prompt();
+		runtime.agentStart();
+		runtime.setBranch("feat/c");
+		runtime.agentStart();
+		const result = await runtime.context(requestMessages(runtime.contextEntries));
+		expect(tailSnapshot(result)).toContain("Git branch: feat/c");
+	});
+
+	it("does not read the extension context again after the git read resolves", async () => {
+		// The read can take 1.5s. A session replaced meanwhile (fork, `/new`) makes
+		// every context getter throw, which would surface as an extension error on a
+		// dead session. What the handler needs must be captured before awaiting —
+		// `sessionManager` included, since the snapshot lookup runs after the await.
+		const runtime = install("feat/a");
+		runtime.replaceDuringNextRead();
+		await expect(runtime.prompt()).resolves.toBeDefined();
+		expect(runtime.managerReads()).toBe(1);
+	});
+
+	it("does not read the extension context after a stale-context git read either", async () => {
+		// The same rule on the request path: the cwd that decides "same folder?" is
+		// read once, before the await, and reused afterwards.
+		const runtime = install("feat/a");
+		await runtime.prompt();
+		runtime.recoverContext();
+		runtime.setBranch("feat/b");
+		runtime.turnEnd([{ role: "toolResult", content: "ok" }]);
+		runtime.replaceDuringNextRead();
+		await expect(runtime.context(requestMessages(runtime.contextEntries))).resolves.toBeDefined();
 	});
 });

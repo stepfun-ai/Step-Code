@@ -82,7 +82,7 @@ describe("Step incomplete stream recovery", () => {
 	it("handles entirely buffered tool input without accumulating notes or extending the retry budget", async () => {
 		const harness = await createHarness({
 			extensionFactories: [registerStepStreamRecovery],
-			settings: { retry: { enabled: true, maxRetries: 2, baseDelayMs: 1 } },
+			settings: { retry: { enabled: true, maxRetries: 2, baseDelayMs: 1, maxElapsedMs: 0 } },
 		});
 		harnesses.push(harness);
 		const noteCounts: number[] = [];

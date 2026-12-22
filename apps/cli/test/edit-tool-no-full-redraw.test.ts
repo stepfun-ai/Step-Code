@@ -5,8 +5,9 @@ import { Container, type Terminal, Text, type TUI, TuiMainScreen } from "@step-h
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { createEditToolDefinition } from "../../../packages/coding-agent/src/core/tools/edit.ts";
 import { computeEditsDiff, type Edit } from "../../../packages/coding-agent/src/core/tools/edit-diff.ts";
-import { ToolExecutionComponent } from "../src/ui/view/transcript/tool-execution.ts";
+import { createStepToolProfile } from "../../../packages/coding-agent/src/step/tool-profile.ts";
 import { initTheme } from "../../../packages/coding-agent/src/theme/theme.ts";
+import { ToolExecutionComponent } from "../src/ui/view/transcript/tool-execution.ts";
 
 class FakeTerminal implements Terminal {
 	columns = 80;
@@ -325,7 +326,119 @@ describe("edit tool TUI rendering", () => {
 
 		const rendered = component.render(200).join("\n");
 		expect(rendered).toContain("No matches");
+		expect(rendered).not.toContain("Could not find the exact text");
 		expect(rendered).not.toContain("-1 line 0");
 		expect(rendered).not.toContain("+1 ");
+	});
+
+	it("renders Step edit_file previews with replace_all and shows one settled error without native duplicate wording", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "step-edit-file-tui-"));
+		tempDirs.push(dir);
+		const filePath = join(dir, "main.js");
+		await writeFile(filePath, "const x = 1;\nconst y = 1;\n", "utf8");
+		const stepEditTool = createStepToolProfile(dir).find((tool) => tool.name === "edit_file")!;
+
+		// 1. replace_all preview renders a diff instead of an ambiguity error.
+		const terminal1 = new FakeTerminal();
+		const tui1: TUI = new TuiMainScreen(terminal1);
+		const replaceAllComponent = new ToolExecutionComponent(
+			"edit_file",
+			"step-edit-replace-all",
+			{ path: "main.js", search: "= 1;", replace: "= 2;", replace_all: true },
+			{ presentation: "step" },
+			stepEditTool,
+			tui1,
+			dir,
+		);
+		tui1.addChild(replaceAllComponent);
+		tui1.start();
+		await waitForRender();
+		replaceAllComponent.setArgsComplete();
+		const replaceAllPreview = await waitForRenderedText(
+			() => replaceAllComponent.render(200).join("\n"),
+			"const y = 2;",
+			() => tui1.requestRender(true),
+		);
+		expect(replaceAllPreview).not.toContain("occurrences");
+
+		// 2. Failed edit_file renders only Step's settled error (no stacked native preview error).
+		const terminal2 = new FakeTerminal();
+		const tui2: TUI = new TuiMainScreen(terminal2);
+		const failComponent = new ToolExecutionComponent(
+			"edit_file",
+			"step-edit-miss",
+			{ path: "main.js", search: "missing()", replace: "present()" },
+			{ presentation: "step" },
+			stepEditTool,
+			tui2,
+			dir,
+		);
+		tui2.addChild(failComponent);
+		tui2.start();
+		await waitForRender();
+		failComponent.setArgsComplete();
+		await waitForRenderedText(
+			() => failComponent.render(200).join("\n"),
+			"No matches for search string in main.js.",
+			() => tui2.requestRender(true),
+		);
+		failComponent.updateResult(
+			{
+				content: [
+					{
+						type: "text",
+						text: "No matches for search string in main.js.\n\nThis session has not read main.js yet.",
+					},
+				],
+				details: {},
+				isError: true,
+			},
+			false,
+		);
+		tui2.requestRender();
+		await waitForRender();
+		await waitForRender();
+
+		const settledFail = failComponent.render(200).join("\n");
+		expect(settledFail).not.toContain("Could not find the exact text");
+		expect(settledFail.match(/No matches for search string in main\.js\./g)?.length).toBe(1);
+		expect(settledFail).toContain("This session has not read main.js yet.");
+
+		// 3. A pre-write error clears a previously rendered preview diff instead of showing diff + error.
+		const terminal3 = new FakeTerminal();
+		const tui3: TUI = new TuiMainScreen(terminal3);
+		const staleDiffComponent = new ToolExecutionComponent(
+			"edit_file",
+			"step-edit-stale-diff",
+			{ path: "main.js", search: "const x = 1;", replace: "const x = 9;" },
+			{ presentation: "step" },
+			stepEditTool,
+			tui3,
+			dir,
+		);
+		tui3.addChild(staleDiffComponent);
+		tui3.start();
+		await waitForRender();
+		staleDiffComponent.setArgsComplete();
+		await waitForRenderedText(
+			() => staleDiffComponent.render(200).join("\n"),
+			"const x = 9;",
+			() => tui3.requestRender(true),
+		);
+		staleDiffComponent.updateResult(
+			{
+				content: [{ type: "text", text: "No matches for search string in main.js." }],
+				details: {},
+				isError: true,
+			},
+			false,
+		);
+		tui3.requestRender();
+		await waitForRender();
+		await waitForRender();
+
+		const settledStaleFail = staleDiffComponent.render(200).join("\n");
+		expect(settledStaleFail).toContain("No matches for search string in main.js.");
+		expect(settledStaleFail).not.toContain("const x = 9;");
 	});
 });

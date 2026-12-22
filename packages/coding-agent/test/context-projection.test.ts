@@ -109,14 +109,14 @@ describe("step.compaction.contextProjection setting", () => {
 
 	it("persists only the mode while preserving external changes to other settings", async () => {
 		const storage = new InMemorySettingsStorage();
-		storage.withLock("global", () => JSON.stringify({ compaction: { enabled: false, keepRecentTokens: 1000 } }));
+		storage.withLock("global", () => JSON.stringify({ compaction: { enabled: false } }));
 		const settings = SettingsManager.fromStorage(storage);
 		const externalSettings = {
 			theme: "light",
-			compaction: { enabled: true, reserveTokens: 8000, keepRecentTokens: 2000 },
+			compaction: { enabled: true, reserveTokens: 8000 },
 		};
 		storage.withLock("global", () => JSON.stringify(externalSettings));
-		settings.applyOverrides({ compaction: { enabled: false, keepRecentTokens: 9999 } });
+		settings.applyOverrides({ compaction: { enabled: false } });
 
 		settings.setContextProjectionMode("clm-v1");
 		await settings.flush();
@@ -243,8 +243,10 @@ function ts(): number {
 }
 
 /** A conversation whose estimate crosses 60% of the 20k-token window. */
+const BIG_LINES = 5000; // ~160KB -> ~40k estimated tokens, older than the projection's protected window
+
 function buildAgentMessages(): AgentMessage[] {
-	const big = bigText(1600); // ~52KB -> ~13k estimated tokens
+	const big = bigText(BIG_LINES);
 	return [
 		{ role: "user", content: "run the full test suite", timestamp: ts() },
 		{
@@ -297,7 +299,7 @@ describe("AgentSession projection wiring", () => {
 		});
 		const settingsManager = SettingsManager.inMemory();
 		settingsManager.applyOverrides({
-			compaction: { keepRecentTokens: 100, ...(contextProjection ? { contextProjection } : {}) },
+			compaction: { ...(contextProjection ? { contextProjection } : {}) },
 		});
 		const authStorage = AuthStorage.inMemory();
 		const modelRegistry = await createModelRegistry(authStorage);
@@ -336,7 +338,7 @@ describe("AgentSession projection wiring", () => {
 			.join("\n");
 		expect(projectedText).toContain("context-compacted");
 		expect(projectedText).toContain("Error: step failed at src/tool.ts:7");
-		expect(projectedText.length).toBeLessThan(bigText(1600).length / 2);
+		expect(projectedText.length).toBeLessThan(bigText(BIG_LINES).length / 2);
 
 		// Tool pairing intact and protected zone untouched.
 		expect(projectedResult.toolCallId).toBe("call-1");
@@ -345,7 +347,7 @@ describe("AgentSession projection wiring", () => {
 		// The session/agent transcript is never mutated.
 		expect((agentMessages[2] as ToolResultMessage).content).toBe(originalBig);
 		const originalText = originalBig.map((block) => (block.type === "text" ? block.text : "")).join("\n");
-		expect(originalText).toBe(bigText(1600));
+		expect(originalText).toBe(bigText(BIG_LINES));
 
 		// Telemetry event emitted with per-rule counts.
 		const telemetry = events.find((event) => event.type === "context_projection");

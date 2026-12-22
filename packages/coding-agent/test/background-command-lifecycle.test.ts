@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -11,7 +11,12 @@ import {
 	registerProcess,
 	releaseOwnerGracefully,
 } from "../src/core/process-registry.ts";
+import {
+	type BackgroundCommandCompletion,
+	subscribeToBackgroundCommandCompletions,
+} from "../src/step/background-command-completions.ts";
 import { createStepToolProfile } from "../src/step/tool-profile.ts";
+import { isProcessAlive as alive, waitForProcessExit } from "./support/process-liveness.ts";
 
 const workspaces: string[] = [];
 const owners: string[] = [];
@@ -20,20 +25,6 @@ function workspace(): string {
 	const dir = mkdtempSync(path.join(tmpdir(), "step-bg-command-"));
 	workspaces.push(dir);
 	return dir;
-}
-
-function alive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-	} catch {
-		return false;
-	}
-	try {
-		const state = execFileSync("ps", ["-o", "state=", "-p", String(pid)], { encoding: "utf8" }).trim();
-		return !state.startsWith("Z");
-	} catch {
-		return false;
-	}
 }
 
 /** Minimal extension context: the tools only read cwd and the session id. */
@@ -132,7 +123,7 @@ describe("run_in_background lifecycle", () => {
 
 		await releaseOwnerGracefully(sessionA, 500);
 
-		expect(alive(pidA)).toBe(false);
+		await waitForProcessExit(pidA);
 		expect(alive(pidB)).toBe(true);
 		expect(listProcesses(sessionA)).toEqual([]);
 		expect(listProcesses(sessionB)).toHaveLength(1);
@@ -160,7 +151,7 @@ describe("run_in_background lifecycle", () => {
 			details?: { stopped?: number };
 		};
 		expect(killed.details?.stopped).toBe(1);
-		expect(alive(pid)).toBe(false);
+		await waitForProcessExit(pid);
 		expect(listProcesses(session)).toEqual([]);
 	}, 30_000);
 
@@ -186,7 +177,7 @@ describe("run_in_background lifecycle", () => {
 		)) as { details?: { stopped?: number } };
 
 		expect(result.details?.stopped).toBe(1);
-		expect(alive(bashPid)).toBe(false);
+		await waitForProcessExit(bashPid);
 		expect(alive(subagentPid)).toBe(true);
 		expect(listProcesses(session).map((entry) => entry.kind)).toEqual(["subagent"]);
 	}, 30_000);
@@ -216,8 +207,40 @@ describe("run_in_background lifecycle", () => {
 		const pid = result.details?.pid as number;
 		expect(listProcesses(HOST_OWNER).some((entry) => entry.pid === pid)).toBe(true);
 		await releaseOwnerGracefully(HOST_OWNER, 300);
-		expect(alive(pid)).toBe(false);
+		await waitForProcessExit(pid);
 		forgetProcess(pid);
+	}, 20_000);
+
+	test("an exiting command reports its completion to the session that started it", async () => {
+		const cwd = workspace();
+		const session = `session-${Math.random().toString(16).slice(2)}`;
+		owners.push(session);
+
+		// Collected by owner: this suite starts other sessions' commands that a bare
+		// subscription would also see.
+		const completions: BackgroundCommandCompletion[] = [];
+		const unsubscribe = subscribeToBackgroundCommandCompletions((completion) => {
+			if (completion.ownerId === session) completions.push(completion);
+		});
+		try {
+			const result = await startBackground(cwd, session, "sh -c 'echo step-bg-done; exit 3'");
+			const pid = result.details?.pid as number;
+			const logPath = result.details?.logPath as string;
+
+			const deadline = Date.now() + 10_000;
+			while (Date.now() < deadline && completions.length === 0) {
+				await new Promise((resolve) => setTimeout(resolve, 50));
+			}
+			expect(completions).toHaveLength(1);
+			// The notice is the result of this command: which one, where, and how it ended.
+			expect(completions[0]).toMatchObject({ ownerId: session, pid, logPath, cwd, exitCode: 3, signal: null });
+			expect(completions[0]?.label).toContain("step-bg-done");
+			// The record is reclaimed by the same exit, so a finished command is not
+			// listed as running.
+			expect(listProcesses(session)).toEqual([]);
+		} finally {
+			unsubscribe();
+		}
 	}, 20_000);
 
 	test("the log file records the command's output", async () => {

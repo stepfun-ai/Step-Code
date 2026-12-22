@@ -229,15 +229,14 @@ describe("feedback validation and settings", () => {
 
 	test("requires explicit endpoints and accepts environment aliases", () => {
 		expect(resolveFeedbackEndpoint({})).toBeUndefined();
+		expect(resolveFeedbackEndpoint({ STEP_HARNESS_BUILD_CHANNEL: "release" })).toBeUndefined();
+		expect(resolveFeedbackEndpoint({ STEP_HARNESS_BUILD_CHANNEL: "release" }, true)).toBeUndefined();
 		expect(resolveFeedbackEndpoint({ STEP_HARNESS_FEEDBACK_ENDPOINT: " https://feedback.test " })).toBe(
 			"https://feedback.test",
 		);
 		expect(
 			resolveFeedbackEndpoint({ STEP_HARNESS_FEEDBACK_BUNDLE_ENDPOINT: "https://feedback.test/bundle" }, true),
 		).toBe("https://feedback.test/bundle");
-		expect(resolveFeedbackEndpoint({ STEP_HARNESS_FEEDBACK_ENDPOINT: " https://feedback.test " })).toBe(
-			"https://feedback.test",
-		);
 	});
 });
 
