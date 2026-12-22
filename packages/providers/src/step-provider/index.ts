@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import process from "node:process";
 import type { Credential, OAuthCredentials } from "../auth/types.ts";
 import type { OAuthLoginCallbacks } from "../compat/extension-oauth-types.ts";
+import { normalizeModelInput } from "../model-capabilities.ts";
 import type { RefreshModelsContext } from "../models.ts";
 import type { Api, Model, ModelThinkingLevel, ThinkingLevel, ThinkingLevelMap } from "../types.ts";
 
@@ -61,6 +62,14 @@ export { refreshStepLoginState, StepLoginRefreshError } from "./login-refresh.ts
 
 /** Provider id used by the default Step extension. */
 export const STEP_PROVIDER_ID = "step";
+
+/** Provider id of the official Step API-key provider (sibling of {@link STEP_PROVIDER_ID}). */
+export const STEP_API_PROVIDER_ID = "step-api";
+
+/** True for the two official Step provider ids: "step" and "step-api". */
+export function isStepProviderId(id: string | undefined): boolean {
+	return id === STEP_PROVIDER_ID || id === STEP_API_PROVIDER_ID;
+}
 
 /** Environment variables understood by the Step provider extension. */
 export const STEP_PROVIDER_ENV = {
@@ -134,7 +143,7 @@ function stepModelConfig(id: string, name: string, baseUrl?: string, meta?: Step
 		// Default to no thinking and text-only unless the endpoint reports otherwise.
 		// A non-empty effort list implies the model reasons.
 		reasoning: meta?.reasoning ?? (hasEfforts ? true : STEP_MODEL_DEFAULTS.reasoning),
-		input: meta?.vision ? ["text", "image"] : ["text"],
+		input: normalizeModelInput(undefined, meta?.vision),
 		cost: { ...STEP_MODEL_DEFAULTS.cost },
 		contextWindow,
 		// Models without a configured output limit omit `max_output_tokens`;
@@ -355,7 +364,7 @@ async function readJsonObject(response: Response): Promise<Record<string, unknow
 	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
-function resolveFetch(fetchFn: typeof fetch | undefined): typeof fetch {
+function resolveFetch(fetchFn?: typeof fetch): typeof fetch {
 	if (fetchFn) return fetchFn;
 	if (typeof globalThis.fetch !== "function") throw new Error("Step OAuth requires a fetch implementation");
 	return globalThis.fetch.bind(globalThis);
@@ -444,6 +453,25 @@ export function stepModelsDetailBaseUrl(baseUrl: string): string {
 	}
 }
 
+export interface FetchStepModelCatalogInput {
+	/** Same meaning as `StepProviderOptions.apiBaseUrl` (profile address or `.../v1`). */
+	readonly apiBaseUrl: string;
+	readonly apiKey: string;
+	readonly signal?: AbortSignal;
+	readonly fetch?: typeof fetch;
+}
+
+/** Thrown by {@link fetchStepModelCatalog} when the catalog cannot be listed. */
+export class StepModelCatalogError extends Error {
+	readonly httpStatus?: number;
+
+	constructor(message: string, httpStatus?: number) {
+		super(message);
+		this.name = "StepModelCatalogError";
+		this.httpStatus = httpStatus;
+	}
+}
+
 /**
  * Discover the chat-capable models the current credential can use from
  * `{base}/v1/models`, filtered by the endpoint's `model_type` (see
@@ -453,33 +481,37 @@ export function stepModelsDetailBaseUrl(baseUrl: string): string {
  * `enable_vision_input` -> image input; missing fields use the metadata
  * defaults.
  *
- * When discovery is unavailable — offline, unauthenticated, on any
- * transport/parse failure, or when the endpoint returns no usable models — it
- * returns the configured baseline (empty by default), so the Step catalog is
- * simply empty until a successful fetch.
+ * Unlike {@link fetchStepModels} it never falls back: a network error, non-2xx
+ * status, unreadable body, or empty filtered list throws {@link StepModelCatalogError}.
  */
-export async function fetchStepModels(
-	context: RefreshModelsContext,
-	resolved: ResolvedStepProviderOptions,
-): Promise<StepModelConfig[]> {
-	const baseline = (): StepModelConfig[] => resolved.models.map(normalizeStepModelConfig);
-	if (!context.allowNetwork || context.signal.aborted) return baseline();
-	const token = readStepBearerToken(context.credential);
-	if (!token) return baseline();
-	const baseUrl = stepOpenAiBaseUrl(resolved.apiBaseUrl);
-	const fetchFn = resolveFetch(resolved.fetch);
+export async function fetchStepModelCatalog(input: FetchStepModelCatalogInput): Promise<StepModelConfig[]> {
+	const baseUrl = stepOpenAiBaseUrl(input.apiBaseUrl);
 	let response: Response;
 	try {
-		response = await fetchFn(`${baseUrl}/models`, {
+		response = await (input.fetch ?? resolveFetch())(`${baseUrl}/models`, {
 			method: "GET",
-			headers: { accept: "application/json", authorization: `Bearer ${token}` },
-			signal: context.signal,
+			headers: { accept: "application/json", authorization: `Bearer ${input.apiKey}` },
+			signal: input.signal,
 		});
-	} catch {
-		return baseline();
+	} catch (error) {
+		throw new StepModelCatalogError(
+			`Step model catalog request failed: ${error instanceof Error ? error.message : String(error)}`,
+		);
 	}
-	if (!response.ok) return baseline();
-	const payload = await readJsonObject(response);
+	if (!response.ok) {
+		throw new StepModelCatalogError(
+			`Step model catalog request failed with HTTP ${response.status}`,
+			response.status,
+		);
+	}
+	let parsed: unknown;
+	try {
+		parsed = await response.json();
+	} catch {
+		throw new StepModelCatalogError("Step model catalog returned an unreadable response (not valid JSON)");
+	}
+	const payload =
+		parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
 	const data = Array.isArray(payload.data) ? payload.data : [];
 	const entries: { id: string; modelType?: string; meta: StepModelMeta }[] = [];
 	for (const entry of data) {
@@ -512,7 +544,37 @@ export async function fetchStepModels(
 		seen.add(entry.id);
 		models.push(stepModelConfig(entry.id, entry.id, baseUrl, entry.meta));
 	}
-	return models.length > 0 ? models : baseline();
+	if (models.length === 0) throw new StepModelCatalogError("Step model catalog returned no usable models");
+	return models;
+}
+
+/**
+ * Discover the chat-capable models the current credential can use (see
+ * {@link fetchStepModelCatalog}).
+ *
+ * When discovery is unavailable — offline, unauthenticated, on any
+ * transport/parse failure, or when the endpoint returns no usable models — it
+ * returns the configured baseline (empty by default), so the Step catalog is
+ * simply empty until a successful fetch.
+ */
+export async function fetchStepModels(
+	context: RefreshModelsContext,
+	resolved: ResolvedStepProviderOptions,
+): Promise<StepModelConfig[]> {
+	const baseline = (): StepModelConfig[] => resolved.models.map(normalizeStepModelConfig);
+	if (!context.allowNetwork || context.signal.aborted) return baseline();
+	const token = readStepBearerToken(context.credential);
+	if (!token) return baseline();
+	try {
+		return await fetchStepModelCatalog({
+			apiBaseUrl: resolved.apiBaseUrl,
+			apiKey: token,
+			signal: context.signal,
+			fetch: resolved.fetch,
+		});
+	} catch {
+		return baseline();
+	}
 }
 
 /** Reasoning-effort levels the Step endpoint may report, in ascending order. */
@@ -553,7 +615,7 @@ export interface FetchStepModelEffortsInput {
 export async function fetchStepModelEfforts(input: FetchStepModelEffortsInput): Promise<string[] | undefined> {
 	if (!input.apiKey.trim()) return undefined;
 	const base = input.baseUrl.replace(/\/+$/u, "");
-	const fetchFn = resolveFetch(input.fetch);
+	const fetchFn = input.fetch ?? resolveFetch();
 	let response: Response;
 	try {
 		response = await fetchFn(`${base}/models/${encodeURIComponent(input.modelId)}`, {

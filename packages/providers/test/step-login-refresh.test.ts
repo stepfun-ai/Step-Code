@@ -28,7 +28,9 @@ function signedIn(overrides: Record<string, unknown> = {}): Record<string, unkno
 describe("refreshStepLoginState", () => {
 	it("rebuilds the Oasis cookie from the two stored tokens", async () => {
 		const fetchImpl = vi.fn(async (_input: string | URL, init?: RequestInit) => {
-			expect(String(_input)).toBe(`${AUTH_BASE_URL}/passport/proto.api.passport.v1.PassportService/RefreshToken`);
+			expect(String(_input)).toBe(
+				`${AUTH_BASE_URL}/ucenter/passport/step.openapi.ucenter_passport_api.PassportService/RefreshToken`,
+			);
 			const headers = new Headers(init?.headers);
 			expect(headers.get("cookie")).toBe("Oasis-Token=access-jwt...refresh-jwt");
 			expect(headers.get("Oasis-appID")).toBe("10300");
