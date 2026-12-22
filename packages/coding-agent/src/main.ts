@@ -10,7 +10,6 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setCapabilityOverrides } from "@step-harness/pi-tui";
 import { type ImageContent, modelsAreEqual } from "@step-harness/providers";
-import { STEP_PROVIDER_ID } from "@step-harness/providers/step-provider";
 import chalk from "chalk";
 import { type Args, type Mode, normalizeSessionName, parseArgs, printHelp } from "./cli/args.ts";
 import {
@@ -88,6 +87,7 @@ import { SettingsManager, type SettingsManagerCreateOptions } from "./core/setti
 import type { SystemPromptProduct } from "./core/system-prompt.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
 import { builtInExtensions } from "./features/index.ts";
+import { refreshStepCatalogs } from "./features/step-provider/index.ts";
 import { childSessionHeader } from "./features/step-subagent.ts";
 import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
 import { runPrintMode, runRpcMode } from "./modes/index.ts";
@@ -101,6 +101,7 @@ import {
 	listStepSessions,
 	openStepSession,
 } from "./step/session.ts";
+import { inheritedRouteIgnoredModelsJsonProviders } from "./step/subagent-route.ts";
 import {
 	detectTerminalBackgroundFromEnv,
 	initTheme,
@@ -1171,6 +1172,9 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
 			authPath,
 			settingsManager: runtimeSettingsManager,
 			modelRuntimeSignal: AbortSignal.timeout(15_000),
+			// A subagent child with an inherited route registers `step-api` from it;
+			// a same-id models.json declaration must not reach those requests.
+			ignoredModelsJsonProviders: inheritedRouteIgnoredModelsJsonProviders(),
 			extensionFlagValues: parsed.unknownFlags,
 			resourceLoaderReloadOptions: shouldResolveProjectTrust
 				? {
@@ -1235,16 +1239,7 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
 		// baseline. When a Step credential is configured, refresh it from the network
 		// before resolving the initial model, so startup finds the account's models
 		// instead of reporting "no models available". Best-effort and bounded.
-		if (STEP_ENTRYPOINT && modelRuntime.getProviderAuthStatus(STEP_PROVIDER_ID).configured) {
-			await modelRuntime
-				.refresh({
-					allowNetwork: true,
-					force: true,
-					providers: [STEP_PROVIDER_ID],
-					signal: AbortSignal.timeout(15_000),
-				})
-				.catch(() => {});
-		}
+		if (STEP_ENTRYPOINT) await refreshStepCatalogs(modelRuntime);
 		const diagnostics: AgentSessionRuntimeDiagnostic[] = [
 			...projectTrustDiagnostics,
 			...services.diagnostics,
@@ -1362,16 +1357,7 @@ export async function prepareMain(args: string[], options?: MainOptions): Promis
 		// models (discovered from `{base}/v1/models`) instead of the built-in
 		// baseline. Skipped when logged out so listing stays offline. Best-effort
 		// and bounded; on failure the cached/baseline list is shown.
-		if (STEP_ENTRYPOINT && modelRuntime.getProviderAuthStatus(STEP_PROVIDER_ID).configured) {
-			await modelRuntime
-				.refresh({
-					allowNetwork: true,
-					force: true,
-					providers: [STEP_PROVIDER_ID],
-					signal: AbortSignal.timeout(15_000),
-				})
-				.catch(() => {});
-		}
+		if (STEP_ENTRYPOINT) await refreshStepCatalogs(modelRuntime);
 		const searchPattern = typeof parsed.listModels === "string" ? parsed.listModels : undefined;
 		await listModels(modelRuntime, searchPattern, AbortSignal.timeout(15_000));
 		return { kind: "completed", exitCode: 0 };

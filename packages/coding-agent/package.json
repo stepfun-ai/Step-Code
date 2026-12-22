@@ -39,6 +39,7 @@
 		"@step-harness/providers": "^0.84.4",
 		"@step-harness/pi-tui": "^0.84.4",
 		"@step-harness/config": "workspace:*",
+		"@step-harness/telemetry": "^0.84.4",
 		"@jitl/quickjs-singlefile-mjs-release-sync": "0.32.0",
 		"@modelcontextprotocol/sdk": "1.27.1",
 		"@silvia-odwyer/photon-node": "0.3.4",
@@ -90,6 +91,11 @@
 	],
 	"author": "Mario Zechner",
 	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/stepfun-ai/Step-Code.git",
+		"directory": "packages/coding-agent"
+	},
 	"engines": {
 		"node": ">=22.19.0"
 	}

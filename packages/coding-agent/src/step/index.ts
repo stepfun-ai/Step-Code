@@ -4,6 +4,7 @@ export * from "./device-id.ts";
 export * from "./environment.ts";
 export * from "./mcp.ts";
 export * from "./permissions.ts";
+export * from "./plugin-archive.ts";
 export * from "./plugins.ts";
 export * from "./sdk.ts";
 export * from "./session.ts";
@@ -21,4 +22,5 @@ export {
 	type StepTelemetryEventPayloads,
 	type StepTelemetryKnownEventName,
 } from "./telemetry-events.ts";
+export * from "./telemetry-runtime.ts";
 export * from "./tool-profile.ts";

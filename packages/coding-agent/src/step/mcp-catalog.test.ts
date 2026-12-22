@@ -418,6 +418,21 @@ test("a failed later refresh page keeps the last good catalog and a later notifi
 	expect(harness.batches).toEqual([["live__good"], ["live__recovered"]]);
 });
 
+test("RPC reports a catalog refresh failure through status without a transcript notice", async () => {
+	const server = await catalogServer([{ tools: [tool("good")] }]);
+	config.value = { mcp_servers: { live: { url: server.url } } };
+	const harness = await setup("rpc");
+	await harness.start();
+	const original = harness.extension.tools.get("live__good");
+	server.setListHandler(() => {
+		throw new Error("catalog unavailable");
+	});
+	await server.notify();
+	await vi.waitFor(() => expect(getStepMcpStatuses()[0]?.error).toContain("catalog unavailable"));
+	expect(harness.extension.tools.get("live__good")).toBe(original);
+	expect(harness.notify).not.toHaveBeenCalled();
+});
+
 test("notification bursts coalesce to one running refresh and one follow-up", async () => {
 	const server = await catalogServer([{ tools: [tool("initial")] }]);
 	config.value = { mcp_servers: { live: { url: server.url } } };

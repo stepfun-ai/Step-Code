@@ -1,19 +1,38 @@
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {
+	InvalidClientError,
+	InvalidGrantError,
+	InvalidTokenError,
+	UnauthorizedClientError,
+} from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { type Tool as McpTool, ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { type AgentToolResult, childEnvironment } from "@step-harness/agent-core";
-import type { ExtensionAPI, ExtensionFactory } from "../core/extensions/types.ts";
+import type { ExtensionAPI, ExtensionContext, ExtensionFactory } from "../core/extensions/types.ts";
 import { theme } from "../theme/theme.ts";
-import { readGlobalStepConfig } from "./config-toml.ts";
+import { readGlobalStepConfig, readStepConfig, resolveStepConfigPath } from "./config-toml.ts";
 import { createMcpToolCaller, listAllMcpTools } from "./mcp-client.ts";
 import { resolveStepMcpEnvironment } from "./mcp-environment.ts";
-import { createStoredMcpOAuthProvider, hasStoredMcpOAuthCredential } from "./mcp-oauth.ts";
+import {
+	createStoredMcpOAuthProvider,
+	getMcpOAuthSupport,
+	hasStoredMcpOAuthCredential,
+	mcpOAuthCredentialRevision,
+} from "./mcp-oauth.ts";
+import { createReviewedMcpTransportFetch } from "./mcp-oauth-http.ts";
+import { type StepMcpLease, StepMcpPool, type StepMcpRetryPolicy } from "./mcp-pool.ts";
+import { resolveMcpNodeCommand } from "./mcp-runtime.ts";
 import { isPathContained } from "./path-containment.ts";
+import { isStepPluginEnabled } from "./plugin-state.ts";
 import {
 	defaultStepPluginsDir,
 	ensureBuiltinPluginsInstalled,
@@ -22,6 +41,7 @@ import {
 	readStepPluginManifest,
 	type StepPluginProvision,
 } from "./plugins.ts";
+import { redactSecretString } from "./secret-redaction.ts";
 import { ensureStepPageReady, isManagedStepPageCommand } from "./steppage-provision.ts";
 import { STEPCODE_VERSION } from "./version.ts";
 
@@ -29,6 +49,8 @@ export { resolveStepMcpEnvironment } from "./mcp-environment.ts";
 
 const MCP_STARTUP_TIMEOUT_SEC = 30;
 const MCP_CALL_TIMEOUT_SEC = 300;
+/** Stderr kept from a stdio server while it starts; enough for a launcher's error block. */
+const MCP_STARTUP_STDERR_CHARS = 2_000;
 const CLIENT_INFO = { name: "step-harness", version: STEPCODE_VERSION.value } as const;
 /** Joins a plugin id to the server name it declares, e.g. `context7__context7`. */
 const PLUGIN_SERVER_SEPARATOR = "__";
@@ -40,7 +62,7 @@ interface ConnectedServer {
 	pluginId?: string;
 	readonly name: string;
 	readonly client: Client;
-	readonly transport: StdioClientTransport | StreamableHTTPClientTransport;
+	readonly transport: StdioClientTransport | StreamableHTTPClientTransport | SSEClientTransport;
 	tools: McpTool[];
 	/** Ends when this connection closes or its session shuts down. */
 	readonly signal: AbortSignal;
@@ -55,6 +77,7 @@ interface ServerDeclaration {
 	cwd?: string;
 	env?: Record<string, string>;
 	url?: string;
+	transport?: "sse";
 	bearer_token_env_var?: string;
 	http_headers?: Record<string, string>;
 	env_http_headers?: Record<string, string>;
@@ -63,6 +86,8 @@ interface ServerDeclaration {
 	tool_timeout_sec?: number;
 	enabled_tools?: string[];
 	disabled_tools?: string[];
+	/** False keeps one connection per session (stateful servers such as a browser or REPL). */
+	shared?: boolean;
 	oauth?: {
 		client_id?: string;
 		client_secret?: string;
@@ -82,9 +107,14 @@ export interface StepMcpStatus {
 	name: string;
 	status: "connecting" | "connected" | "failed" | "disabled";
 	toolCount: number;
+	/** A typed authentication failure, never inferred by clients from error prose. */
+	authRequired?: boolean;
+	/** Why the server failed to start, as reported to the user. */
+	error?: string;
 }
 
 let currentMcpStatuses: StepMcpStatus[] = [];
+const sessionMcpStatuses = new WeakMap<object, StepMcpStatus[]>();
 const currentMcpToolOwners = new WeakMap<object, Map<string, string>>();
 export function getStepMcpToolOwner(toolName: string, session: object): string | undefined {
 	return currentMcpToolOwners.get(session)?.get(toolName);
@@ -92,15 +122,21 @@ export function getStepMcpToolOwner(toolName: string, session: object): string |
 function publishMcpToolOwners(
 	owners: Map<string, string>,
 	server: ConnectedServer,
-	tools: McpTool[],
-	previous: McpTool[] = [],
+	tools: readonly McpTool[],
+	previous: readonly McpTool[] = [],
 ): void {
 	for (const tool of previous) owners.delete(remoteToolName(server, tool));
 	if (server.pluginId) for (const tool of tools) owners.set(remoteToolName(server, tool), server.pluginId);
 }
 
-export function getStepMcpStatuses(): StepMcpStatus[] {
-	return currentMcpStatuses.map((status) => ({ ...status }));
+/**
+ * MCP server statuses. With a session (its `sessionManager`), the statuses that
+ * session sees; without one, those of the session that started last in this
+ * process, which is what a single-session host such as the TUI shows.
+ */
+export function getStepMcpStatuses(session?: object): StepMcpStatus[] {
+	const statuses = session ? (sessionMcpStatuses.get(session) ?? []) : currentMcpStatuses;
+	return statuses.map((status) => ({ ...status }));
 }
 
 export function formatStepMcpStatuses(statuses: readonly StepMcpStatus[] = currentMcpStatuses): string {
@@ -116,182 +152,779 @@ export function formatStepMcpStatuses(statuses: readonly StepMcpStatus[] = curre
 	return ["MCP Tools", ...lines].join("\n");
 }
 
-/** Load installed declarative MCP servers and expose their tools to Pi. */
+/**
+ * One connection per server identity for the whole process. Sessions lease
+ * from it, so `/new`, `/resume`, and concurrent sessions reuse the
+ * servers already running instead of spawning another set.
+ */
+const stepMcpPool = new StepMcpPool<DiscoveredServer, ConnectedServer>({
+	key: stepMcpServerKey,
+	connect: async (item, signal, onToolsChanged) => {
+		const server = await connectStepMcpServer(item, signal, onToolsChanged);
+		server.pluginId = item.pluginId;
+		return server;
+	},
+	listTools: async (server, item) =>
+		selectDeclaredTools(
+			await listAllMcpTools(server.client, server.signal, server.catalogTimeoutMs),
+			item.declaration,
+		),
+	close: closeStepMcpServer,
+});
+
+/**
+ * How a session's `quit` shutdown releases its pooled servers. `immediate`
+ * (the default) closes a server no other session holds, which suits a process
+ * about to exit. A long-running host that keeps running after closing one of
+ * many sessions chooses `idle`, so reopening a session reuses the running servers.
+ * Session replacement (`/new`, `/resume`, `/fork`, reload) always idles.
+ */
+export interface StepMcpPoolPolicy {
+	quitRelease?: "immediate" | "idle";
+	/** Grace before an unused server closes, in milliseconds. */
+	idleMs?: number;
+}
+
+let quitRelease: "immediate" | "idle" = "immediate";
+
+export function configureStepMcpPool(policy: StepMcpPoolPolicy): void {
+	if (policy.quitRelease) quitRelease = policy.quitRelease;
+	if (policy.idleMs !== undefined) stepMcpPool.setIdleMs(policy.idleMs);
+}
+
+/** Close every pooled MCP connection. Hosts call this once on process shutdown. */
+export function closeStepMcpPool(): Promise<void> {
+	return stepMcpPool.closeAll();
+}
+
+/**
+ * Connections a long-running host holds itself, so the global
+ * servers are connected before the first session starts and stay up between sessions.
+ * The host's leases cover user-level servers only: project plugins depend on a
+ * session's folder and trust, and those sessions still lease them on demand.
+ */
+export interface StepMcpHostWarmup {
+	/**
+	 * Connect the global servers `cwd` discovers and drop the ones that are no
+	 * longer configured. Call at startup and after MCP or plugin settings change.
+	 * A server whose start failed keeps reconnecting in the background (see
+	 * `HOST_MCP_RETRY`), and sessions do not wait for it; `sync` also retries such
+	 * a server now, which is what the settings screen's Reconnect asks for.
+	 * Failures are not reported here: `statuses()` and each session report them.
+	 */
+	sync(cwd: string): Promise<void>;
+	/** Current global connection states, independent of any conversation's lifetime. */
+	statuses(): StepMcpStatus[];
+	/** Release every host lease; idle connections then follow the pool's grace. */
+	release(): Promise<void>;
+}
+
+/**
+ * How the Host retries a global server whose start failed: one attempt after
+ * 1 s, doubling to 5 min, eight in a row, then one more whenever a session
+ * leases it or the user reconnects. Each attempt is bounded by the server's own
+ * `startup_timeout_sec`, so a server that never answers costs a background
+ * process per attempt and never a waiting chat. An authentication failure
+ * waits for the user to authorize, which yields a new connection identity.
+ */
+const HOST_MCP_RETRY: StepMcpRetryPolicy = {
+	initialDelayMs: 1_000,
+	maxDelayMs: 5 * 60_000,
+	maxAttempts: 8,
+	retriable: (error) => !isMcpAuthenticationError(error),
+};
+
+export function createStepMcpHostWarmup(): StepMcpHostWarmup {
+	const held = new Map<string, StepMcpLease<ConnectedServer>>();
+	const states = new Map<string, StepMcpStatus>();
+	let tail: Promise<void> = Promise.resolve();
+	let released = false;
+	const failedStatus = (item: DiscoveredServer, error: unknown): StepMcpStatus => ({
+		name: item.name,
+		status: "failed",
+		toolCount: 0,
+		...(isMcpAuthenticationError(error) ? { authRequired: true } : {}),
+	});
+	const hold = (key: string, item: DiscoveredServer, lostWith?: unknown): void => {
+		const lease: StepMcpLease<ConnectedServer> = stepMcpPool.acquire(
+			item,
+			{
+				onToolsChanged: (tools) => {
+					if (held.get(key) === lease && !released)
+						states.set(key, { name: item.name, status: "connected", toolCount: tools.length });
+				},
+				// A dropped connection is held again at once, so it reconnects in the
+				// background like a failed start instead of waiting for the next sync.
+				onClosed: () => {
+					if (held.get(key) !== lease) return;
+					held.delete(key);
+					void lease.release();
+					if (!released) hold(key, item, new Error(`MCP server '${item.name}' disconnected`));
+				},
+			},
+			{ retry: HOST_MCP_RETRY, ...(lostWith === undefined ? {} : { lostWith }) },
+		);
+		held.set(key, lease);
+		states.set(key, { name: item.name, status: "connecting", toolCount: 0 });
+		const current = () => held.get(key) === lease && !released;
+		void lease.settled().then((outcome) => {
+			if (!current()) return;
+			if (outcome.status !== "connected") states.set(key, failedStatus(item, outcome.error));
+			if (outcome.status === "failed") {
+				// Not retriable (an authentication failure): the next sync starts it again.
+				held.delete(key);
+				void lease.release({ immediate: true });
+			}
+		});
+		void lease.ready().then(
+			(server) => {
+				if (current()) states.set(key, { name: item.name, status: "connected", toolCount: server.tools.length });
+			},
+			() => undefined,
+		);
+	};
+	const sync = async (cwd: string) => {
+		if (released) return;
+		try {
+			await ensureBuiltinPluginsInstalled();
+		} catch {
+			// Best-effort: discovery still runs with whatever is already installed.
+		}
+		const discovered = (await discoverStepMcpServers(cwd, false)).filter(
+			// A private server is per session by definition; the host has none.
+			(item) => item.declaration.shared !== false,
+		);
+		if (released) return;
+		const wanted = new Map(discovered.map((item) => [stepMcpServerKey(item), item]));
+		for (const key of states.keys()) if (!wanted.has(key)) states.delete(key);
+		for (const [key, lease] of held) {
+			if (wanted.has(key)) continue;
+			held.delete(key);
+			void lease.release();
+		}
+		for (const [key, item] of wanted) {
+			const lease = held.get(key);
+			// A server still recovering from a failed start tries again now.
+			if (lease) lease.reconnect();
+			else hold(key, item);
+		}
+	};
+	return {
+		statuses: () => [...states.values()].map((status) => ({ ...status })),
+		// Serialized: a settings change during startup must not race the first sync.
+		sync: (cwd) => {
+			tail = tail.then(() => sync(cwd)).catch(() => undefined);
+			return tail;
+		},
+		release: async () => {
+			released = true;
+			await tail;
+			const leases = [...held.values()];
+			held.clear();
+			states.clear();
+			await Promise.all(leases.map((lease) => lease.release()));
+		},
+	};
+}
+
+/** Verify the configured server through the same process pool without invoking a tool or a model. */
+export async function verifyStepMcpServer(name: string, signal: AbortSignal): Promise<number> {
+	signal.throwIfAborted();
+	const target = await resolveStepMcpServer(name);
+	if (!target) throw new Error("MCP server is unavailable");
+	const lease = stepMcpPool.acquire(target);
+	try {
+		// The host may hold this server as recovering from before its packages existed:
+		// `ready()` would then wait out the backoff instead of answering for this install.
+		const outcome = await lease.probe(signal);
+		if (outcome.status !== "connected")
+			throw new Error(
+				redactSecretString(
+					describeMcpStartFailure({
+						name: target.name,
+						command: target.declaration.command ?? target.declaration.url ?? "configured server",
+						provision: target.provision,
+						error: outcome.error,
+					}),
+				),
+				{ cause: outcome.error },
+			);
+		return (await lease.ready(signal)).tools.length;
+	} finally {
+		await lease.release({ immediate: signal.aborted || target.declaration.shared === false });
+	}
+}
+
+/** Pooled connections and their lease counts; for diagnostics and tests. */
+export function getStepMcpPoolSnapshot(): Array<{ name: string; leases: number; connected: boolean }> {
+	return stepMcpPool.snapshot().map(({ key, leases, connected }) => ({
+		name: (JSON.parse(key.replace(/#[0-9a-f-]+$/u, "")) as { name: string }).name,
+		leases,
+		connected,
+	}));
+}
+
+/** What a host-side MCP tool call answered: its text blocks and any structured content. */
+export interface StepMcpToolCallResult {
+	/** The text content blocks, joined by blank lines. */
+	readonly text: string;
+	readonly structuredContent?: unknown;
+}
+
+/**
+ * Why a host-side tool call never reached the tool: the server is not
+ * configured (or is disabled), it failed to start, or it does not offer the
+ * tool. A tool that ran and answered `isError` rejects with a plain `Error`
+ * carrying the server's text instead.
+ */
+export class StepMcpServerUnavailableError extends Error {
+	readonly reason: "not-configured" | "start-failed" | "tool-missing";
+
+	constructor(reason: StepMcpServerUnavailableError["reason"], message: string, options?: { cause?: unknown }) {
+		super(message, options);
+		this.name = "StepMcpServerUnavailableError";
+		this.reason = reason;
+	}
+}
+
+/**
+ * Call one tool of a user-scope MCP server from host code, outside any session
+ * (for example, an embedding host managing what a plugin's server owns).
+ *
+ * The call leases the process pool's connection for that server, so a Host that
+ * warmed the server at startup (`createStepMcpHostWarmup`) reuses it; otherwise
+ * the connection opens now and idles for the pool's grace afterwards, as a
+ * released session lease does. Project servers are not reachable here: they
+ * depend on a session's folder and trust. The call does not pass through a
+ * session's permission policy, so a host offers it only for an action the user
+ * started explicitly.
+ */
+export async function callStepMcpServerTool(input: {
+	/** Runtime server name, `<pluginId>__<server>` for a plugin's server. */
+	readonly server: string;
+	readonly tool: string;
+	readonly arguments?: Record<string, unknown>;
+	readonly signal?: AbortSignal;
+	/** Defaults to the server's `tool_timeout_sec`. */
+	readonly timeoutMs?: number;
+}): Promise<StepMcpToolCallResult> {
+	input.signal?.throwIfAborted();
+	const discovered = await discoverStepMcpServers(stdioServerCwd(), false);
+	const item = discovered.find((candidate) => candidate.name === input.server);
+	if (!item) {
+		throw new StepMcpServerUnavailableError(
+			"not-configured",
+			`MCP server '${input.server}' is not configured or is disabled.`,
+		);
+	}
+	const shared = item.declaration.shared !== false;
+	const lease = stepMcpPool.acquire(item);
+	try {
+		let server: ConnectedServer;
+		try {
+			// A server the Host knows is down answers now instead of after another attempt.
+			const outcome = await lease.settled(input.signal);
+			if (outcome.status === "recovering") throw outcome.error;
+			server = await lease.ready(input.signal);
+		} catch (error) {
+			input.signal?.throwIfAborted();
+			throw new StepMcpServerUnavailableError(
+				"start-failed",
+				describeMcpStartFailure({
+					name: item.name,
+					command: item.declaration.command ?? item.declaration.url ?? "configured server",
+					provision: item.provision,
+					error,
+				}),
+				{ cause: error },
+			);
+		}
+		const tool = server.tools.find((candidate) => candidate.name === input.tool);
+		if (!tool) {
+			throw new StepMcpServerUnavailableError(
+				"tool-missing",
+				`MCP server '${input.server}' does not offer the tool '${input.tool}'.`,
+			);
+		}
+		const result = await createMcpToolCaller(server.client, tool)(input.arguments ?? {}, {
+			timeout: input.timeoutMs ?? server.callTimeoutMs,
+			resetTimeoutOnProgress: true,
+			signal: input.signal ? AbortSignal.any([input.signal, server.signal]) : server.signal,
+		});
+		const text = (result.content ?? [])
+			.filter((block): block is { type: "text"; text: string } => block.type === "text")
+			.map((block) => block.text)
+			.join("\n\n");
+		if (result.isError === true) throw new Error(text.trim() || `MCP tool '${input.tool}' failed.`);
+		return {
+			text,
+			...(result.structuredContent === undefined ? {} : { structuredContent: result.structuredContent }),
+		};
+	} finally {
+		// A private server has nobody to reuse its connection.
+		await lease.release({ immediate: !shared });
+	}
+}
+
+/**
+ * Identity of a server connection: its published name plus everything that
+ * shapes the process or request. Edited settings produce a new key, so a new
+ * session connects with them while sessions on the old key keep theirs.
+ */
+function stepMcpServerKey(item: DiscoveredServer): string {
+	const identity = stableStringify({
+		name: item.name,
+		declaration: item.declaration,
+		provision: item.provision ?? null,
+		credentials: credentialFingerprint(item),
+	});
+	// An unshared server gets a key no other lease can match: a private connection per session.
+	return item.declaration.shared === false ? `${identity}#${randomUUID()}` : identity;
+}
+
+/**
+ * What a connection was started with beyond its declaration: the resolved
+ * child environment (it carries the Step login key) and whether a stored OAuth
+ * credential applies. A sign-in or `step mcp login` while the process runs then
+ * yields a new key, so later sessions connect with the new credential instead
+ * of reusing one started without it. Only a digest enters the key.
+ */
+function credentialFingerprint(item: DiscoveredServer): string {
+	const material = item.declaration.command
+		? stableStringify(resolveStepMcpEnvironment(item.declaration.env))
+		: item.declaration.url && hasStoredMcpOAuthCredential(item.name, item.declaration.url, process.env)
+			? mcpOAuthCredentialRevision(item.name, item.declaration.url, process.env)
+			: "";
+	return createHash("sha256").update(material).digest("hex").slice(0, 16);
+}
+
+function stableStringify(value: unknown): string {
+	return JSON.stringify(value, (_key, entry: unknown) =>
+		isRecord(entry)
+			? Object.fromEntries(
+					Object.keys(entry)
+						.sort()
+						.map((key) => [key, entry[key]]),
+				)
+			: entry,
+	);
+}
+
+/** One server a session uses: its lease on the pooled connection and what it published from it. */
+interface SessionServer {
+	readonly item: DiscoveredServer;
+	/**
+	 * The server's identity without the per-lease suffix a private server's pool
+	 * key carries; a change re-leases the server under its new identity.
+	 */
+	readonly identity: string;
+	readonly lease: StepMcpLease<ConnectedServer>;
+	readonly shared: boolean;
+	/** Stops this server's wait alone; session shutdown stops it through the session controller. */
+	readonly controller: AbortController;
+	status: StepMcpStatus;
+	/** The pooled connection, once this lease is ready. */
+	server?: ConnectedServer;
+	/**
+	 * Settles, never rejects, once the lease has published its catalog or failed,
+	 * or at once for a server the host already knows is down and retrying: what
+	 * a session's startup and a reconciliation wait for.
+	 */
+	ready: Promise<void>;
+	/** Settles, never rejects, once this lease's whole start has ended, including a background recovery. */
+	done: Promise<void>;
+}
+
+/** MCP state owned by one session, from `session_start` until its `session_shutdown`. */
+interface SessionMcpState {
+	readonly controller: AbortController;
+	readonly servers: Map<string, SessionServer>;
+	/** Tools this session registered, per connection, so it removes exactly what it added. */
+	readonly published: Map<ConnectedServer, McpTool[]>;
+	readonly owners: Map<string, string>;
+	/** The array status readers hold; rewritten in place so its identity stays stable. */
+	readonly statuses: StepMcpStatus[];
+	disabled: string[];
+	/** Settles once the initial discovery list is applied; its servers may still be connecting. */
+	listed: Promise<void>;
+	/** Settles once every initially discovered server has published or failed. */
+	startup: Promise<void>;
+	/** Tail of the serialized reconciliation passes. */
+	reconciling: Promise<void>;
+}
+
+function serverIdentity(item: DiscoveredServer): string {
+	return stableStringify({
+		name: item.name,
+		pluginId: item.pluginId ?? null,
+		declaration: item.declaration,
+		provision: item.provision ?? null,
+		credentials: credentialFingerprint(item),
+	});
+}
+
+async function settleServers(servers: Iterable<SessionServer>): Promise<void> {
+	await Promise.all([...servers].map((server) => server.ready));
+}
+
+/** Wait for `work`, but return as soon as `signal` aborts; the work itself keeps running. */
+async function waitUnlessAborted(work: Promise<unknown>, signal: AbortSignal | undefined): Promise<void> {
+	if (!signal) {
+		await work;
+		return;
+	}
+	if (signal.aborted) return;
+	await new Promise<void>((resolve) => {
+		const done = () => {
+			signal.removeEventListener("abort", done);
+			resolve();
+		};
+		signal.addEventListener("abort", done, { once: true });
+		void work.then(done, done);
+	});
+}
+
+/**
+ * Load installed declarative MCP servers and expose their tools to Pi.
+ *
+ * Servers are leased on `session_start`. Before each prompt, and after each
+ * turn that ran tools, the session re-reads the declarations and reconciles:
+ * it leases new servers, re-leases changed ones, and releases removed or
+ * disabled ones. A server installed while the session runs therefore reaches
+ * the next model request without a new session. A request already sent keeps
+ * its tools.
+ */
 export function createStepMcpExtension(): ExtensionFactory {
 	return (pi: ExtensionAPI): void => {
-		let servers: ConnectedServer[] = [];
-		let owners = new Map<string, string>();
-		let startup: Promise<void> | undefined;
-		let cancellation: AbortController | undefined;
-		let statuses: StepMcpStatus[] = [];
+		let session: SessionMcpState | undefined;
+
+		const publishStatuses = (state: SessionMcpState): void => {
+			state.statuses.splice(
+				0,
+				state.statuses.length,
+				...[...state.servers.values()].map((server) => server.status),
+				...state.disabled.map((name): StepMcpStatus => ({ name, status: "disabled", toolCount: 0 })),
+			);
+		};
+
+		const unpublish = (state: SessionMcpState, connection: ConnectedServer): void => {
+			const tools = state.published.get(connection);
+			if (!tools) return;
+			state.published.delete(connection);
+			publishMcpToolOwners(state.owners, connection, [], tools);
+			pi.registerTools([], { remove: tools.map((tool) => remoteToolName(connection, tool)) });
+		};
+
+		const startServer = (state: SessionMcpState, ctx: ExtensionContext, item: DiscoveredServer): SessionServer => {
+			const controller = new AbortController();
+			const signal = AbortSignal.any([state.controller.signal, controller.signal]);
+			const isCurrent = () => state.servers.get(item.name) === entry && !signal.aborted;
+			const setStatus = (status: StepMcpStatus) => {
+				// A replaced entry must not overwrite its successor's status.
+				if (state.servers.get(item.name) !== entry) return;
+				entry.status = status;
+				publishStatuses(state);
+			};
+			const lease = stepMcpPool.acquire(item, {
+				onToolsChanged: (tools) => {
+					const connection = entry.server;
+					if (!connection || !isCurrent()) return;
+					const previous = state.published.get(connection);
+					if (!previous) return;
+					pi.registerTools(
+						tools.map((tool) => createRemoteTool(connection, tool)),
+						{ remove: previous.map((tool) => remoteToolName(connection, tool)) },
+					);
+					publishMcpToolOwners(state.owners, connection, tools, previous);
+					state.published.set(connection, [...tools]);
+					setStatus({ name: item.name, status: "connected", toolCount: tools.length });
+				},
+				onRefreshFailed: (error) => {
+					if (!isCurrent()) return;
+					const message = `MCP server '${item.name}' catalog refresh failed; keeping the previous tools: ${
+						error instanceof Error ? error.message : String(error)
+					}`;
+					// RPC has no transcript notice; settings and connector management read this status.
+					if (ctx.mode === "rpc") {
+						const current = state.servers.get(item.name);
+						if (!current) return;
+						setStatus({ ...current.status, error: message });
+					} else {
+						ctx.ui.notify(message, "warning");
+					}
+				},
+				onClosed: () => {
+					// Shutdown and a reconciliation stop remove the tools themselves.
+					if (!isCurrent()) return;
+					if (entry.server) unpublish(state, entry.server);
+					setStatus({ name: item.name, status: "failed", toolCount: 0 });
+					// The pooled connection is gone; this lease no longer holds anything.
+					void lease.release();
+				},
+			});
+			const entry: SessionServer = {
+				item,
+				identity: serverIdentity(item),
+				lease,
+				shared: item.declaration.shared !== false,
+				controller,
+				status: { name: item.name, status: "connecting", toolCount: 0 },
+				ready: Promise.resolve(),
+				done: Promise.resolve(),
+			};
+			state.servers.set(item.name, entry);
+			publishStatuses(state);
+			const describe = (error: unknown) =>
+				describeMcpStartFailure({
+					name: item.name,
+					command: item.declaration.command ?? item.declaration.url ?? "configured server",
+					provision: item.provision,
+					error,
+				});
+			const reportFailure = (error: unknown, message: string) => {
+				setStatus({
+					name: item.name,
+					status: "failed",
+					toolCount: 0,
+					error: message,
+					...(isMcpAuthenticationError(error) ? { authRequired: true } : {}),
+				});
+				// RPC hosts render the failure from the server status instead of a transcript
+				// notice that would stay in the conversation permanently, so this is TUI-only.
+				if (ctx.mode !== "rpc") ctx.ui.notify(message, "warning");
+			};
+			let releaseGate: () => void = () => undefined;
+			entry.ready = new Promise<void>((resolve) => {
+				releaseGate = resolve;
+			});
+			entry.done = (async () => {
+				let reported = false;
+				try {
+					// A server the host already knows is down does not hold up this
+					// session: report it now and publish once a background attempt connects.
+					const outcome = await lease.settled(signal);
+					if (outcome.status === "recovering") {
+						reported = true;
+						reportFailure(
+							outcome.error,
+							`${describe(outcome.error)}\nRetrying in the background; its tools appear once it connects.`,
+						);
+						releaseGate();
+					}
+					const server = await lease.ready(signal);
+					entry.server = server;
+					// Publishing a server's catalog refreshes the registry and the
+					// Step prompt once. Yield first so a server that finished while
+					// the loop was busy cannot preempt input or rendering.
+					await yieldToEventLoop();
+					signal.throwIfAborted();
+					server.signal.throwIfAborted();
+					// Read after the yield: a refresh may have replaced the catalog meanwhile.
+					const tools = [...server.tools];
+					pi.registerTools(tools.map((tool) => createRemoteTool(server, tool)));
+					publishMcpToolOwners(state.owners, server, tools);
+					state.published.set(server, tools);
+					setStatus({ name: item.name, status: "connected", toolCount: tools.length });
+				} catch (error) {
+					if (signal.aborted) return;
+					await lease.release({ immediate: true });
+					// Recovery ended without a connection: keep the failure already reported.
+					if (!reported) reportFailure(error, describe(error));
+				} finally {
+					releaseGate();
+				}
+			})();
+			return entry;
+		};
+
+		/**
+		 * Withdraw a server's tools and release its lease at once: its declaration
+		 * is gone or changed, so nothing will lease this identity again. A
+		 * connection another session or the host still holds stays open.
+		 */
+		const stopServer = async (state: SessionMcpState, entry: SessionServer): Promise<void> => {
+			entry.controller.abort();
+			if (entry.server) unpublish(state, entry.server);
+			await entry.done;
+			await entry.lease.release({ immediate: true });
+		};
+
+		const reconcileNow = async (
+			state: SessionMcpState,
+			ctx: ExtensionContext,
+			signal: AbortSignal | undefined,
+		): Promise<void> => {
+			await state.listed;
+			const cancelled = () => state.controller.signal.aborted || signal?.aborted === true;
+			if (cancelled()) return;
+			const discovered = await discoverStepMcpServers(ctx.cwd, ctx.isProjectTrusted());
+			if (cancelled()) return;
+			const next = new Map(discovered.map((item) => [item.name, item]));
+			const disabled = disabledGlobalServerNames();
+			const stopping: SessionServer[] = [];
+			const restarting: DiscoveredServer[] = [];
+			for (const [name, entry] of state.servers) {
+				const item = next.get(name);
+				if (!item) {
+					stopping.push(entry);
+				} else if (serverIdentity(item) !== entry.identity) {
+					stopping.push(entry);
+					restarting.push(item);
+				}
+			}
+			const added = discovered.filter((item) => !state.servers.has(item.name));
+			const disabledChanged = disabled.join("\0") !== state.disabled.join("\0");
+			// An unchanged declaration set leaves the registry and prompt untouched; a
+			// server that failed with the same declaration is not retried every turn.
+			if (stopping.length === 0 && added.length === 0 && !disabledChanged) return;
+			for (const entry of stopping) if (!next.has(entry.item.name)) state.servers.delete(entry.item.name);
+			state.disabled = disabled;
+			publishStatuses(state);
+			// Withdraw a changed server's tools before its replacement registers the same names.
+			await Promise.all(stopping.map((entry) => stopServer(state, entry)));
+			if (state.controller.signal.aborted) return;
+			const started = [...restarting, ...added].map((item) => startServer(state, ctx, item));
+			if (started.length === 0) return;
+			// RPC clients already show connection state in management; a transcript
+			// notice here is noise, especially for a server waiting on authorization.
+			if (ctx.mode !== "rpc")
+				ctx.ui.notify(`Connecting MCP: ${started.map((entry) => entry.item.name).join(", ")}`, "info");
+			// Only the servers this pass started gate the request; an initial server
+			// still connecting in the background keeps the TUI's non-blocking start.
+			await waitUnlessAborted(settleServers(started), signal);
+		};
+
+		const reconcile = async (ctx: ExtensionContext): Promise<void> => {
+			const state = session;
+			if (!state || state.controller.signal.aborted) return;
+			const run = state.reconciling.then(() => reconcileNow(state, ctx, ctx.signal));
+			state.reconciling = run.catch(() => undefined);
+			try {
+				await run;
+			} catch (error) {
+				if (!state.controller.signal.aborted && ctx.mode !== "rpc")
+					ctx.ui.notify(
+						`MCP refresh failed: ${error instanceof Error ? error.message : String(error)}`,
+						"warning",
+					);
+			}
+		};
 
 		pi.on("session_start", async (_event, ctx) => {
-			if (startup) return;
-			const controller = new AbortController();
-			cancellation = controller;
-			statuses = [];
-			currentMcpStatuses = statuses;
-			owners = new Map<string, string>();
-			if (ctx.sessionManager) currentMcpToolOwners.set(ctx.sessionManager, owners);
-			const sessionOwners = owners;
-			startup = (async () => {
+			if (session) return;
+			const state: SessionMcpState = {
+				controller: new AbortController(),
+				servers: new Map(),
+				published: new Map(),
+				owners: new Map(),
+				statuses: [],
+				disabled: [],
+				listed: Promise.resolve(),
+				startup: Promise.resolve(),
+				reconciling: Promise.resolve(),
+			};
+			session = state;
+			currentMcpStatuses = state.statuses;
+			if (ctx.sessionManager) {
+				sessionMcpStatuses.set(ctx.sessionManager, state.statuses);
+				currentMcpToolOwners.set(ctx.sessionManager, state.owners);
+			}
+			const signal = state.controller.signal;
+			state.listed = (async () => {
 				// Finish mounting the interactive session before doing discovery or
 				// spawning processes. Awaiting Promise.all in session_start kept the
 				// entire initialization path behind the slowest server.
 				await yieldToEventLoop();
-				if (controller.signal.aborted) return;
+				if (signal.aborted) return;
 				// The old marker records manifest/uninstall intent only. Executable
 				// readiness is checked for each installed built-in before connecting.
 				try {
 					const preinstalled = await ensureBuiltinPluginsInstalled();
-					if (controller.signal.aborted) return;
-					for (const warning of preinstalled.warnings) ctx.ui.notify(warning, "warning");
+					if (signal.aborted) return;
+					for (const warning of preinstalled.warnings) if (ctx.mode !== "rpc") ctx.ui.notify(warning, "warning");
 				} catch {
 					// Best-effort: discovery still runs with whatever is already installed.
 				}
-				if (controller.signal.aborted) return;
+				if (signal.aborted) return;
 				const discovered = await discoverStepMcpServers(ctx.cwd, ctx.isProjectTrusted());
-				if (controller.signal.aborted) return;
-				statuses.push(
-					...discovered.map(
-						(item): StepMcpStatus => ({
-							name: item.name,
-							status: "connecting",
-							toolCount: 0,
-						}),
-					),
-				);
-				await Promise.all(
-					discovered.map(async (item, index) => {
-						let connected: ConnectedServer | undefined;
-						let published = false;
-						let pending = false;
-						let refreshing = false;
-						const refreshCatalog = async () => {
-							if (refreshing || !published || !connected || connected.signal.aborted) return;
-							const server = connected;
-							refreshing = true;
-							try {
-								while (pending && !server.signal.aborted) {
-									// Coalesce a notification burst before listing, with at most one
-									// more pass when notifications arrive during an in-flight list.
-									await yieldToEventLoop();
-									pending = false;
-									try {
-										const tools = selectDeclaredTools(
-											await listAllMcpTools(server.client, server.signal, server.catalogTimeoutMs),
-											item.declaration,
-										);
-										const remoteTools = tools.map((tool) => createRemoteTool(server, tool));
-										await yieldToEventLoop();
-										if (server.signal.aborted || !published) return;
-										pi.registerTools(remoteTools, {
-											remove: server.tools.map((tool) => remoteToolName(server, tool)),
-										});
-										publishMcpToolOwners(sessionOwners, server, tools, server.tools);
-										server.tools = tools;
-										statuses[index] = { name: item.name, status: "connected", toolCount: tools.length };
-									} catch (error) {
-										if (server.signal.aborted || !published) return;
-										ctx.ui.notify(
-											`MCP server '${item.name}' catalog refresh failed; keeping the previous tools: ${error instanceof Error ? error.message : String(error)}`,
-											"warning",
-										);
-									}
-								}
-							} finally {
-								refreshing = false;
-							}
-						};
-						const onToolsChanged = () => {
-							pending = true;
-							void refreshCatalog();
-						};
-						try {
-							const server = await connectStepMcpServer(item, controller.signal, onToolsChanged);
-							server.pluginId = item.pluginId;
-							connected = server;
-							const remoteTools = server.tools.map((tool) => createRemoteTool(server, tool));
-							// Publishing a server's catalog refreshes the registry and the
-							// Step prompt once. Yield first so a server that finished while
-							// the loop was busy cannot preempt input or rendering.
-							await yieldToEventLoop();
-							server.signal.throwIfAborted();
-							pi.registerTools(remoteTools);
-							publishMcpToolOwners(sessionOwners, server, server.tools);
-							published = true;
-							servers.push(server);
-							server.signal.addEventListener(
-								"abort",
-								() => {
-									published = false;
-									publishMcpToolOwners(sessionOwners, server, [], server.tools);
-									if (controller.signal.aborted) return;
-									pi.registerTools([], { remove: server.tools.map((tool) => remoteToolName(server, tool)) });
-									statuses[index] = { name: item.name, status: "failed", toolCount: 0 };
-								},
-								{ once: true },
-							);
-							statuses[index] = {
-								name: item.name,
-								status: "connected",
-								toolCount: server.tools.length,
-							};
-							void refreshCatalog();
-						} catch (error) {
-							if (connected) await closeStepMcpServer(connected);
-							if (controller.signal.aborted) return;
-							statuses[index] = {
-								name: item.name,
-								status: "failed",
-								toolCount: 0,
-							};
-							ctx.ui.notify(
-								describeMcpStartFailure({
-									name: item.name,
-									command: item.declaration.command ?? item.declaration.url ?? "configured server",
-									provision: item.provision,
-									error,
-								}),
-								"warning",
-							);
-						}
-					}),
-				);
+				if (signal.aborted) return;
+				state.disabled = disabledGlobalServerNames();
+				for (const item of discovered) startServer(state, ctx, item);
+				publishStatuses(state);
 			})().catch((error: unknown) => {
-				if (!controller.signal.aborted)
+				if (!signal.aborted && ctx.mode !== "rpc")
 					ctx.ui.notify(
 						`MCP discovery failed: ${error instanceof Error ? error.message : String(error)}`,
 						"warning",
 					);
 			});
+			state.startup = state.listed.then(() => settleServers(state.servers.values()));
 			// Print/RPC callers expect the initial tool catalog before submitting
 			// work. Only the interactive TUI detaches startup from session binding.
-			if (ctx.mode !== "tui") await startup;
+			if (ctx.mode !== "tui") await state.startup;
 		});
 
-		pi.on("session_shutdown", async () => {
-			cancellation?.abort();
-			await startup;
-			const closing = servers;
-			for (const server of closing) publishMcpToolOwners(owners, server, [], server.tools);
-			servers = [];
-			startup = undefined;
-			if (currentMcpStatuses === statuses) currentMcpStatuses = [];
+		// Both events are awaited before the next model request snapshots its tools:
+		// a prompt's first request, and each follow-up request after tool results.
+		pi.on("before_agent_start", async (_event, ctx) => {
+			await reconcile(ctx);
+		});
+		pi.on("turn_end", async (event, ctx) => {
+			// Only a turn that ran tools continues to another request in this run;
+			// changes made outside the session are picked up on the next prompt.
+			if (event.toolResults.length > 0) await reconcile(ctx);
+		});
+
+		pi.on("session_shutdown", async (event) => {
+			const state = session;
+			if (!state) return;
+			state.controller.abort();
+			// Settle the exact promise `session_start` awaits first, then yield a
+			// macrotask, so a binding still waiting on startup resumes and the
+			// runner's later `session_start` handlers run before this shutdown
+			// finishes; finishing first let those handlers start work after their
+			// own shutdown handler had already stopped it.
+			await state.startup;
+			await yieldToEventLoop();
+			await state.reconciling;
+			await Promise.all([...state.servers.values()].map((server) => server.done));
+			const releasing = [...state.servers.values()];
+			const closing = [...state.published];
+			state.published.clear();
+			session = undefined;
+			for (const [server, tools] of closing) publishMcpToolOwners(state.owners, server, [], tools);
+			if (currentMcpStatuses === state.statuses) currentMcpStatuses = [];
 			pi.registerTools([], {
-				remove: closing.flatMap((server) => server.tools.map((tool) => remoteToolName(server, tool))),
+				remove: closing.flatMap(([server, tools]) => tools.map((tool) => remoteToolName(server, tool))),
 			});
-			await Promise.all(closing.map(closeStepMcpServer));
+			// A replacement session in this process is about to lease the same
+			// servers; only a quit may close them at once.
+			const reason = event.reason ?? "quit";
+			const immediate = reason === "quit" && quitRelease === "immediate";
+			// A private connection has nobody to reuse it, so it never idles.
+			await Promise.all(releasing.map(({ lease, shared }) => lease.release({ immediate: immediate || !shared })));
+			// Servers an earlier `/new` or `/resume` left idle would otherwise only
+			// end with the process; close them now. Held connections stay open.
+			if (immediate) await stepMcpPool.closeIdle();
 		});
 	};
 }
 
-async function closeStepMcpServer(server: Pick<ConnectedServer, "client" | "transport">): Promise<void> {
-	try {
-		await server.client.close();
-	} catch {
-		await server.transport.close().catch(() => undefined);
-	}
+const serverCloseTasks = new WeakMap<Client, Promise<void>>();
+
+function closeStepMcpServer(server: Pick<ConnectedServer, "client" | "transport">): Promise<void> {
+	const existing = serverCloseTasks.get(server.client);
+	if (existing) return existing;
+	// Publish the task before invoking SDK close: abort and pool release can arrive together.
+	const closing = Promise.resolve().then(async () => {
+		try {
+			await server.client.close();
+		} catch {
+			await server.transport.close().catch(() => undefined);
+		}
+	});
+	serverCloseTasks.set(server.client, closing);
+	return closing;
 }
 
 /** The server name a plugin declared, stripped of the plugin qualifier. */
@@ -353,15 +986,49 @@ export async function ambiguousPluginServerNames(name: string): Promise<string[]
 	return matches.length > 1 ? matches : [];
 }
 
+/** Servers that global config.toml declares with `enabled = false`; discovery skips them. */
+function disabledGlobalServerNames(): string[] {
+	const config = readGlobalStepConfig(process.env);
+	return Object.entries(config.mcp_servers ?? {})
+		.filter(([, declaration]) => isRecord(declaration) && declaration.enabled === false)
+		.map(([name]) => name);
+}
+
+/** Project-declared MCP servers. An unreadable project config must not take MCP down with it. */
+function readProjectMcpServers(cwd: string): Record<string, unknown> {
+	try {
+		return readStepConfig(resolveStepConfigPath(process.env, cwd)).mcp_servers ?? {};
+	} catch {
+		return {};
+	}
+}
+
 export async function discoverStepMcpServers(cwd: string, projectTrusted: boolean): Promise<DiscoveredServer[]> {
 	const roots = [defaultStepPluginsDir(process.env)];
 	if (projectTrusted) roots.push(defaultStepPluginsDir(process.env, { cwd, project: true }));
 	const result: DiscoveredServer[] = [];
 	const globalServers = new Map<string, DiscoveredServer>();
+	const disabledPluginServers = new Set<string>();
 	const seen = new Set<string>();
+	// A trusted project may declare its own servers; they take precedence over the global
+	// ones by name, including turning one off. Nothing read them before, so this is additive.
+	if (projectTrusted && cwd) {
+		for (const [name, declaration] of Object.entries(readProjectMcpServers(cwd))) {
+			if (!isRecord(declaration)) continue;
+			seen.add(name);
+			if (declaration.enabled === false || !hasTransport(declaration)) continue;
+			const normalized = normalizeDeclaration(declaration);
+			if (typeof normalized.command !== "string" && typeof normalized.url !== "string") continue;
+			const server = { name, declaration: normalized };
+			result.push(server);
+			globalServers.set(name, server);
+		}
+	}
 	const config = readGlobalStepConfig(process.env);
 	for (const [name, declaration] of Object.entries(config.mcp_servers ?? {})) {
 		if (!isRecord(declaration)) continue;
+		// A project declaration already claimed this name, so the global one yields.
+		if (seen.has(name)) continue;
 		if (declaration.enabled === false) {
 			seen.add(name);
 			continue;
@@ -380,6 +1047,11 @@ export async function discoverStepMcpServers(cwd: string, projectTrusted: boolea
 			if (!parsed.manifest) continue;
 			const declared = await resolveDeclaredServers(pluginDir, parsed.manifest?.mcpServers);
 			if (!declared) continue;
+			if (!isStepPluginEnabled(parsed.manifest.id, config)) {
+				for (const serverName of Object.keys(declared))
+					disabledPluginServers.add(`${parsed.manifest.id}${PLUGIN_SERVER_SEPARATOR}${serverName}`);
+				continue;
+			}
 			for (const [serverName, value] of Object.entries(declared)) {
 				// A declared server may be stdio (command) or remote (url). Requiring
 				// `command` here dropped remote servers silently, even though the
@@ -416,6 +1088,62 @@ export async function discoverStepMcpServers(cwd: string, projectTrusted: boolea
 				};
 				if (parsed.manifest.provision) discovered.provision = parsed.manifest.provision;
 				result.push(discovered);
+			}
+		}
+	}
+	return result.filter((server) => !disabledPluginServers.has(server.name));
+}
+
+/** A plugin-declared MCP server as a settings screen lists it, disabled ones included. */
+export interface StepPluginMcpServerEntry {
+	/** Runtime name, `<pluginId>__<server>`; the key a `config.toml` override uses. */
+	readonly name: string;
+	readonly pluginId: string;
+	readonly pluginName: string;
+	readonly pluginEnabled: boolean;
+	readonly transport: "stdio" | "http";
+	/** False when the plugin declares it disabled or `config.toml` sets `enabled = false` for its runtime name. */
+	readonly enabled: boolean;
+}
+
+/**
+ * List every MCP server the installed plugins declare, including disabled ones,
+ * without connecting. Discovery (`discoverStepMcpServers`) drops disabled
+ * servers, so a host that offers an enable switch needs this view instead.
+ */
+export async function listStepPluginMcpServers(
+	cwd: string,
+	projectTrusted: boolean,
+): Promise<StepPluginMcpServerEntry[]> {
+	const roots = [defaultStepPluginsDir(process.env)];
+	if (projectTrusted) roots.push(defaultStepPluginsDir(process.env, { cwd, project: true }));
+	const config = readGlobalStepConfig(process.env);
+	const overrides = config.mcp_servers ?? {};
+	const result: StepPluginMcpServerEntry[] = [];
+	const seen = new Set<string>();
+	for (const root of roots) {
+		for (const pluginDir of await listStepPluginDirectories(root)) {
+			const parsed = await readStepPluginManifest(pluginDir);
+			if (!parsed.manifest) continue;
+			const declared = await resolveDeclaredServers(pluginDir, parsed.manifest.mcpServers);
+			if (!declared) continue;
+			for (const [serverName, value] of Object.entries(declared)) {
+				if (!isRecord(value) || !hasTransport(value)) continue;
+				const name = `${parsed.manifest.id}${PLUGIN_SERVER_SEPARATOR}${serverName}`;
+				if (seen.has(name)) continue;
+				seen.add(name);
+				const override = overrides[name];
+				result.push({
+					name,
+					pluginId: parsed.manifest.id,
+					pluginName: parsed.manifest.name ?? parsed.manifest.id,
+					pluginEnabled: isStepPluginEnabled(parsed.manifest.id, config),
+					transport: typeof value.command === "string" && value.command.trim() ? "stdio" : "http",
+					enabled:
+						isStepPluginEnabled(parsed.manifest.id, config) &&
+						value.enabled !== false &&
+						!(isRecord(override) && override.enabled === false),
+				});
 			}
 		}
 	}
@@ -537,6 +1265,7 @@ function normalizeDeclaration(value: Record<string, unknown>): ServerDeclaration
 	const declaration: ServerDeclaration = {};
 	if (typeof value.command === "string" && value.command.trim()) declaration.command = value.command.trim();
 	if (typeof value.url === "string" && value.url.trim()) declaration.url = value.url.trim();
+	if (value.transport === "sse") declaration.transport = "sse";
 	if (Array.isArray(value.args)) declaration.args = value.args.filter(isString);
 	if (typeof value.cwd === "string" && value.cwd.trim()) declaration.cwd = value.cwd.trim();
 	if (isRecord(value.env)) {
@@ -560,6 +1289,7 @@ function normalizeDeclaration(value: Record<string, unknown>): ServerDeclaration
 				Object.entries(value[key]).filter(([, v]) => typeof v === "string"),
 			) as Record<string, string>;
 	}
+	if (typeof value.shared === "boolean") declaration.shared = value.shared;
 	for (const key of ["enabled_tools", "disabled_tools"] as const) {
 		if (Array.isArray(value[key])) declaration[key] = value[key].filter(isString);
 	}
@@ -582,10 +1312,14 @@ export async function connectStepMcpServer(
 	abortSignal?.throwIfAborted();
 	const timeout = timeoutMs(input.declaration.startup_timeout_sec, MCP_STARTUP_TIMEOUT_SEC);
 	const callTimeoutMs = timeoutMs(input.declaration.tool_timeout_sec, MCP_CALL_TIMEOUT_SEC);
-	let transport: StdioClientTransport | StreamableHTTPClientTransport;
+	const closed = new AbortController();
+	const lifetime = AbortSignal.any([closed.signal, ...(abortSignal ? [abortSignal] : [])]);
+	let transport: StdioClientTransport | StreamableHTTPClientTransport | SSEClientTransport;
+	let startupStderr: StartupStderr | undefined;
 	if (input.declaration.command) {
 		const env = resolveStepMcpEnvironment(input.declaration.env);
 		let command = input.declaration.command;
+		const args = input.declaration.args;
 		if (input.name === STEPPAGE_SERVER_NAME && isManagedStepPageCommand(input.declaration, input.provision)) {
 			// The trusted installer needs host setup variables (proxy/installer URL).
 			// The MCP transport still receives only the restricted server environment.
@@ -593,42 +1327,88 @@ export async function connectStepMcpServer(
 			if (readiness.error) throw new Error(readiness.error);
 			command = readiness.command ?? command;
 		}
+		const cwd = input.declaration.cwd ?? stdioServerCwd();
+		if (input.name !== STEPPAGE_SERVER_NAME || !isManagedStepPageCommand(input.declaration, input.provision)) {
+			command = await resolveMcpNodeCommand({
+				command,
+				cwd,
+				path: env.PATH,
+				bundledNodeShim: process.env.STEPCODE_BUNDLED_NODE_SHIM,
+			});
+		}
 		transport = new StdioClientTransport({
 			command,
-			args: input.declaration.args,
-			cwd: input.declaration.cwd,
+			args: args ?? [],
+			cwd,
 			env,
 			stderr: "pipe",
 		});
-		transport.stderr?.on("data", () => undefined);
+		startupStderr = captureStartupStderr(transport);
 	} else if (input.declaration.url) {
-		const headers = resolveHttpHeaders(input.declaration);
-		transport = new StreamableHTTPClientTransport(new URL(input.declaration.url), {
-			requestInit: Object.keys(headers).length > 0 ? { headers } : undefined,
-			...(hasStoredMcpOAuthCredential(input.name, input.declaration.url, process.env)
-				? {
-						authProvider: createStoredMcpOAuthProvider(input.name, input.declaration.url, process.env),
-					}
-				: {}),
-		});
+		const oauth = hasStoredMcpOAuthCredential(input.name, input.declaration.url, process.env);
+		const oauthSelected =
+			oauth &&
+			getMcpOAuthSupport(input.declaration.url) === "direct" &&
+			mcpOAuthCredentialRevision(input.name, input.declaration.url, process.env) !== "stored";
+		const headers = resolveHttpHeaders(input.declaration, oauthSelected);
+		const resource = new URL(input.declaration.url);
+		const fetch = oauth
+			? createReviewedMcpTransportFetch({
+					resource,
+					resourceHeaders: headers,
+					signal: lifetime,
+					abort: (reason) => closed.abort(reason),
+				})
+			: undefined;
+		const authProvider = oauth
+			? createStoredMcpOAuthProvider(input.name, input.declaration.url, process.env, lifetime)
+			: undefined;
+		transport =
+			input.declaration.transport === "sse"
+				? new SSEClientTransport(resource, {
+						...(fetch ? { fetch } : { requestInit: Object.keys(headers).length > 0 ? { headers } : undefined }),
+						// The stream GET carries the same configured headers as the POSTs.
+						...(fetch || Object.keys(headers).length === 0
+							? {}
+							: {
+									eventSourceInit: {
+										fetch: (input: string | URL, init: RequestInit) => {
+											const merged = new Headers(init.headers);
+											for (const [key, value] of Object.entries(headers)) merged.set(key, value);
+											return globalThis.fetch(input, { ...init, headers: merged });
+										},
+									},
+								}),
+						...(authProvider ? { authProvider } : {}),
+					})
+				: new StreamableHTTPClientTransport(resource, {
+						...(fetch ? { fetch } : { requestInit: Object.keys(headers).length > 0 ? { headers } : undefined }),
+						...(authProvider ? { authProvider } : {}),
+					});
 	} else {
 		throw new Error("MCP server must define command or url");
 	}
 	const client = new Client(CLIENT_INFO, { capabilities: {} });
-	const closed = new AbortController();
-	client.onclose = () => closed.abort(new Error("MCP connection closed"));
-	const lifetime = AbortSignal.any([closed.signal, ...(abortSignal ? [abortSignal] : [])]);
+	client.onclose = () => {
+		lifetime.removeEventListener("abort", closeOnAbort);
+		signal.removeEventListener("abort", closeOnAbort);
+		closed.abort(new Error("MCP connection closed"));
+	};
 	if (onToolsChanged) client.setNotificationHandler(ToolListChangedNotificationSchema, onToolsChanged);
 	const signal = AbortSignal.any([AbortSignal.timeout(timeout), lifetime]);
 	const closeOnAbort = () => {
+		lifetime.removeEventListener("abort", closeOnAbort);
+		signal.removeEventListener("abort", closeOnAbort);
 		void closeStepMcpServer({ client, transport });
 	};
+	lifetime.addEventListener("abort", closeOnAbort, { once: true });
 	signal.addEventListener("abort", closeOnAbort, { once: true });
 	try {
 		signal.throwIfAborted();
 		await client.connect(transport, { timeout, signal });
 		const tools = await listAllMcpTools(client, signal, timeout);
 		signal.throwIfAborted();
+		startupStderr?.stop();
 		return {
 			name: input.name,
 			client,
@@ -639,11 +1419,81 @@ export async function connectStepMcpServer(
 			callTimeoutMs,
 		};
 	} catch (error) {
+		// Closing first lets the child's final stderr chunks arrive before the tail is read.
 		await closeStepMcpServer({ client, transport });
-		throw error;
+		startupStderr?.stop();
+		const stderr = startupStderr?.text() ?? "";
+		// A caller-requested abort keeps its own reason; nobody reports it as a start failure.
+		if (!stderr || abortSignal?.aborted) throw error;
+		throw new StepMcpStartError(error, stderr);
 	} finally {
 		signal.removeEventListener("abort", closeOnAbort);
 	}
+}
+
+/**
+ * A stdio server that failed to start, with the tail of what it wrote to
+ * stderr. The protocol error alone ("MCP connection closed") hides why a
+ * launcher such as `npx` exited, for example a registry rejecting its token.
+ * `cause` is the original transport error, which failure classification reads.
+ */
+export class StepMcpStartError extends Error {
+	readonly stderr: string;
+
+	constructor(cause: unknown, stderr: string) {
+		super(cause instanceof Error ? cause.message : String(cause), { cause });
+		this.name = "StepMcpStartError";
+		this.stderr = stderr;
+	}
+}
+
+interface StartupStderr {
+	/** Stop collecting; the stream is still drained so the child never blocks on a full pipe. */
+	stop(): void;
+	text(): string;
+}
+
+/** Keep a bounded tail of a stdio server's stderr until it finishes starting. */
+function captureStartupStderr(transport: StdioClientTransport): StartupStderr {
+	let tail = "";
+	let truncated = false;
+	let collecting = true;
+	transport.stderr?.on("data", (chunk: Buffer | string) => {
+		if (!collecting) return;
+		tail = `${tail}${chunk.toString()}`;
+		if (tail.length > MCP_STARTUP_STDERR_CHARS) {
+			tail = tail.slice(-MCP_STARTUP_STDERR_CHARS);
+			truncated = true;
+		}
+	});
+	return {
+		stop: () => {
+			collecting = false;
+		},
+		text: () => {
+			const text = tail.trim();
+			return text && truncated ? `…${text}` : text;
+		},
+	};
+}
+
+/**
+ * Working directory for a stdio server that declares none: the host's own, by
+ * path. Inheriting it implicitly breaks once that directory is removed and
+ * recreated (for example, a dev host running from a build output directory that rebuilds
+ * delete and recreate): the child starts inside the deleted directory and Node exits on
+ * its first process.cwd(), so the handshake ends in "MCP connection closed".
+ * Node keeps the cwd path, so passing it re-resolves to the directory there
+ * now; a path that no longer exists falls back to the home directory.
+ */
+export function stdioServerCwd(): string {
+	let cwd: string | undefined;
+	try {
+		cwd = process.cwd();
+	} catch {
+		// uv_cwd fails when the directory is gone and the path was never cached.
+	}
+	return cwd && existsSync(cwd) ? cwd : homedir();
 }
 
 /** Clamp a declared timeout to a usable range, falling back to the product default. */
@@ -668,9 +1518,15 @@ function selectDeclaredTools(tools: readonly McpTool[], declaration: ServerDecla
 	});
 }
 
-function resolveHttpHeaders(declaration: ServerDeclaration): Record<string, string> {
-	const headers = { ...(declaration.http_headers ?? {}) };
+function resolveHttpHeaders(declaration: ServerDeclaration, oauthSelected = false): Record<string, string> {
+	// Explicit browser authorization takes precedence without deleting the user's saved key configuration.
+	const headers = Object.fromEntries(
+		Object.entries(declaration.http_headers ?? {}).filter(
+			([name]) => !oauthSelected || name.toLowerCase() !== "authorization",
+		),
+	);
 	for (const [name, envName] of Object.entries(declaration.env_http_headers ?? {})) {
+		if (oauthSelected && name.toLowerCase() === "authorization") continue;
 		// The value is the name of an environment variable, not the header value.
 		// Fail loudly, as `bearer_token_env_var` does: dropping the header would
 		// send an unauthenticated request and report an opaque server error.
@@ -678,13 +1534,25 @@ function resolveHttpHeaders(declaration: ServerDeclaration): Record<string, stri
 		if (!value) throw new Error(`MCP header environment variable '${envName}' for '${name}' is missing`);
 		headers[name] = value;
 	}
-	if (declaration.bearer_token_env_var) {
+	if (declaration.bearer_token_env_var && !oauthSelected) {
 		const token = process.env[declaration.bearer_token_env_var]?.trim();
 		if (!token)
 			throw new Error(`MCP bearer token environment variable '${declaration.bearer_token_env_var}' is missing`);
 		headers.Authorization = `Bearer ${token}`;
 	}
 	return headers;
+}
+
+function isMcpAuthenticationError(input: unknown): boolean {
+	const error = input instanceof StepMcpStartError ? input.cause : input;
+	return (
+		error instanceof UnauthorizedError ||
+		error instanceof InvalidGrantError ||
+		error instanceof InvalidClientError ||
+		error instanceof InvalidTokenError ||
+		error instanceof UnauthorizedClientError ||
+		(error instanceof StreamableHTTPError && error.code === 401)
+	);
 }
 
 /** Turn a failed server start into a message the user can act on. */
@@ -695,22 +1563,32 @@ export function describeMcpStartFailure(input: {
 	error: unknown;
 	env?: NodeJS.ProcessEnv;
 }): string {
-	const detail = input.error instanceof Error ? input.error.message : String(input.error);
-	if (
-		input.error instanceof UnauthorizedError ||
-		(input.error instanceof StreamableHTTPError && input.error.code === 401)
-	) {
+	const error = input.error instanceof StepMcpStartError ? input.error.cause : input.error;
+	const detail = (error instanceof Error ? error.message : String(error)) + formatServerStderr(input.error);
+	if (isMcpAuthenticationError(error)) {
 		// Print the bare server name, not the `<pluginId>__<serverName>` form the
 		// runtime publishes: the qualifier is an implementation detail of how
 		// plugin servers are namespaced, and `login` accepts either spelling.
 		const bare = bareServerName(input.name);
 		const quoted = /^[\w.-]+$/u.test(bare) ? bare : `'${bare.replace(/'/gu, "'\\''")}'`;
-		return `MCP server '${input.name}' could not start: ${detail}\nAuthenticate with: step mcp login ${quoted}, then restart Step.`;
+		return `MCP server '${input.name}' could not start: ${detail}\nAuthenticate with: step mcp login ${quoted}, then start a new session or restart Step.`;
 	}
-	if (!isMissingExecutable(input.error)) return `MCP server '${input.name}' could not start: ${detail}`;
+	if (!isMissingExecutable(error)) return `MCP server '${input.name}' could not start: ${detail}`;
 	const install = input.provision ? provisionInstallCommand(input.provision, input.env ?? process.env) : undefined;
-	const remedy = install ? `Install it with: ${install}, then restart Step.` : "Install it, then restart Step.";
-	return `MCP server '${input.name}' could not start: '${input.command}' is not installed or not on PATH. ${remedy}`;
+	const remedy = install
+		? `Install it with: ${install}, then start a new session or restart Step.`
+		: "Install it, then start a new session or restart Step.";
+	return `MCP server '${input.name}' could not start: '${input.command}' is not installed or not on PATH. ${remedy}${formatServerStderr(input.error)}`;
+}
+
+/**
+ * The server's own startup output, appended to the failure. Redacted because
+ * the message is shown in the UI and may be persisted; launchers echo URLs,
+ * arguments and environment that can carry credentials.
+ */
+function formatServerStderr(error: unknown): string {
+	if (!(error instanceof StepMcpStartError)) return "";
+	return `\nServer stderr:\n${redactSecretString(error.stderr)}`;
 }
 
 /** A spawn that failed because the executable is absent, rather than because the server misbehaved. */
